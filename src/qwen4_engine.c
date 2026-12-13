@@ -4723,6 +4723,7 @@ int main(int argc, char **argv) {
     } else if (n_raw_ids > 0) {
         for (int i = 0; i < n_raw_ids; i++) ids[n_ids++] = raw_ids[i];
     } else if (chat_mode) {
+        n_ids = q4_chat_effort(&m.tok, ids, ids_cap, think_mode);
         ids[n_ids++] = Q4_TOK_IM_START;
         n_ids += q4_tok_encode(&m.tok, "user\n", ids + n_ids, ids_cap - n_ids);
         if (vis_inj.emb) {
@@ -4731,19 +4732,8 @@ int main(int argc, char **argv) {
             for (int v = 0; v < vis_inj.n_vis && n_ids < ids_cap - 128; v++) ids[n_ids++] = Q4_TOK_IMAGE_PAD;
             ids[n_ids++] = Q4_TOK_VIS_END;
         }
-        n_ids += q4_tok_encode(&m.tok, prompt, ids + n_ids, ids_cap - n_ids);
-        ids[n_ids++] = Q4_TOK_IM_END;
-        n_ids += q4_tok_encode(&m.tok, "\n", ids + n_ids, ids_cap - n_ids);
-        ids[n_ids++] = Q4_TOK_IM_START;
-        n_ids += q4_tok_encode(&m.tok, "assistant\n", ids + n_ids, ids_cap - n_ids);
-        ids[n_ids++] = Q4_TOK_THINK_S;
-        if (think_mode) {
-            n_ids += q4_tok_encode(&m.tok, "\n", ids + n_ids, ids_cap - n_ids);
-        } else {
-            n_ids += q4_tok_encode(&m.tok, "\n\n", ids + n_ids, ids_cap - n_ids);
-            ids[n_ids++] = Q4_TOK_THINK_E;
-            n_ids += q4_tok_encode(&m.tok, "\n\n", ids + n_ids, ids_cap - n_ids);
-        }
+        n_ids += q4_tok_encode(&m.tok, prompt, ids + n_ids, ids_cap - n_ids - 16);
+        n_ids += q4_chat_generation(&m.tok, ids + n_ids, ids_cap - n_ids, think_mode);
     } else {
         n_ids = q4_tok_encode(&m.tok, prompt, ids, ids_cap);
     }

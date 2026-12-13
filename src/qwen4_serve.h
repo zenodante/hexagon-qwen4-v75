@@ -1011,13 +1011,7 @@ static int srv_apply_system_prompt(q4_model_t *m, const char *sys_prompt, int th
 
     int32_t *sids = (int32_t *)malloc(8192 * sizeof(int32_t));
     if (!sids) return 0;
-    int ns = 0;
-    if (!think) {
-        sids[ns++] = Q4_TOK_IM_START;
-        ns += q4_tok_encode(&m->tok, "system\nReasoning effort is set to off.", sids + ns, 8192 - ns);
-        sids[ns++] = Q4_TOK_IM_END;
-        ns += q4_tok_encode(&m->tok, "\n", sids + ns, 8192 - ns);
-    }
+    int ns = think ? 0 : q4_chat_effort(&m->tok, sids, 8192, 0);
     if (has_sys) {
         sids[ns++] = Q4_TOK_IM_START;
         ns += q4_tok_encode(&m->tok, "system\n", sids + ns, 8192 - ns);
@@ -1407,21 +1401,13 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     } else {
         n_vis_imgs = 0;
     }
-    n_ids += q4_tok_encode(&m->tok, msg, ids + n_ids, ids_cap - n_ids);
+    n_ids += q4_tok_encode(&m->tok, msg, ids + n_ids, ids_cap - n_ids - 17);
     free(msg);
     if (is_tool_role) {
         /* encoding_qwen4.py: <|im_start|>tool\n{content}\n<|im_end|>\n */
         n_ids += q4_tok_encode(&m->tok, "\n", ids + n_ids, ids_cap - n_ids);
     }
-    ids[n_ids++] = Q4_TOK_IM_END;
-    n_ids += q4_tok_encode(&m->tok, "\n", ids + n_ids, ids_cap - n_ids);
-    ids[n_ids++] = Q4_TOK_IM_START;
-    n_ids += q4_tok_encode(&m->tok, "assistant\n", ids + n_ids, ids_cap - n_ids);
-    /* encoding_qwen4.py: tight <think> (or <think></think> when off), deliberately no padding newline */
-    ids[n_ids++] = Q4_TOK_THINK_S;
-    if (!think) {
-        ids[n_ids++] = Q4_TOK_THINK_E;
-    }
+    n_ids += q4_chat_generation(&m->tok, ids + n_ids, ids_cap - n_ids, think);
 
     if (m->state.pos + n_ids + 64 >= m->state.max_seq) {
         q4_state_reset(&m->state, m->layers);

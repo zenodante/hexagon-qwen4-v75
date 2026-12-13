@@ -1297,6 +1297,9 @@ static npu_adapt_t g_adapt_faq_c1 = { 32.0f,  0.0f, 48.0f, 2.0f }; /* Wave-1 CPU
 
 static inline void npu_adapt_update(npu_adapt_t *a, double cpu_s, double wait_s, double dsp_s,
                                     int can_up, int can_dn) {
+    /* Changing the CPU/HVX partition in response to timing changes rounding
+     * and can flip later router choices even for identical prompt tokens. */
+    if (g_ventuno_fast) return;
     double thr_hi = (dsp_s > 0.0005) ? (dsp_s * 0.08) : 0.00010;
     double thr_lo = (dsp_s > 0.0005) ? (dsp_s * 0.02) : 0.00003;
     if (wait_s > thr_hi) {
@@ -3895,7 +3898,7 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
         }
         double cpu_s = now_s() - tc0, wait_s = 0.0, dsp_s = 0.0;
         npu_finish_q4_gemm_large1_ex(&m->npu, Q4_D, Q4_FA_HQ * Q4_FA_HD * 2, cb1, qg_all, &wait_s, &dsp_s);
-        if (max_c1 >= 32) {
+        if (!g_ventuno_fast && max_c1 >= 32) {
             /* Inverse direction: high wait_s -> give CPU more (cpu_q1 UP); CPU slow -> give CPU less (cpu_q1 DOWN) */
             double thr_hi = (dsp_s > 0.0005) ? (dsp_s * 0.08) : 0.00010;
             double thr_lo = (dsp_s > 0.0005) ? (dsp_s * 0.02) : 0.00003;
@@ -4155,6 +4158,7 @@ typedef struct {
     int exp_id;
     int n_toks;
     uint8_t tok_idx[Q4_MAX_BATCH];
+    uint8_t tok_rank[Q4_MAX_BATCH];
     float   tok_w[Q4_MAX_BATCH];
     uint8_t *host_ptr; /* resident in cache slot (or miss_buf if cache=0) */
     int is_miss;
@@ -4187,8 +4191,10 @@ static void moe_batch_compute_worker(int tid, int nt, void *vctx) {
     xq_cpu_t *xq_h   = (xq_cpu_t *)malloc((size_t)B * sizeof(xq_cpu_t));
     float    *yd_all = (float    *)malloc((size_t)B * Q4_D * sizeof(float));
 
-    for (;;) {
-        int idx = atomic_fetch_add_explicit(&w->next_job, 1, memory_order_relaxed);
+    /* MTP runs eight routed experts per token. Give each worker a
+     * repeatable subsequence so its weighted sum has a stable order. */
+    for (int job = tid; ; job += nt) {
+        int idx = g_ventuno_fast ? job : atomic_fetch_add_explicit(&w->next_job, 1, memory_order_relaxed);
         if (idx >= w->n_uniq) break;
         const uniq_exp_t *ue = &w->uexps[idx];
         const int nt_e = ue->n_toks;
@@ -4298,7 +4304,7 @@ typedef struct {
 static void moe_compute_one_uniq(const uniq_exp_t *ue, const uint8_t *ep,
                                  const float *x_all, const xq_cpu_t *xqs,
                                  float *x_sub, xq_cpu_t *xq_sub, float *fg_all, float *fu_all,
-                                 xq_cpu_t *xq_h, float *yd_all, float *y_me, cpu_pool_t *row_pool) {
+                                 xq_cpu_t *xq_h, float *yd_all, float *y_me, cpu_pool_t *row_pool, int rank_stride) {
     const int nt_e = ue->n_toks;
     for (int k = 0; k < nt_e; k++) {
         int bi = ue->tok_idx[k];
@@ -4334,7 +4340,8 @@ static void moe_compute_one_uniq(const uniq_exp_t *ue, const uint8_t *ep,
     for (int k = 0; k < nt_e; k++) {
         int bi = ue->tok_idx[k];
         float rw = ue->tok_w[k];
-        float *dst = y_me + (size_t)bi * Q4_D;
+        int row = rank_stride ? ue->tok_rank[k] * rank_stride + bi : bi;
+        float *dst = y_me + (size_t)row * Q4_D;
         const float *src = yd_all + (size_t)k * Q4_D;
 #if defined(__aarch64__)
         float32x4_t vw = vdupq_n_f32(rw);
@@ -4364,7 +4371,7 @@ static void moe_subset_compute_worker(int tid, int nt, void *vctx) {
         if (j >= w->n_indices) break;
         const uniq_exp_t *ue = &w->uexps[w->indices[j]];
         moe_compute_one_uniq(ue, ue->host_ptr, w->x_all, w->xqs,
-                             x_sub, xq_sub, fg_all, fu_all, xq_h, yd_all, y_me, NULL);
+                             x_sub, xq_sub, fg_all, fu_all, xq_h, yd_all, y_me, NULL, 0);
     }
     free(x_sub); free(xq_sub); free(fg_all); free(fu_all); free(xq_h); free(yd_all);
 }
@@ -4411,7 +4418,7 @@ static batch_deferred_copy_t g_batch_dcopy;
 static void ensure_batch_scratch(void) {
     if (!g_bscr) {
         g_bscr      = (batch_tls_t *)calloc(12, sizeof(batch_tls_t));
-        g_y_cpu_tls = (float *)calloc((size_t)MAX_CPU_THREADS * 4 * Q4_D, sizeof(float));
+        g_y_cpu_tls = (float *)calloc((size_t)(MAX_CPU_THREADS > Q4_TOP_K ? MAX_CPU_THREADS : Q4_TOP_K) * 4 * Q4_D, sizeof(float));
         g_y_io_tls  = (float *)calloc((size_t)4 * 4 * Q4_D, sizeof(float));
         for (int t = 0; t < 4; t++) {
             if (posix_memalign((void **)&g_tok1_scratch[t], 4096, Q4_EXPERT_STRIDE) != 0)
@@ -4628,6 +4635,7 @@ typedef struct {
     double t0_io_wait_s;
     float *y_tls;
     cpu_pool_t *row_pool;
+    int rank_stride;
 } f1a_cpu_moe_ctx_t;
 
 #ifdef Q4_HAS_HEXAGON_NPU
@@ -4653,8 +4661,11 @@ static void f1a_cpu_moe_worker(int tid, int nt, void *vctx) {
     (void)nt;
     f1a_cpu_moe_ctx_t *w = (f1a_cpu_moe_ctx_t *)vctx;
     const int B = w->B;
-    float *y_me = w->y_tls + (size_t)tid * (size_t)B * Q4_D;
-    memset(y_me, 0, (size_t)B * Q4_D * sizeof(float));
+    float *y_me = w->y_tls;
+    if (!w->rank_stride) {
+        y_me += (size_t)tid * B * Q4_D;
+        memset(y_me, 0, (size_t)B * Q4_D * sizeof(float));
+    }
 
     float    *x_sub  = (B <= 4) ? g_bscr[tid].x_sub  : (float    *)malloc((size_t)B * Q4_D * sizeof(float));
     xq_cpu_t *xq_sub = (B <= 4) ? g_bscr[tid].xq_sub : (xq_cpu_t *)malloc((size_t)B * sizeof(xq_cpu_t));
@@ -4669,7 +4680,7 @@ static void f1a_cpu_moe_worker(int tid, int nt, void *vctx) {
         if (j >= w->n_t2) break;
         const uniq_exp_t *ue = &w->t2_exps[j];
         moe_compute_one_uniq(ue, ue->host_ptr, w->x_all, w->xqs,
-                             x_sub, xq_sub, fg_all, fu_all, xq_h, yd_all, y_me, w->row_pool);
+                             x_sub, xq_sub, fg_all, fu_all, xq_h, yd_all, y_me, w->row_pool, w->rank_stride);
     }
 
     /* Acquire the releases from all readers before using the complete expert. */
@@ -4692,7 +4703,7 @@ static void f1a_cpu_moe_worker(int tid, int nt, void *vctx) {
                 idle_spins = 0;
                 const uniq_exp_t *ue = &w->uexps[w->miss_indices[picked]];
                 moe_compute_one_uniq(ue, w->miss_ptrs[picked], w->x_all, w->xqs,
-                                     x_sub, xq_sub, fg_all, fu_all, xq_h, yd_all, y_me, w->row_pool);
+                                     x_sub, xq_sub, fg_all, fu_all, xq_h, yd_all, y_me, w->row_pool, w->rank_stride);
                 atomic_fetch_add_explicit(&w->miss_done, 1, memory_order_release);
             } else {
                 if (tid == 0 && wait_start == 0.0) wait_start = now_s();
@@ -4845,6 +4856,7 @@ static void run_moe_mlp_batch(q4_model_t *m, int l, const float *x_all, int B, f
             }
             int p = uexps[ui].n_toks++;
             uexps[ui].tok_idx[p] = (uint8_t)b;
+            uexps[ui].tok_rank[p] = (uint8_t)k;
             uexps[ui].tok_w[p]   = top_w[k];
         }
     }
@@ -5413,8 +5425,14 @@ static void run_moe_mlp_batch(q4_model_t *m, int l, const float *x_all, int B, f
     /* 5. Run Tier-2 Host-RAM HITs + spec_hits + ready rem_miss on single 8-thread cpu_pool! */
     if (n_t2 > 0 || n_rem_miss > 0) {
         double tw0 = now_s();
-        float *y_tls = (B <= 4) ? g_y_cpu_tls : (float *)malloc((size_t)m->pool.nt * (size_t)B * Q4_D * sizeof(float));
+        /* Each (token, routing rank) is written by one worker. Keep dynamic
+         * I/O and job assignment, but reduce in rank order after the join. */
+        const int partials = g_ventuno_fast ? g_moe_active_k : m->pool.nt;
+        const size_t bytes = (size_t)partials * B * Q4_D * sizeof(float);
+        float *y_tls = (B <= 4) ? g_y_cpu_tls : (float *)malloc(bytes);
+        if (g_ventuno_fast) memset(y_tls, 0, bytes);
         f1a_cpu_moe_ctx_t cw;
+        cw.rank_stride = g_ventuno_fast ? B : 0;
         cw.t2_exps      = t2_exps;
         cw.n_t2         = n_t2;
         cw.uexps        = uexps;
@@ -5436,7 +5454,6 @@ static void run_moe_mlp_batch(q4_model_t *m, int l, const float *x_all, int B, f
                     ? &m->pool : NULL;
         if (cw.row_pool) f1a_cpu_moe_worker(0, 1, &cw);
         else cpu_pool_run(&m->pool, f1a_cpu_moe_worker, &cw);
-        const int partials = cw.row_pool ? 1 : m->pool.nt;
         for (int t = 0; t < partials; t++) {
             const float *yt = y_tls + (size_t)t * (size_t)B * Q4_D;
             for (int i = 0; i < B * Q4_D; i++) out_all[i] += yt[i];
@@ -6015,6 +6032,9 @@ typedef struct {
     q4_slab_lock_t slab_locks[Q4_MOE_MAX_SLABS];
     uint8_t *local_bufs[MAX_CPU_THREADS]; /* 4KB-aligned O_DIRECT scratch, reused across all 40 layers! */
     int qx_flushed;
+    int fixed_split, cpu_end;
+    float *ordered;
+    uint8_t *ranks;
 } macro_moe_ctx_t;
 
 static inline int steal_t1_front(_Atomic uint64_t *ht) {
@@ -6041,7 +6061,24 @@ static inline int steal_t1_back(_Atomic uint64_t *ht) {
 
 /* Scatter yd_all[0..nt_e-1] into out_all with per-64-token-slab spinlocks (tok_idx is sorted ascending!) */
 static inline void macro_scatter_slabs(macro_moe_ctx_t *w, const uint16_t *tok_idx, const float *tok_w,
-                                       const float *yd_all, int nt_e) {
+                                       const float *yd_all, int nt_e, int expert) {
+    if (w->ordered) {
+        for (int j = 0; j < nt_e; ++j) {
+            int b = tok_idx[j];
+            int rank = w->ranks[(size_t)b * Q4_N_EXPERTS + expert];
+            float *dst = w->ordered + ((size_t)rank * w->M + b) * Q4_D;
+            const float *src = yd_all + (size_t)j * Q4_D;
+            float rw = tok_w[j];
+#if defined(__aarch64__)
+            float32x4_t vw = vdupq_n_f32(rw);
+            for (int d = 0; d < Q4_D; d += 4)
+                vst1q_f32(dst + d, vmulq_f32(vw, vld1q_f32(src + d)));
+#else
+            for (int d = 0; d < Q4_D; d++) dst[d] = rw * src[d];
+#endif
+        }
+        return;
+    }
     int k = 0;
     while (k < nt_e) {
         int slab = (int)(tok_idx[k] >> Q4_MOE_SLAB_SHIFT);
@@ -6115,6 +6152,7 @@ typedef struct {
     int nt_e;
     const uint16_t *tok_idx;
     const float    *tok_w;
+    int expert;
 } npu_mm_inflight_t;
 
 static void npu_macro_pread_expert(expert_cache_t *ec, int fd, int key, uint8_t *dst_buf) {
@@ -6150,7 +6188,8 @@ static void *npu_macro_moe_thread(void *arg) {
     const uint32_t qx_bytes = (uint32_t)w->M * (uint32_t)sizeof(q4_moe_qx_t);
     int qx_need_flush = use_qx;
     int cur_io = 0, cur_miss = 0;
-    npu_mm_inflight_t inf = { 0, 0, 0, NULL, NULL };
+    npu_mm_inflight_t inf = {0};
+    int npu_end = w->n_cpu_jobs;
 
     for (;;) {
         const macro_exp_t *ue = NULL;
@@ -6170,7 +6209,8 @@ static void *npu_macro_moe_thread(void *arg) {
                 ec->slot_dirty[sl] = 0;
             }
         } else if (ec->miss_buf && ec->miss_va && bnc) {
-            int cpos = steal_t1_back(&w->cpu_ht);
+            int cpos = w->fixed_split ? --npu_end : steal_t1_back(&w->cpu_ht);
+            if (w->fixed_split && cpos < w->cpu_end) break;
             if (cpos < 0) break;
             ue = &w->exps[w->cpu_jobs[cpos]];
             uint32_t m_off = (cur_miss == 0) ? 0u : (uint32_t)Q4_EXPERT_STRIDE;
@@ -6264,11 +6304,12 @@ static void *npu_macro_moe_thread(void *arg) {
             inf.nt_e    = nt_e;
             inf.tok_idx = ue->tok_idx + t0;
             inf.tok_w   = ue->tok_w + t0;
+            inf.expert  = ue->exp_id;
             cur_io ^= 1;
 
             if (done.active) {
                 uint32_t prev_y = (done.io_slot == 0) ? 0u : 524288u;
-                macro_scatter_slabs(w, done.tok_idx, done.tok_w, (const float *)(npu->io_buf + prev_y), done.nt_e);
+                macro_scatter_slabs(w, done.tok_idx, done.tok_w, (const float *)(npu->io_buf + prev_y), done.nt_e, done.expert);
             }
         }
         g_npu_mm_exps++;
@@ -6279,7 +6320,7 @@ static void *npu_macro_moe_thread(void *arg) {
         g_npu_mm_dsp_s += (double)r.dsp_us * 1e-6;
         g_npu_mm_toks  += (uint64_t)inf.nt_e;
         uint32_t prev_y = (inf.io_slot == 0) ? 0u : 524288u;
-        macro_scatter_slabs(w, inf.tok_idx, inf.tok_w, (const float *)(npu->io_buf + prev_y), inf.nt_e);
+        macro_scatter_slabs(w, inf.tok_idx, inf.tok_w, (const float *)(npu->io_buf + prev_y), inf.nt_e, inf.expert);
     }
     return NULL;
 }
@@ -6377,6 +6418,7 @@ static void macro_moe_worker(int tid, int nt, void *vctx) {
         if (cidx >= 0) {
             ui = w->cpu_jobs[cidx];
         } else {
+            if (w->fixed_split) break;
             int tpos = steal_t1_back(&w->t1_ht);
             if (tpos < 0) break;
             ui = w->t1_jobs[tpos];
@@ -6456,7 +6498,7 @@ static void macro_moe_worker(int tid, int nt, void *vctx) {
             gemm_ctx_t cd = { &md, fg_all, xq_h, pk_h.xp ? &pk_h : NULL, nt_e, yd_all };
             gemm_q4_g64_slice(0, 1, &cd);
 
-            macro_scatter_slabs(w, ue->tok_idx + t0, ue->tok_w + t0, yd_all, nt_e);
+            macro_scatter_slabs(w, ue->tok_idx + t0, ue->tok_w + t0, yd_all, nt_e, ue->exp_id);
         }
     }
 
@@ -6466,11 +6508,59 @@ static void macro_moe_worker(int tid, int nt, void *vctx) {
     free(x_sub); free(xq_sub); free(fg_all); free(fu_all); free(xq_h); free(yd_all);
 }
 
+typedef struct {
+    const float *ordered;
+    float       *out_all;
+    int          n_elems;
+    int          active_k;
+} macro_reduce_ctx_t;
+
+static void macro_ordered_reduce_worker(int tid, int nt, void *vctx) {
+    const macro_reduce_ctx_t *c = (const macro_reduce_ctx_t *)vctx;
+    const int n = c->n_elems, ak = c->active_k;
+    int i0 = ((int)(((int64_t)n * tid) / nt)) & ~3;
+    int i1 = (tid + 1 == nt) ? n : (((int)(((int64_t)n * (tid + 1)) / nt)) & ~3);
+    for (int k = 0; k < ak; k++) {
+        const float *part = c->ordered + (size_t)k * (size_t)n;
+        float *dst = c->out_all;
+        int i = i0;
+#if defined(__aarch64__)
+        for (; i + 3 < i1; i += 4)
+            vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vld1q_f32(part + i)));
+#endif
+        for (; i < i1; i++) dst[i] += part[i];
+    }
+}
+
+static uint8_t *g_macro_ranks       = NULL;
+static size_t   g_macro_ranks_cap   = 0;
+static float   *g_macro_ordered     = NULL;
+static size_t   g_macro_ordered_cap = 0;
+
 static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, float *out_all,
                               uint8_t **local_bufs) {
     io_pool_wait_copy();
     const layer_weights_t *lw = &m->layers[l];
 
+    uint8_t *ranks = NULL;
+    float *ordered = NULL;
+    if (g_ventuno_fast) {
+        size_t rneed = (size_t)M * Q4_N_EXPERTS;
+        size_t oneed = (size_t)M * (size_t)g_moe_active_k * Q4_D;
+        if (rneed > g_macro_ranks_cap) {
+            uint8_t *nr = (uint8_t *)realloc(g_macro_ranks, rneed);
+            if (nr) { g_macro_ranks = nr; g_macro_ranks_cap = rneed; }
+        }
+        if (oneed > g_macro_ordered_cap) {
+            float *no = (float *)realloc(g_macro_ordered, oneed * sizeof(float));
+            if (no) { g_macro_ordered = no; g_macro_ordered_cap = oneed; }
+        }
+        if (g_macro_ranks && g_macro_ranks_cap >= rneed &&
+            g_macro_ordered && g_macro_ordered_cap >= oneed) {
+            ranks = g_macro_ranks;
+            ordered = g_macro_ordered;
+        }
+    }
     macro_exp_t exps[Q4_N_EXPERTS];
     int exp_to_u[Q4_N_EXPERTS];
     for (int i = 0; i < Q4_N_EXPERTS; i++) exp_to_u[i] = -1;
@@ -6526,6 +6616,7 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
                 int p = exps[ui].n_toks++;
                 exps[ui].tok_idx[p] = (uint16_t)(b0 + b);
                 exps[ui].tok_w[p]   = top_w[k];
+                if (ranks) ranks[(size_t)(b0 + b) * Q4_N_EXPERTS + e] = (uint8_t)k;
             }
         }
     }
@@ -6687,6 +6778,7 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
 
     macro_moe_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
+    ctx.ranks = ranks; ctx.ordered = ordered;
     ctx.m = m; ctx.ec = ec; ctx.layer = l; ctx.exps = exps; ctx.n_exps = n_exps;
     ctx.cpu_jobs = cpu_jobs; ctx.n_cpu_jobs = n_cpu_jobs;
     ctx.t1_jobs  = t1_jobs;  ctx.n_t1_jobs  = n_t1_jobs;
@@ -6700,13 +6792,35 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
     pthread_t npu_th;
     int npu_started = 0;
     if (use_npu_moe && (n_t1_jobs > 0 || (n_cpu_jobs > 0 && ec->miss_buf && ec->miss_va && ec->direct_bounce[0]))) {
-        if (pthread_create(&npu_th, NULL, npu_macro_moe_thread, &ctx) == 0) npu_started = 1;
+        /* CPU SDOT and DSP HVX round differently. Keep the same experts
+         * on each device regardless of thread timing or NVMe latency. */
+        ctx.fixed_split = ordered != NULL;
+        ctx.cpu_end = n_cpu_jobs;
+        if (ctx.fixed_split && ec->miss_buf && ec->miss_va && ec->direct_bounce[0]) {
+            ctx.cpu_end -= (n_cpu_jobs + 2) / 5;
+            atomic_store(&ctx.cpu_ht, (uint64_t)ctx.cpu_end << 32);
+        }
+        if (pthread_create(&npu_th, NULL, npu_macro_moe_thread, &ctx) == 0) {
+            npu_started = 1;
+        } else {
+            ctx.fixed_split = 0;
+            atomic_store(&ctx.cpu_ht, (uint64_t)n_cpu_jobs << 32);
+        }
     }
 #endif
     cpu_pool_run(&m->pool, macro_moe_worker, &ctx);
 #ifdef Q4_HAS_HEXAGON_NPU
     if (npu_started) pthread_join(npu_th, NULL);
 #endif
+    if (ordered) {
+        macro_reduce_ctx_t rc = { ordered, out_all, M * Q4_D, g_moe_active_k };
+        if (m->pool.nt > 1 && M >= 32) cpu_pool_run(&m->pool, macro_ordered_reduce_worker, &rc);
+        else macro_ordered_reduce_worker(0, 1, &rc);
+        if (l == Q4_LAYERS - 1 && g_macro_ordered_cap > 2097152u) {
+            free(g_macro_ordered); g_macro_ordered = NULL; g_macro_ordered_cap = 0;
+            free(g_macro_ranks);   g_macro_ranks   = NULL; g_macro_ranks_cap   = 0;
+        }
+    }
     for (int u = 0; u < n_exps; u++) { free(exps[u].tok_idx); free(exps[u].tok_w); }
 
     /* 3. Shared expert in micro-batches of Q4_PREFILL_DENSE_B (128) */

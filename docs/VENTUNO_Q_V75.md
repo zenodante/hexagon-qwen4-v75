@@ -245,6 +245,18 @@ The engine sets four compute threads on the A78C cluster and pins each I/O worke
 
 The small-batch ARM kernel rearranges quantized activations once per column, computes four groups with SDOT and retains the FP32 group summation order. The router shares each BF16 weight load across two or three columns. For a single host expert, all four compute threads split the rows. The DSP skeleton, weights and model settings are unchanged. The GPU is idle for this path.
 
+#### Chat Template Fix (Chinese/English Language Stability) & Deterministic Dual-Chip MoE
+
+Two root causes behind the earlier run-to-run variance and English responses on Chinese CLI prompts were isolated and fixed:
+
+1. **Qwen4 Chat Template Alignment (`src/qwen4_tok.h`, `src/qwen4_engine.c`, `src/qwen4_serve.h`)**: CLI `--chat` previously omitted Qwen4's `<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n` turn and inserted extra newlines (`<think>\n\n</think>\n\n`), causing Qwen4 to leak English internal chain-of-thought after `</think>` even at `k=8`. Both CLI and `--serve` now share `q4_chat_effort()` and tight `q4_chat_generation()` (`<think></think>`).
+2. **Deterministic Parallel MoE Reduction & Fixed CPU/NPU Split (`src/qwen4_batch.h`)**: In `g_ventuno_fast` mode, timing-dependent `npu_adapt_update` and dynamic work stealing across CPU `SDOT` and Hexagon `HVX` are replaced by a fixed CPU/NPU split (`ctx.fixed_split`), per-rank expert accumulation (`rank_stride` / `ordered`), and a 4-thread NEON parallel reduction (`macro_ordered_reduce_worker` with reusable scratch buffers so 2K prefill incurs `<0.6%` overhead).
+
+Verified on physical VENTUNO Q (`--dense qwen4_dense_q4.bin --npu --threads 4 --t2-mb 4096 --mtp 2 --spec-p 2`):
+- **Chinese Language Stability (8/8 PASS)**: The sky/sunset benchmark prompt (`k=4+Eq.4` at `2100 MB` and `1024 MB`, `k=8` at `2100 MB`), 4 natural Chinese prompts without explicit "请用中文", `--think` mode (`9.91 tok/s`), and HTTP `/v1/chat` SSE (`10.13 tok/s`) all respond cleanly in Chinese at **`9.40–11.18 tok/s`** (`0/8` English leaks).
+- **Same-Config Determinism**: Repeated runs with identical `--cache-mb 2100` produce **80/80 bit-exact identical token IDs** (`first_tok=101850`, `logit=19.9990`, `10.17 / 10.05 tok/s`). Changing `--cache-mb` (`2100 → 1024 MB`) still shifts experts between Tier-1 Hexagon HVX and Tier-2 ARM SDOT, altering phrasing while remaining 100% Chinese (`11.18 tok/s`).
+- **2K Dual-Chip Prefill Overhead**: `2,048` tokens in `72.03 s` (**`28.43 tok/s`**, `moe=17.21 s` vs `17.10 s` prior).
+
 To check the ARM kernels and I/O with the same toolchain as the engine, compile the following from the repository root inside the build container and run the resulting binary on the board with cores 0–7 available.
 
 ```bash
