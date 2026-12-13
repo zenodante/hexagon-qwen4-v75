@@ -80,6 +80,7 @@ class Preset:
     loop_mode: str        # off | auto | t2 | t3
     vision_file: str      # qwen4_vision.bin | qwen4_vision_q4.bin
     vit_split: int        # 0..100
+    router_bias: float = 0.0
     requires_loop: bool = False
 
 
@@ -88,8 +89,8 @@ PRESETS: List[Preset] = [
         key="fast",
         title="Fast Daily (k=4 + Eq. 4)",
         badge="Recommended",
-        summary="4-bit Dense + Hexagon v75 NPU + k=4 Eq. 4 routing + 4-bit MTP + Dual-Chip Q8 ViT",
-        metrics="Decode 10.63 tok/s (4-task mean, EN/ZH shortlist) | 2K Prefill 29.2 tok/s | ViT 3.82s (Lossless Q8) | 128K KV",
+        summary="4-bit Dense + Hexagon v75 NPU + k=4 Eq. 4 + Dual-BF16 + MTP K=2 + Prewarm + Q8 ViT",
+        metrics="Decode 11.77 tok/s (13.0 JSON, 12.99 @ temp=0.6) | 2K Prefill 28.4-29.2 | ViT 3.83s | 128K KV",
         dense="qwen4_dense_q4.bin",
         use_npu=True,
         threads=4,
@@ -105,11 +106,32 @@ PRESETS: List[Preset] = [
         vit_split=72,
     ),
     Preset(
+        key="turbo",
+        title="Turbo Low-IO (k=4 + Bias 0.15)",
+        badge="Turbo / SSD",
+        summary="Fast Daily + cache-aware router bias (0.15, unbiased weights) for peak speed & low NVMe wear",
+        metrics="Decode 11.5-13.4 tok/s | -45% to -50% NVMe moe_io (95% hit) | Dual-BF16 + Prewarm | 128K KV",
+        dense="qwen4_dense_q4.bin",
+        use_npu=True,
+        threads=4,
+        cache_mb=2100,
+        t2_mb=4096,
+        max_seq=131072,
+        top_k=4,
+        eq4=True,
+        mtp=2,
+        spec_p=2,
+        loop_mode="off",
+        vision_file="qwen4_vision.bin",
+        vit_split=72,
+        router_bias=0.15,
+    ),
+    Preset(
         key="stock",
         title="Stock Routing (k=8)",
         badge="Full MoE",
-        summary="Full 8-expert stock MoE routing + 4-bit Dense + NPU + MTP + Dual-Chip Q8 ViT",
-        metrics="Decode 6.47 tok/s | 2K Prefill 25.5 tok/s | ViT 3.82s (Lossless Q8) | 128K KV",
+        summary="Full 8-expert stock MoE routing + 4-bit Dense + NPU + Dual-BF16 + MTP + Q8 ViT",
+        metrics="Decode 9.39-9.69 tok/s (Dual-BF16 + Prewarm) | 2K Prefill 25.5 tok/s | ViT 3.83s | 128K KV",
         dense="qwen4_dense_q4.bin",
         use_npu=True,
         threads=4,
@@ -242,6 +264,7 @@ class LaunchConfig:
         self.vision_file = p.vision_file
         self.vit_split = p.vit_split
         self.mtp_k = p.mtp
+        self.router_bias = p.router_bias
         # Graceful fallback if compact preset's Q4 vision file is not packed yet
         if self.model_dir and not (Path(self.model_dir) / self.vision_file).is_file():
             if (Path(self.model_dir) / "qwen4_vision.bin").is_file():
@@ -524,7 +547,7 @@ def render_tui(cfg: LaunchConfig, notice: str = "") -> None:
     out.append("")
 
     # Preset list
-    out.append(clr("  [Configuration Presets]  Up/Down or 1-6 to select, Enter to launch", C.BOLD, C.YELLOW))
+    out.append(clr("  [Configuration Presets]  Up/Down or 1-7 to select, Enter to launch", C.BOLD, C.YELLOW))
     for i, item in enumerate(PRESETS):
         sel = (i == cfg.preset_idx)
         missing = (item.requires_loop and not st["loop"]) or not (Path(cfg.model_dir) / item.dense).is_file()
@@ -604,7 +627,7 @@ def run_interactive_menu(cfg: LaunchConfig) -> bool:
                 cfg.apply_preset(cfg.preset_idx - 1)
             elif key in ("DOWN", "j", "J"):
                 cfg.apply_preset(cfg.preset_idx + 1)
-            elif key in ("1", "2", "3", "4", "5", "6"):
+            elif key in ("1", "2", "3", "4", "5", "6", "7"):
                 cfg.apply_preset(int(key) - 1)
             elif key in ("b", "B"):
                 cfg.bind = "0.0.0.0" if cfg.bind == "127.0.0.1" else "127.0.0.1"
@@ -776,7 +799,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     ap.add_argument("--embed", help="Override input embedding file (qwen4_embed.bin Q8 or qwen4_embed_bf16.bin BF16)")
     ap.add_argument("--engram", help="Override Engram table file (qwen4_engram.bin Q4 or qwen4_engram_bf16.bin BF16)")
     ap.add_argument("--mtp", type=int, choices=[0, 1, 2, 3], help="Override MTP speculative draft depth (0..3)")
-    ap.add_argument("--router-bias", type=float, default=0.0, help="Cache-aware router logit bias (0.0=stock, e.g. 0.15)")
+    ap.add_argument("--router-bias", type=float, default=None, help="Override cache-aware router logit bias (0.0=stock, e.g. 0.15)")
     ap.add_argument("--no-prewarm", action="store_true", help="Disable hot-expert Tier-1 prewarm & persistence")
     ap.add_argument("--no-preload", action="store_true", help="Disable eager preload (lazy-load on first chat request)")
     ap.add_argument("--idle-unload", type=int, default=0, help="Idle auto-unload timeout in seconds (0=keep resident)")
@@ -828,7 +851,8 @@ def main(argv: List[str]) -> int:
         cfg.engram_file = "qwen4_engram_bf16.bin"
     if args.mtp is not None:
         cfg.mtp_k = args.mtp
-    cfg.router_bias = args.router_bias
+    if args.router_bias is not None:
+        cfg.router_bias = args.router_bias
     cfg.prewarm = not args.no_prewarm
 
     if not args.preset:
