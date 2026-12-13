@@ -6,15 +6,32 @@
 
 Full port details, hardware verification (`test_v75_verify`), and step-by-step reproduction guide: **[docs/VENTUNO_Q_V75.md](docs/VENTUNO_Q_V75.md)**
 
-| **10.63 tok/s** | **6.47 tok/s** | **29.21 tok/s** | **3.83 s ViT (`3.93×`)** | **5.82 / 4.97 tok/s** | **100% 4K Recall** |
+| **11.77 tok/s** *(up to 13.39)* | **9.39–9.69 tok/s** | **12.99 tok/s** (`temp=0.6`) | **29.21 tok/s** | **3.83 s ViT (`3.93×`)** | **100% 4K Recall** |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| `k=4 + Eq. 4` + MTP, four-task mean | Stock `k=8` + MTP | 2K Dual-Chip Prefill | Dual-Chip Lossless Q8 ViT | `~63L Auto` / `72L 3x` Loop | `849271` @ 4K (`28.1 tok/s`) |
+| `k=4 + Eq. 4` + Dual-BF16 + MTP | Stock `k=8` + Dual-BF16 + MTP | Leviathan Lossless Sampling (`+36%`) | 2K Dual-Chip Prefill | Dual-Chip Lossless Q8 ViT | `849271` @ 4K (`28.1 tok/s`) |
 
-The default `fast` preset now uses all eight CPU cores alongside Hexagon v75. Four A78C cores run compute jobs and four A55 cores handle NVMe reads and expert cache transfers. Leave CPUs 0–7 available. The [decode measurements and reproduction steps](docs/VENTUNO_Q_V75.md#ventuno-q-default-scheduling-and-decode-results) include the Chinese/English MTP shortlist. Other columns above are earlier measurements.
+The default `fast` preset uses all eight CPU cores alongside Hexagon v75 (`4×A78C` compute + `4×A55` async NVMe I/O & cache transfers; leave CPUs `0–7` unpinned), bilingual EN/ZH MTP shortlist, Dual-BF16 NVMe offload (`0 MB` extra RAM), and automatic Tier-1 hot-expert pre-warm.
+
+### Current VENTUNO Q Progress & Measured Benchmarks
+
+All numbers below were measured on physical **Arduino VENTUNO Q** (`QCS8275`, `4×A78C + 4×A55`, Hexagon v75 `4×HVX-128B` / `8 MiB` VTCM, `14 GiB` RAM, NVMe, `--dense qwen4_dense_q4.bin --npu --threads 4 --cache-mb 2100 --t2-mb 4096`):
+
+| Capability / Optimization | Configuration | Physical Board Result | Key Gain / Status |
+| --- | --- | --- | --- |
+| **4-Task Greedy Decode (Mean)** | `k=4 + Eq. 4`, Dual-BF16, `--mtp 2` | **`11.77 tok/s`** (`json 13.00 / c 11.15 / en 11.32 / zh 11.60`) | `+10.7%` over prior `10.63 tok/s`; `K=2` beats `K=3` (`11.14 tok/s`) on 4×HVX |
+| **Stock Full `k=8` Decode** | `k=8`, Dual-BF16, `--mtp 2` | **`9.39–9.69 tok/s`** (8-Q factual mean `9.69`; unseen `9.39` @ `rb=0.30`) | Up from `6.47 tok/s` (`+45–50%`) |
+| **Sampling (`temp=0.6`) in `--serve`** | Leviathan rejection sampling, `--mtp 2` | JSON **`12.99 tok/s`** / zh **`9.55 tok/s`** | **`+36.0%`** JSON / **`+6.9%`** zh vs `--mtp 0` (`9.55 / 8.93 tok/s`), mathematically lossless |
+| **Dual-BF16 NVMe Offload** | `qwen4_embed_bf16.bin` (1.02 GB) + `qwen4_engram_bf16.bin` (40.96 GB) | **`11.14 tok/s`** zh (`ple_io = 0.0 ms`, `0 MB` extra RAM) | `0.00%` embed/Engram quantization error (was `0.74%` / `8.13%`), `28.37 tok/s` 2K prefill |
+| **Hot-Expert Tier-1 Pre-Warm** | `--prewarm --save-hot` (`qwen4_hot_experts.bin`, 40 KB) | Unseen zh **`11.13–11.81 tok/s`** (`0.20–1.36 s` warm-up for 2.04 GB) | Turn-1 decode **`+9.4% to +11.7%`**, prefill **`+7.6% to +31.4%`**, lossless |
+| **Cache-Aware Router Bias** | `--router-bias 0.15 \| 0.30` (unbiased weights) | JSON **`13.39 tok/s`** (`96.3%` hit) / zh **`11.56 tok/s`** (`95.7%` hit) | Cuts NVMe `moe_io` by **`45–70%`** (`11.8 → 3.5 ms`), 100% identical valid JSON |
+| **Chinese Stability & Determinism** | Unified Qwen4 chat template + ordered parallel MoE reduction | **`8/8` clean Chinese** (`9.40–11.18 tok/s`), **`80/80` bit-exact** repeats | Fixes English CoT leak; `<0.6%` 2K prefill overhead (`28.43 tok/s`) |
+| **Dual-Chip Vision Encoder (ViT)** | `Q4_OP_Q8_GEMM_LARGE`, `--vit-split 72` (`448×256` = 112 tok) | **`3.83 s`** lossless Q8 (`3.93×`) / **`3.71 s`** Q4 (`277 MB`, `4.06×`) | Verbatim OCR in Q8, `0` extra permanent IOVA |
+| **Adaptive Recurrent Depth (`Q4LP`)** | `qwen4_loop.bin` (`22.8 MiB`, `40 → 72` layers, `1.00×` KV) | **`5.82 tok/s`** (`Auto ~63L`) / **`4.97 tok/s`** (`3x 72L`) | Instant mid-chat `Off \| Auto \| 3x` switching |
+| **Long Context & KV Cache** | Asymmetric `g64` paged KV + `.kvswap` | **`29.21 tok/s`** 2K prefill, **`100%` 4K recall** (`849271`) | `64K` (`421 MiB`) / `128K` (`841 MiB`) selectable in `./qwen4-serve` |
 
 ### What Changed for Hexagon v75 + VENTUNO Q
 - **Hexagon v75 `4×HVX-128B` + Stack-Overflow Fix** ([`src/qwen4_skel.c`](src/qwen4_skel.c)): Auto-sets `N_HVX_THREADS=4` when `__HEXAGON_ARCH__ < 79`, fixes the `y_acc[352] → [512]` 4-thread stack overflow in `exec_moe_down` / `exec_moe_b_down` (`MOE_Q4` error `118.6% → 1.63%`), and expands HVX worker stacks to `32 KiB`.
-- **Linux FastRPC & 6 GiB Tier-2 Cache** ([`src/qwen4_engine.c`](src/qwen4_engine.c)): Decouples `Q4_HAS_HEXAGON_NPU` from Android, loads `libcdsprpc.so.1`, maps up to `3.31 GiB` contiguous FastRPC IOVA (`1,208` Tier-1 NPU slots at `--cache-mb 2100`), and expands elastic Host-RAM Tier-2 up to `6 GiB` (`--t2-mb 4096`).
+- **Linux FastRPC, 8-Core A78C+A55 Scheduling & 6 GiB Tier-2 Cache** ([`src/qwen4_engine.c`](src/qwen4_engine.c), [`src/qwen4_batch.h`](src/qwen4_batch.h)): Decouples `Q4_HAS_HEXAGON_NPU` from Android, loads `libcdsprpc.so.1`, maps up to `3.31 GiB` contiguous FastRPC IOVA (`1,208` Tier-1 NPU slots at `--cache-mb 2100`), expands elastic Host-RAM Tier-2 up to `6 GiB` (`--t2-mb 4096`), pins 4 compute threads on A78C (`0–3`) and 4 striped async I/O workers on A55 (`4–7`), and fixes CLI/serve Chinese stability via unified Qwen4 chat templates ([`src/qwen4_tok.h`](src/qwen4_tok.h)) plus deterministic parallel MoE reduction.
 - **Cortex-A78C ARMv8.2-A `DOTPROD` (`vdotq_s32`)** ([`src/qwen4_engine.c`](src/qwen4_engine.c), [`src/qwen4_batch.h`](src/qwen4_batch.h), [`src/qwen4_vision.h`](src/qwen4_vision.h)): Adds `Q4_HAS_ARM_DOT` for CPUs without `i8mm` (**`12.76×` Q4 / `10.41×` Q8** speedup over scalar FP32).
 - **Dual-Chip Hexagon v75 Vision Encoder (`15.07 s → 3.83 s`, `3.93×`)** ([`src/qwen4_skel.c`](src/qwen4_skel.c), [`src/qwen4_vision.h`](src/qwen4_vision.h), [`src/pack_vision_fast.c`](src/pack_vision_fast.c)): Adds `Q4_OP_Q8_GEMM_LARGE` (zero extra VTCM, branchless HVX tail reductions) + `pthread` Dual-Chip NPU/CPU token split (`--vit-split 72`, `0` extra permanent IOVA via idle `ec->miss_buf` reuse) for 100% lossless Q8 `g64` ViT (`3.83 s` on `448×256` = 112 visual tokens, `48.2 GMAC/s`, verbatim OCR), plus optional 4-bit `Q4VS` v2 (`pack_vision.py --q4` / `--vision qwen4_vision_q4.bin`, `277 MB`, `3.71 s`).
 - **Dual-BF16 NVMe Offload (`qwen4_embed_bf16.bin` 1.02 GB + `qwen4_engram_bf16.bin` 40.96 GB, `0 MB` RAM)** ([`src/qwen4_engine.c`](src/qwen4_engine.c), [`src/qwen4_batch.h`](src/qwen4_batch.h), [`scripts/download_embed_bf16.py`](scripts/download_embed_bf16.py), [`scripts/download_engram_bf16.py`](scripts/download_engram_bf16.py)): Streams official `Qwen/Qwen4-35B-A3B` BF16 input token embeddings (`1.02 GB`, `0.74% → 0.00%` error) and all 128 BF16 Engram shards (`40.96 GB`, `8.13% → 0.00%` error) directly to NVMe via resumable HTTP Range requests, auto-detects BF16 (`4 KB` / `256 B` rows, NEON `vshll_n_u16`), and runs at **`11.14–13.00 tok/s`** (`ple_io = 0.0 ms`, `0 MB` extra RAM).
@@ -29,20 +46,28 @@ The default `fast` preset now uses all eight CPU cores alongside Hexagon v75. Fo
 ./scripts/build_ventuno_v75.sh
 # Copy build-ventuno-v75/* to ~/hexagon-qwen4/ on the board.
 
-# 2. On the board, set the path to an existing packed model.
+# 2. On the board, set the path to an existing packed model and build the EN/ZH MTP shortlist.
 cd ~/hexagon-qwen4
 export QWEN4_PACKED_DIR=/path/to/qwen4-packed
 python3 ventuno_zh_shortlist.py "$QWEN4_PACKED_DIR"
 
-# 3. Launch locally. Omit --preset fast to open the interactive menu.
+# Optional (recommended, 0 MB extra RAM): stream lossless BF16 Embed (1.02 GB) & BF16 Engram (40.96 GB)
+python3 download_embed_bf16.py "$QWEN4_PACKED_DIR"
+python3 download_engram_bf16.py "$QWEN4_PACKED_DIR"
+
+# 3. Launch locally (auto-detects BF16 tables & hot-expert prewarm). Omit --preset fast for interactive TUI.
 ./qwen4-serve --preset fast
+
+# Optional: enable cache-aware router bias (-45% to -70% NVMe moe_io) or MTP K=3
+./qwen4-serve --preset fast --router-bias 0.15
 
 # For a one-shot CLI run, stop the server first.
 ADSP_LIBRARY_PATH="$PWD;/usr/lib/rfsa/adsp;/dsp/cdsp" \
 ./qwen4_ventuno \
   --dir "$QWEN4_PACKED_DIR" --dense qwen4_dense_q4.bin \
+  --embed qwen4_embed_bf16.bin --engram qwen4_engram_bf16.bin \
   --npu --threads 4 --cache-mb 2100 --t2-mb 4096 \
-  --top-k 4 --eq4 --mtp 2 --spec-p 2 --chat --gen 256 \
+  --top-k 4 --eq4 --mtp 2 --spec-p 2 --prewarm --save-hot --chat --gen 256 \
   --prompt "Explain how Hexagon HVX executes 4-bit groupwise matrix multiplication."
 ```
 
@@ -256,18 +281,18 @@ adb shell '
 
 | Path | Description |
 |---|---|
-| `src/qwen4_engine.c` | Core runtime, FastRPC/rpcmem/dspqueue bridge, Asymmetric `g64` KV + `.kvswap`, W-TinyLFU expert cache, Row-Split `lm_head`, CLI |
-| `src/qwen4_skel.c`, `src/q4_npu_cmd.h`, `src/hexagon_skel.lds` | Zero-SDK Hexagon v79 HVX-128B kernels, 128-byte command protocol, QuRT ELF linker script |
-| `src/qwen4_batch.h` | Auto-adaptive Dual-Chip prefill, union-block `i8mm` FlashAttention, Chunkwise WY DeltaNet, ping-pong Macro-MoE, speculative UFS prefetch |
-| `src/qwen4_mtp.h` | Native 4-bit MTP drafter, 4K INT8 ring KV, dynamic `K=0/1/2` + Loop-Aware MTP gate, shared 65K shortlist verification |
+| `src/qwen4_engine.c` | Core runtime, Linux/Android FastRPC/rpcmem/dspqueue bridge, Asymmetric `g64` KV + `.kvswap`, W-TinyLFU + persistent hot-expert Tier-1 pre-warm, Dual-BF16 Embed/Engram NVMe offload, Row-Split `lm_head`, CLI |
+| `src/qwen4_skel.c`, `src/q4_npu_cmd.h`, `src/hexagon_skel.lds` | Zero-SDK Hexagon v75 (`4×HVX`) & v79 (`6×HVX`) HVX-128B kernels (incl. `Q4_OP_Q8_GEMM_LARGE` ViT), 128-byte command protocol, QuRT ELF linker script |
+| `src/qwen4_batch.h` | Auto-adaptive & deterministic Dual-Chip prefill, ARMv8.2-A `DOTPROD` / `i8mm` FlashAttention, Chunkwise WY DeltaNet, parallel ordered Macro-MoE, cache-aware `--router-bias`, speculative NVMe/UFS prefetch |
+| `src/qwen4_mtp.h` | Native 4-bit MTP drafter, 4K INT8 ring KV, dynamic `K=0..3` + Loop-Aware MTP gate, shared 65K shortlist verification |
 | `src/qwen4_loop.h` | `22.8 MiB Q4LP` zero-LoRA recurrent-depth sidecar loader, `commit_p1` workspace entry, 4 core mixers, syndrome early-exit (`Auto`/`T2`/`T3`) |
-| `src/qwen4_vision.h` | On-demand Q8 `g64` 27-layer Qwen4-VL ViT encoder |
-| `src/qwen4_serve.h` | Embedded HTTP/1.1 + SSE server, JNI bridge, atomic split checkpoints, `/v1/loop` + `loop_ephemeral`, `history_delta` KV handoff, tool-calling parser |
-| `src/qwen4_tok.h`, `src/requant_dense_q4.c` | Zero-dependency BPE tokenizer and 4-bit `g64` dense weight requantizer |
-| `src/hello_*.c`, `src/npu_*.c`, `src/probe_cdsp.c`, `src/test_*.c`, `src/ufs_bench.c` | Standalone FastRPC, HVX Turbo+, VTCM, and UFS `O_DIRECT` hardware probes and microbenchmarks |
-| `android/` | Standalone pure-Java offline reference Android app (`build_apk.sh`, embedded JNI + Hexagon v79 engine, Loop selector + depth badge, vision, multi-session checkpoints, local tool calling, Markdown workspace) |
-| `scripts/` | Weight packing (`pack_*.py`, including zero-dependency `pack_loop_sidecar.py`), golden reference generator (`gen_golden.py`), optional headless ADB server script (`hexa-server.sh`) |
-| `docs/` | Model architecture specification ([docs/qwen4-spec.md](docs/qwen4-spec.md)) and detailed Turkish engineering log ([docs/README.md](docs/README.md)) |
+| `src/qwen4_vision.h` | Dual-Chip NPU+CPU Q8 `g64` & Q4 `Q4VS` v2 27-layer Qwen4-VL ViT encoder |
+| `src/qwen4_serve.h` | Embedded HTTP/1.1 + SSE server, Leviathan lossless speculative rejection sampling (`temp > 0`), JNI bridge, atomic split checkpoints, `/v1/loop` + `loop_ephemeral`, `history_delta` KV handoff, tool-calling parser |
+| `src/qwen4_tok.h`, `src/requant_dense_q4.c`, `src/pack_*_fast.c` | Zero-dependency BPE tokenizer (unified Qwen4 chat templates), 4-bit dense requantizer, zero-`numpy` C packers for Engram & Vision |
+| `qwen4-serve`, `scripts/qwen4_launcher.py` | Interactive pure-ASCII CLI/TUI server launcher for VENTUNO Q (6 presets + live hotkey tuning) |
+| `scripts/` | Cross-build ([`build_ventuno_v75.sh`](scripts/build_ventuno_v75.sh)), BF16 NVMe downloaders ([`download_embed_bf16.py`](scripts/download_embed_bf16.py), [`download_engram_bf16.py`](scripts/download_engram_bf16.py)), bilingual shortlist ([`ventuno_zh_shortlist.py`](scripts/ventuno_zh_shortlist.py)), weight packers (`pack_*.py`) |
+| `tests/` | VENTUNO Q 4-task benchmark script ([`bench_ventuno.sh`](tests/bench_ventuno.sh)) and ARM kernel/I/O verification suite ([`ventuno_kernels.c`](tests/ventuno_kernels.c)) |
+| `docs/` | VENTUNO Q Hexagon v75 port guide & full benchmarks ([docs/VENTUNO_Q_V75.md](docs/VENTUNO_Q_V75.md)), model spec ([docs/qwen4-spec.md](docs/qwen4-spec.md)), and upstream Turkish engineering log ([docs/README.md](docs/README.md)) |
 
 ---
 
