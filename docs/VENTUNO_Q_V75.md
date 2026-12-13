@@ -143,9 +143,10 @@ Measured directly on VENTUNO Q via Mesa Turnip Vulkan 1.3.318 (`/dev/dri/renderD
 #   pack_engram_fast   (Zero-numpy C 20B Engram packer)
 #   pack_vision_fast   (Zero-numpy C Qwen4-VL Q8/Q4 vision packer)
 #   test_v75_verify    (DSP kernel accuracy, bandwidth & 3.31 GiB IOVA test suite)
+#   qwen4-serve        (Interactive CLI/TUI server launcher copied from scripts/qwen4_launcher.py)
 ```
 
-Copy `build-ventuno-v75/*` and `scripts/` to your VENTUNO Q board (e.g., `~/hexagon-qwen4/`).
+Copy `build-ventuno-v75/*` (and `scripts/` for packing) to your VENTUNO Q board (e.g., `~/hexagon-qwen4/`).
 
 ### 3.2 Verify Hexagon v75 DSP on Board
 ```bash
@@ -183,7 +184,40 @@ Optional: pack the `22.8 MiB` `qwen4_loop.bin` sidecar from `rapid-mlx/Adaptive-
 python3 scripts/pack_loop_sidecar.py /path/to/loop_adapter_dir -o "$QWEN4_PACKED_DIR/qwen4_loop.bin"
 ```
 
-### 3.4 Run Inference
+### 3.4 Launch HTTP/SSE Server with Interactive TUI Launcher (`./qwen4-serve`)
+
+`build_ventuno_v75.sh` bundles [`scripts/qwen4_launcher.py`](../scripts/qwen4_launcher.py) directly into `build-ventuno-v75/qwen4-serve` (and `./qwen4-serve` at the repo root). It requires only Python 3 stdlib (zero third-party packages), auto-detects binaries, `libqwen4_skel.so`, packed weights, and `taskset -c 0-3` big-core pinning, and provides 6 hardware-verified presets:
+
+| Preset Key | Description | Key Configuration | Measured VENTUNO Q Performance |
+| --- | --- | --- | --- |
+| `fast` *(Default)* | Fast Daily (`k=4 + Eq. 4`) | `dense_q4`, NPU, `T1=2100 / T2=4096 MB`, `k=4 + Eq. 4`, MTP, Q8 ViT (`72%`) | `7.1–7.9 tok/s` decode · `29.2 tok/s` prefill · `3.82 s` ViT · `128K` KV |
+| `stock` | Stock `k=8` Routing | `dense_q4`, NPU, `T1=2100 / T2=4096 MB`, full `k=8`, MTP, Q8 ViT (`72%`) | `6.47 tok/s` decode · `25.5 tok/s` prefill · `3.82 s` ViT · `128K` KV |
+| `loop-auto` | Adaptive Loop (`40→~63L`) | `dense_q4`, `qwen4_loop.bin` (`auto`), `k=4 + Eq. 4`, Strict MTP, `1.00×` KV | `5.82 tok/s` decode · `88.9%` MTP accept · `~63L` |
+| `loop-3x` | Full Loop `3x` (`72L`) | `dense_q4`, `qwen4_loop.bin` (`t3`), `k=4 + Eq. 4`, Strict MTP, `1.00×` KV | `4.97 tok/s` decode · `85.5%` MTP accept · full `72L` |
+| `precision` | 8-bit Dense Precision | `qwen4_dense.bin`, `k=8`, `T1=1024 / T2=4096 MB`, MTP, Q8 ViT | Highest numerical precision baseline (`~4.8–5.5 tok/s`) |
+| `compact` | Low-RAM Compact | `dense_q4`, `T1=1024 / T2=1024 MB`, `64K` KV, `qwen4_vision_q4.bin` (`75%`) | Half RAM footprint · `3.71 s` Q4 ViT (`277 MB`) |
+
+```bash
+# Interactive character menu (↑/↓ or 1-6 to choose preset; p/b/m/v/l/i/a to tune port, LAN bind, context, ViT, preload, idle-unload; c to preview command; Enter to start)
+./qwen4-serve
+
+# Non-interactive launch (e.g. for scripts or systemd, LAN accessible on port 8765):
+./qwen4-serve --preset fast --port 8765 --bind 0.0.0.0
+
+# List presets or preview exact command without starting:
+./qwen4-serve --list
+./qwen4-serve --preset loop-auto --dry-run
+
+# Verify live server & stream chat via SSE:
+curl -s http://127.0.0.1:8765/v1/status
+curl -N http://127.0.0.1:8765/v1/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"message":"Explain Hexagon HVX in 2 sentences.","max_tokens":64}'
+```
+
+*Server CLI flags added in [`src/qwen4_serve.h`](../src/qwen4_serve.h) & [`src/qwen4_engine.c`](../src/qwen4_engine.c)*: `--bind <ip>` (default `127.0.0.1`, set `0.0.0.0` for LAN), `--preload` (load NPU/RAM immediately on startup), `--idle-unload <sec>` (`0` = keep resident, default `300`), plus full propagation of `--t2-mb`, `--vision`, `--vit-split`, `--loop-mode`, `--mtp`, `--top-k`, and `--eq4` into `--serve` mode with graceful `SIGINT`/`SIGTERM` shutdown.
+
+### 3.5 Direct One-Shot CLI Inference
 ```bash
 # Fast everyday mode (k=4 + Eq. 4, ~7.1–7.9 tok/s decode, ~29.2 tok/s 2K prefill)
 ADSP_LIBRARY_PATH="$HOME/hexagon-qwen4;/usr/lib/rfsa/adsp;/dsp/cdsp" \

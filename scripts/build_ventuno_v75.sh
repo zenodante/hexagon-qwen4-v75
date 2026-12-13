@@ -54,5 +54,11 @@ if [ -f /src/src/test_v75_verify.c ]; then
     /src/src/test_v75_verify.c -lm -ldl -lpthread -o /out/test_v75_verify
 fi
 
+if [ -f /src/scripts/qwen4_launcher.py ]; then
+  cp /src/scripts/qwen4_launcher.py /out/qwen4-serve
+  chmod +x /out/qwen4-serve
+fi
+
 ls -lh /out/
 '
+echo "[build-ventuno-v75] Done! Deploy $OUT_DIR/* to VENTUNO Q and run: ./qwen4-serve"

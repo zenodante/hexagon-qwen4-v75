@@ -15,14 +15,21 @@ Full port details, hardware verification (`test_v75_verify`), and step-by-step r
 - **Linux FastRPC & 6 GiB Tier-2 Cache** ([`src/qwen4_engine.c`](src/qwen4_engine.c)): Decouples `Q4_HAS_HEXAGON_NPU` from Android, loads `libcdsprpc.so.1`, maps up to `3.31 GiB` contiguous FastRPC IOVA (`1,208` Tier-1 NPU slots at `--cache-mb 2100`), and expands elastic Host-RAM Tier-2 up to `6 GiB` (`--t2-mb 4096`).
 - **Cortex-A78C ARMv8.2-A `DOTPROD` (`vdotq_s32`)** ([`src/qwen4_engine.c`](src/qwen4_engine.c), [`src/qwen4_batch.h`](src/qwen4_batch.h), [`src/qwen4_vision.h`](src/qwen4_vision.h)): Adds `Q4_HAS_ARM_DOT` for CPUs without `i8mm` (**`12.76×` Q4 / `10.41×` Q8** speedup over scalar FP32).
 - **Dual-Chip Hexagon v75 Vision Encoder (`15.07 s → 3.83 s`, `3.93×`)** ([`src/qwen4_skel.c`](src/qwen4_skel.c), [`src/qwen4_vision.h`](src/qwen4_vision.h), [`src/pack_vision_fast.c`](src/pack_vision_fast.c)): Adds `Q4_OP_Q8_GEMM_LARGE` (zero extra VTCM, branchless HVX tail reductions) + `pthread` Dual-Chip NPU/CPU token split (`--vit-split 72`, `0` extra permanent IOVA via idle `ec->miss_buf` reuse) for 100% lossless Q8 `g64` ViT (`3.83 s` on `448×256` = 112 visual tokens, `48.2 GMAC/s`, verbatim OCR), plus optional 4-bit `Q4VS` v2 (`pack_vision.py --q4` / `--vision qwen4_vision_q4.bin`, `277 MB`, `3.71 s`).
+- **Interactive CLI Server Launcher (`./qwen4-serve`)** ([`scripts/qwen4_launcher.py`](scripts/qwen4_launcher.py), [`src/qwen4_serve.h`](src/qwen4_serve.h)): Zero-dependency Python 3 TUI menu with 6 hardware-verified VENTUNO Q presets (`fast`, `stock`, `loop-auto`, `loop-3x`, `precision`, `compact`), auto-detection of binaries/weights/big-core affinity, live hotkey tuning (port, `127.0.0.1`/`0.0.0.0` LAN bind, 64K/128K KV, Q8/Q4 ViT, preload, idle-unload), and clean `SIGINT` shutdown.
 - **Runtime `k=4 + Eq. 4` Rescaling & Zero-`numpy` Packing**: Adds `--top-k <1..8> --eq4` (EMNLP 2026 *"Watch Your Norms"*), zero-dependency C packers ([`src/pack_engram_fast.c`](src/pack_engram_fast.c), [`src/pack_vision_fast.c`](src/pack_vision_fast.c)), pure-Python MTP shortlist packing, Docker cross-build ([`scripts/build_ventuno_v75.sh`](scripts/build_ventuno_v75.sh)), and hardware verification harness ([`src/test_v75_verify.c`](src/test_v75_verify.c)).
 
 ### Quick Start (VENTUNO Q / Hexagon v75 Linux)
 ```bash
-# 1. Cross-compile DSP skeleton + Linux aarch64 binaries (via Docker)
+# 1. Cross-compile DSP skeleton, Linux aarch64 engine, packers & qwen4-serve launcher (via Docker)
 ./scripts/build_ventuno_v75.sh
+# Copy build-ventuno-v75/* to VENTUNO Q (e.g. ~/hexagon-qwen4/)
 
-# 2. Run on VENTUNO Q (pin to the 4 Cortex-A78C big cores with taskset -c 0-3!)
+# 2. Interactive TUI Server Launcher (select preset with ↑/↓ or 1-6, Enter to start HTTP/SSE server)
+./qwen4-serve
+# Or non-interactive direct launch (LAN accessible on port 8765):
+./qwen4-serve --preset fast --port 8765 --bind 0.0.0.0
+
+# 3. Direct one-shot CLI generation (pin to the 4 Cortex-A78C big cores with taskset -c 0-3!)
 ADSP_LIBRARY_PATH="$HOME/hexagon-qwen4;/usr/lib/rfsa/adsp;/dsp/cdsp" \
 taskset -c 0-3 "$HOME/hexagon-qwen4/qwen4_ventuno" \
   --dir /path/to/qwen4-packed --dense qwen4_dense_q4.bin \

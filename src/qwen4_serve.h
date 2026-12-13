@@ -26,10 +26,14 @@
 typedef struct {
     char dir[256];
     char dense_name[128];
+    char vision_name[128];
+    char bind_addr[64];
     char state_dir[256];
     int  nthreads;
     int  cache_mb;
+    int  t2_mb;
     int  max_seq;
+    int  idle_unload_s;
     int  use_npu;
     int  npu_moe_only;
     int  standalone_npu;
@@ -58,6 +62,22 @@ typedef struct {
 } q4_server_t;
 
 static q4_server_t g_srv;
+
+/* Optional CLI server overrides (preserves JNI run_http_server_ex ABI unchanged) */
+static const char *g_srv_cfg_bind          = "127.0.0.1";
+static const char *g_srv_cfg_vision        = "qwen4_vision.bin";
+static int         g_srv_cfg_t2_mb         = -1;
+static int         g_srv_cfg_mtp           = -1;
+static int         g_srv_cfg_loop_mode     = Q4_LOOP_OFF;
+static int         g_srv_cfg_preload       = 0;
+static int         g_srv_cfg_idle_unload_s = 300;
+
+static void srv_sig_handler(int sig) {
+    (void)sig;
+    atomic_store(&g_srv.abort_gen, 1);
+    atomic_store(&g_srv.stop_server, 1);
+    if (g_srv.sfd >= 0) shutdown(g_srv.sfd, SHUT_RDWR);
+}
 
 /* ---------------- Q4ST v4 Split Mutable State + Append-Only .kvlog ---------------- */
 #define Q4ST_MAGIC 0x54533451u /* "Q4ST" */
@@ -533,9 +553,11 @@ static int srv_ensure_loaded_locked(void) {
         g_srv.model.t2_mem_floor_mb = g_srv.standalone_npu ? 950 : 750;
         snprintf(g_srv.model.kvswap_dir, sizeof(g_srv.model.kvswap_dir), "%s", g_srv.state_dir);
         mtp_rc = q4_mtp_load(&g_srv.mtp, &g_srv.model, g_srv.dir, 434, 2);
-        expert_cache_attach_tier2(&g_srv.model.experts,
-                                  g_srv.standalone_npu ? 512 : 1024,
-                                  g_srv.standalone_npu ? 1000 : 750);
+        if (g_srv.t2_mb > 0) {
+            expert_cache_attach_tier2(&g_srv.model.experts,
+                                      g_srv.t2_mb,
+                                      g_srv.standalone_npu ? 1000 : 750);
+        }
         char lpath[512];
         snprintf(lpath, sizeof(lpath), "%s/qwen4_loop.bin", g_srv.dir);
         if (access(lpath, R_OK) == 0) {
@@ -1268,7 +1290,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
         const char *vev = "data: {\"status\":\"vision\"}\n\n";
         send_all(cfd, vev, strlen(vev));
         char vpath[512];
-        snprintf(vpath, sizeof(vpath), "%s/qwen4_vision.bin", g_srv.dir);
+        snprintf(vpath, sizeof(vpath), "%s/%s", g_srv.dir, g_srv.vision_name);
         q4_vis_img_in_t vin[Q4_MAX_CHAT_IMAGES];
         int vcounts[Q4_MAX_CHAT_IMAGES] = {0};
         int vghs[Q4_MAX_CHAT_IMAGES] = {0};
@@ -1968,7 +1990,7 @@ static void *client_thread(void *arg) {
         int qsa_active = (pos >= (Q4_QSA_TOPK * Q4_QSA_BLOCK + Q4_QSA_BLOCK));
         int standalone = g_srv.standalone_npu;
         char vpath[512], lpath[512];
-        snprintf(vpath, sizeof(vpath), "%s/qwen4_vision.bin", g_srv.dir);
+        snprintf(vpath, sizeof(vpath), "%s/%s", g_srv.dir, g_srv.vision_name);
         int vision_ready = (access(vpath, R_OK) == 0);
         snprintf(lpath, sizeof(lpath), "%s/qwen4_loop.bin", g_srv.dir);
         int loop_available = loaded ? g_srv.model.loop.loaded : (access(lpath, R_OK) == 0);
@@ -1991,10 +2013,15 @@ static void *client_thread(void *arg) {
         snprintf(st_id, sizeof(st_id), "%s", g_srv.active_state_id);
         pthread_mutex_unlock(&g_srv.mu);
 
-        char js[1408];
+        char js[1664];
+        int vit_split = 0;
+#ifdef Q4_HAS_HEXAGON_NPU
+        vit_split = g_q4v_use_npu ? g_q4v_npu_pct : 0;
+#endif
         snprintf(js, sizeof(js),
             "{\"ok\":true,\"loaded\":%s,\"loading\":%s,\"busy\":%s,\"mode\":\"%s\",\"mtp\":%s,"
             "\"mtp_accept\":%.1f,\"npu_ready\":%s,\"standalone_npu\":%s,\"qsa_active\":%s,\"vision_ready\":%s,"
+            "\"vision_file\":\"%s\",\"vit_split\":%d,\"top_k\":%d,\"eq4\":%s,\"t2_mb\":%d,\"bind\":\"%s\","
             "\"loop_available\":%s,\"loop_mode\":\"%s\","
             "\"state_id\":\"%s\",\"tok_s\":%.2f,\"pos\":%d,\"max_seq\":%d,\"cache_hit\":%.1f,\"mem_avail_mb\":%ld,"
             "\"t1_slots\":%d,\"t2_slots\":%d,\"kvswap_pages\":%d,\"spec_hit_rate\":%.1f,\"adp\":\"%s\"}",
@@ -2002,6 +2029,8 @@ static void *client_thread(void *arg) {
             is_q4 ? "4bit" : "8bit", mtp_on ? "true" : "false",
             mtp_acc, npu_ready ? "true" : "false", standalone ? "true" : "false",
             qsa_active ? "true" : "false", vision_ready ? "true" : "false",
+            g_srv.vision_name, vit_split, g_moe_active_k, g_moe_eq4 ? "true" : "false",
+            g_srv.t2_mb, g_srv.bind_addr,
             loop_available ? "true" : "false", q4_loop_mode_str(loop_mode),
             st_id, lts, pos, g_srv.max_seq, hit_pct, get_mem_avail_mb(),
             t1_slots, t2_slots, kvswap_pages, spec_hit_rate, adp_str);
@@ -2277,7 +2306,8 @@ static void *idle_watchdog_thread(void *arg) {
     while (!atomic_load(&g_srv.stop_server)) {
         sleep(15);
         pthread_mutex_lock(&g_srv.mu);
-        if (g_srv.loaded && !g_srv.busy && (now_s() - g_srv.last_active_s) > 300.0) {
+        if (g_srv.idle_unload_s > 0 && g_srv.loaded && !g_srv.busy &&
+            (now_s() - g_srv.last_active_s) > (double)g_srv.idle_unload_s) {
             if (g_srv.model.state.pos > 0) {
                 char ap[512];
                 size_t bytes = 0;
@@ -2287,7 +2317,7 @@ static void *idle_watchdog_thread(void *arg) {
                     HEXA_LOG("[HEXA-SRV] Auto-saved idle checkpoint (%zu bytes, pos=%d)", bytes, g_srv.model.state.pos);
                 }
             }
-            HEXA_LOG("[HEXA-SRV] 5m idle -> auto-unloading model to free RAM");
+            HEXA_LOG("[HEXA-SRV] %ds idle -> auto-unloading model to free RAM", g_srv.idle_unload_s);
             srv_unload_locked();
         }
         pthread_mutex_unlock(&g_srv.mu);
@@ -2302,18 +2332,29 @@ static int run_http_server_ex(int port, const char *dir, const char *dense_name,
     memset(&g_srv, 0, sizeof(g_srv));
     snprintf(g_srv.dir, sizeof(g_srv.dir), "%s", dir);
     snprintf(g_srv.dense_name, sizeof(g_srv.dense_name), "%s", dense_name);
+    snprintf(g_srv.vision_name, sizeof(g_srv.vision_name), "%s",
+             (g_srv_cfg_vision && g_srv_cfg_vision[0]) ? g_srv_cfg_vision : "qwen4_vision.bin");
+    snprintf(g_srv.bind_addr, sizeof(g_srv.bind_addr), "%s",
+             (!standalone && g_srv_cfg_bind && g_srv_cfg_bind[0]) ? g_srv_cfg_bind : "127.0.0.1");
     if (state_dir && state_dir[0]) snprintf(g_srv.state_dir, sizeof(g_srv.state_dir), "%s", state_dir);
     else snprintf(g_srv.state_dir, sizeof(g_srv.state_dir), "%s", dir);
     g_srv.nthreads = nthreads;
     g_srv.cache_mb = cache_mb;
+    g_srv.t2_mb    = (g_srv_cfg_t2_mb >= 0) ? g_srv_cfg_t2_mb : (standalone ? 512 : 1024);
     g_srv.max_seq  = (max_seq < 65536) ? 65536 : max_seq;
     if (g_srv.max_seq > Q4_KV_PAGE_TOKENS * Q4_KV_MAX_PAGES) g_srv.max_seq = Q4_KV_PAGE_TOKENS * Q4_KV_MAX_PAGES;
+    g_srv.idle_unload_s = standalone ? 300 : g_srv_cfg_idle_unload_s;
     g_srv.use_npu  = use_npu;
     g_srv.npu_moe_only = npu_moe_only;
     g_srv.standalone_npu = standalone;
-    g_srv.mtp_wanted = 1;
+    g_srv.mtp_wanted = (g_srv_cfg_mtp >= 0) ? (g_srv_cfg_mtp > 0) : 1;
+    g_srv.loop_mode  = g_srv_cfg_loop_mode;
     g_srv.sfd = -1;
     pthread_mutex_init(&g_srv.mu, NULL);
+    if (!standalone) {
+        signal(SIGINT, srv_sig_handler);
+        signal(SIGTERM, srv_sig_handler);
+    }
 
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) { perror("socket"); return 1; }
@@ -2324,18 +2365,38 @@ static int run_http_server_ex(int port, const char *dir, const char *dense_name,
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); /* 127.0.0.1 ONLY */
+    if (inet_pton(AF_INET, g_srv.bind_addr, &addr.sin_addr) != 1) {
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        snprintf(g_srv.bind_addr, sizeof(g_srv.bind_addr), "127.0.0.1");
+    }
 
     if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { perror("bind"); close(sfd); return 2; }
     if (listen(sfd, 16) != 0) { perror("listen"); close(sfd); return 3; }
     g_srv.sfd = sfd;
 
+    if (!standalone && g_srv_cfg_preload) {
+        HEXA_LOG("[HEXA-SRV] Preloading model into NPU/RAM...");
+        pthread_mutex_lock(&g_srv.mu);
+        g_srv.busy = 1;
+        int prc = srv_ensure_loaded_locked();
+        g_srv.busy = 0;
+        pthread_mutex_unlock(&g_srv.mu);
+        if (prc != 0) {
+            HEXA_LOG("[HEXA-SRV] Preload failed (rc=%d), aborting startup", prc);
+            close(sfd);
+            g_srv.sfd = -1;
+            return 4;
+        }
+    }
+
     pthread_t wd;
     pthread_create(&wd, NULL, idle_watchdog_thread, NULL);
     pthread_detach(wd);
 
-    HEXA_LOG("[HEXA-SRV] Listening on http://127.0.0.1:%d (dir=%s, dense=%s, cache=%dMB, npu=%d, standalone=%d)",
-             port, g_srv.dir, g_srv.dense_name, g_srv.cache_mb, g_srv.use_npu, standalone);
+    HEXA_LOG("[HEXA-SRV] Listening on http://%s:%d (dir=%s, dense=%s, vision=%s, t1=%dMB, t2=%dMB, top_k=%d, eq4=%d, mtp=%d, loop=%s, max_seq=%d, npu=%d)",
+             g_srv.bind_addr, port, g_srv.dir, g_srv.dense_name, g_srv.vision_name,
+             g_srv.cache_mb, g_srv.t2_mb, g_moe_active_k, g_moe_eq4, g_srv.mtp_wanted,
+             q4_loop_mode_str(g_srv.loop_mode), g_srv.max_seq, g_srv.use_npu);
 
     pthread_attr_t cattr;
     pthread_attr_init(&cattr);

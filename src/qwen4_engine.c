@@ -4384,10 +4384,14 @@ int main(int argc, char **argv) {
     float loop_tau1_ov = -1.0f, loop_tau2_ov = -1.0f, loop_omega_ov = -1.0f;
     int loop_syn_log = 0;
     int serve_port = 0;
+    const char *serve_bind = "127.0.0.1";
+    int serve_preload = 0;
+    int serve_idle_unload = 300;
     int prefill_bench = 0;
     int needle_bench = 0;
     int needle_pos = 128;
     int mtp_k = 0;
+    int mtp_user = 0;
     int npu_hc = 1;
     int npu_gemm_out = 1;
     float mtp_margin = 0.40f;
@@ -4422,10 +4426,13 @@ int main(int argc, char **argv) {
 #endif
         else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) max_seq = atoi(argv[++i]);
         else if (strcmp(argv[i], "--serve") == 0 && i + 1 < argc) serve_port = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) serve_bind = argv[++i];
+        else if (strcmp(argv[i], "--preload") == 0) serve_preload = 1;
+        else if (strcmp(argv[i], "--idle-unload") == 0 && i + 1 < argc) serve_idle_unload = atoi(argv[++i]);
         else if (strcmp(argv[i], "--prefill-bench") == 0 && i + 1 < argc) prefill_bench = atoi(argv[++i]);
         else if (strcmp(argv[i], "--needle-bench") == 0 && i + 1 < argc) needle_bench = atoi(argv[++i]);
         else if (strcmp(argv[i], "--needle-pos") == 0 && i + 1 < argc) needle_pos = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) mtp_k = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) { mtp_k = atoi(argv[++i]); mtp_user = 1; }
         else if (strcmp(argv[i], "--mtp-margin") == 0 && i + 1 < argc) { mtp_margin = (float)atof(argv[++i]); mtp_thr_user = 1; }
         else if (strcmp(argv[i], "--k2-margin") == 0 && i + 2 < argc) {
             k2_m1 = (float)atof(argv[++i]); k2_m2 = (float)atof(argv[++i]); mtp_thr_user = 1;
@@ -4573,6 +4580,13 @@ int main(int argc, char **argv) {
     }
 
     if (serve_port > 0) {
+        g_srv_cfg_bind          = serve_bind;
+        g_srv_cfg_vision        = vision_name;
+        g_srv_cfg_t2_mb         = t2_mb;
+        g_srv_cfg_mtp           = mtp_user ? mtp_k : -1;
+        g_srv_cfg_loop_mode     = loop_mode_str ? q4_loop_mode_parse(loop_mode_str) : Q4_LOOP_OFF;
+        g_srv_cfg_preload       = serve_preload;
+        g_srv_cfg_idle_unload_s = serve_idle_unload;
         return run_http_server(serve_port, dir, dense_name, nthreads, cache_mb, max_seq, use_npu, npu_moe_only);
     }
 
