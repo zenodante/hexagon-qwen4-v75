@@ -23,7 +23,6 @@ import termios
 import threading
 import time
 import tty
-import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -88,10 +87,10 @@ class Preset:
 PRESETS: List[Preset] = [
     Preset(
         key="fast",
-        title="极速日常档 / Fast Daily (k=4 + Eq. 4)",
-        badge="推荐",
-        summary="4-bit Dense + Hexagon v75 NPU + k=4 Eq. 4 路由 + 原生 4-bit MTP + 无损 Q8 双芯视觉",
-        metrics="Decode 7.1–7.9 tok/s | 2K Prefill 29.2 tok/s | ViT 3.82s (无损 Q8) | 128K KV",
+        title="Fast Daily (k=4 + Eq. 4)",
+        badge="Recommended",
+        summary="4-bit Dense + Hexagon v75 NPU + k=4 Eq. 4 routing + 4-bit MTP + Dual-Chip Q8 ViT",
+        metrics="Decode 7.1-7.9 tok/s | 2K Prefill 29.2 tok/s | ViT 3.82s (Lossless Q8) | 128K KV",
         dense="qwen4_dense_q4.bin",
         use_npu=True,
         threads=4,
@@ -109,10 +108,10 @@ PRESETS: List[Preset] = [
     ),
     Preset(
         key="stock",
-        title="满血原版档 / Stock k=8",
-        badge="原版路由",
-        summary="完整 8 专家原版 MoE 路由 + 4-bit Dense + NPU + MTP + 无损 Q8 双芯视觉",
-        metrics="Decode 6.47 tok/s | 2K Prefill 25.5 tok/s | ViT 3.82s (无损 Q8) | 128K KV",
+        title="Stock Routing (k=8)",
+        badge="Full MoE",
+        summary="Full 8-expert stock MoE routing + 4-bit Dense + NPU + MTP + Dual-Chip Q8 ViT",
+        metrics="Decode 6.47 tok/s | 2K Prefill 25.5 tok/s | ViT 3.82s (Lossless Q8) | 128K KV",
         dense="qwen4_dense_q4.bin",
         use_npu=True,
         threads=4,
@@ -130,10 +129,10 @@ PRESETS: List[Preset] = [
     ),
     Preset(
         key="loop-auto",
-        title="自适应深度思考 / Adaptive Loop Auto (40→~63L)",
-        badge="深度推理",
-        summary="k=4 Eq. 4 + 22.8 MiB Q4LP 循环深度 (Auto) + Loop-Aware Strict MTP + 1.00x KV 内存",
-        metrics="Decode 5.82 tok/s | MTP 88.9% | ~63 有效层 (0 额外 KV) | 128K KV",
+        title="Adaptive Recurrent Depth (Auto, 40->~63L)",
+        badge="Deep Reason",
+        summary="k=4 Eq. 4 + 22.8 MiB Q4LP Auto Loop + Loop-Aware Strict MTP in 1.00x KV RAM",
+        metrics="Decode 5.82 tok/s | MTP 88.9% | ~63 effective layers (0 extra KV) | 128K KV",
         dense="qwen4_dense_q4.bin",
         use_npu=True,
         threads=4,
@@ -152,10 +151,10 @@ PRESETS: List[Preset] = [
     ),
     Preset(
         key="loop-3x",
-        title="满血 72 层深度推理 / Full Loop 3x (72L)",
-        badge="最强推理",
-        summary="k=4 Eq. 4 + Q4LP 强制 3x 循环 (全 72 有效层) + Strict MTP，面向高难代码/数学",
-        metrics="Decode 4.97 tok/s | MTP 85.5% | 全 72 有效层 (1.00x KV) | 128K KV",
+        title="Full 72-Layer Recurrent Depth (Loop 3x)",
+        badge="Max Depth",
+        summary="k=4 Eq. 4 + Q4LP forced 3x core loop (72 effective layers) + Strict MTP for hard code/math",
+        metrics="Decode 4.97 tok/s | MTP 85.5% | Full 72 effective layers (1.00x KV) | 128K KV",
         dense="qwen4_dense_q4.bin",
         use_npu=True,
         threads=4,
@@ -174,10 +173,10 @@ PRESETS: List[Preset] = [
     ),
     Preset(
         key="precision",
-        title="高精度 8-bit 稠密档 / Precision Q8 Dense (k=8)",
-        badge="最高精度",
-        summary="8-bit 原始稠密权重 (qwen4_dense.bin) + 完整 k=8 路由 + NPU + 无损 Q8 视觉",
-        metrics="Decode ~4.8–5.5 tok/s | 全 8-bit Dense + k=8 最高数值精度 | 128K KV",
+        title="Precision 8-bit Dense (k=8)",
+        badge="High Prec",
+        summary="Original 8-bit dense weights (qwen4_dense.bin) + full k=8 routing + NPU + Lossless Q8 ViT",
+        metrics="Decode ~4.8-5.5 tok/s | Full 8-bit Dense + k=8 reference precision | 128K KV",
         dense="qwen4_dense.bin",
         use_npu=True,
         threads=4,
@@ -195,10 +194,10 @@ PRESETS: List[Preset] = [
     ),
     Preset(
         key="compact",
-        title="低内存紧凑档 / Low-RAM Compact (64K + Q4 ViT)",
-        badge="省内存",
-        summary="缩减 T1/T2 缓存 (1G+1G) + 64K KV + 4-bit 紧凑视觉 (277 MB)，留出更多系统 RAM",
-        metrics="RAM 占用减半 | ViT 3.71s (Q4 277 MB, 无 Q4 时回退 Q8) | 64K KV",
+        title="Low-RAM Compact (64K + Q4 ViT)",
+        badge="Low RAM",
+        summary="Reduced T1/T2 caches (1G+1G) + 64K KV + 4-bit compact vision (277 MB) for tighter RAM budgets",
+        metrics="Half RAM cache footprint | ViT 3.71s (Q4 277 MB, falls back to Q8) | 64K KV",
         dense="qwen4_dense_q4.bin",
         use_npu=True,
         threads=4,
@@ -245,7 +244,7 @@ class LaunchConfig:
         self.vision_file = p.vision_file
         self.vit_split = p.vit_split
         self.pin_cores = p.pin_cores
-        # Graceful fallback if compact preset's Q4 vision file isn't packed yet
+        # Graceful fallback if compact preset's Q4 vision file is not packed yet
         if self.model_dir and not (Path(self.model_dir) / self.vision_file).is_file():
             if (Path(self.model_dir) / "qwen4_vision.bin").is_file():
                 self.vision_file = "qwen4_vision.bin"
@@ -253,13 +252,6 @@ class LaunchConfig:
 
 
 # ----------------------------- Auto-Detection -----------------------------
-
-def disp_width(text: str) -> int:
-    w = 0
-    for ch in text:
-        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-    return w
-
 
 def detect_bin_dir(explicit: Optional[str]) -> str:
     script_dir = Path(__file__).resolve().parent
@@ -396,7 +388,6 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
     existing_adsp = env.get("ADSP_LIBRARY_PATH", "")
     if existing_adsp:
         adsp_parts.append(existing_adsp)
-    # Deduplicate preserving order
     dedup: List[str] = []
     for part in adsp_parts:
         if part and part not in dedup:
@@ -416,16 +407,16 @@ def validate_launch(cfg: LaunchConfig) -> List[str]:
     st = probe_files(cfg.model_dir, cfg.bin_dir)
     errs: List[str] = []
     if not st["bin"]:
-        errs.append(f"找不到可执行文件: {detect_binary_path(cfg.bin_dir)}")
+        errs.append(f"Engine binary not found: {detect_binary_path(cfg.bin_dir)}")
     if p.use_npu and not st["skel"]:
-        errs.append(f"找不到 Hexagon v75 DSP 库: {Path(cfg.bin_dir) / 'libqwen4_skel.so'}")
+        errs.append(f"Hexagon v75 DSP library not found: {Path(cfg.bin_dir) / 'libqwen4_skel.so'}")
     if not st["tok"] or not st["experts"]:
-        errs.append(f"模型目录缺少 qwen4_tok.bin 或 qwen4_experts.bin: {cfg.model_dir}")
+        errs.append(f"Model dir missing qwen4_tok.bin or qwen4_experts.bin: {cfg.model_dir}")
     dense_path = Path(cfg.model_dir) / p.dense
     if not dense_path.is_file():
-        errs.append(f"所选配置需要稠密权重文件: {dense_path}")
+        errs.append(f"Selected preset requires dense weights: {dense_path}")
     if p.requires_loop and not st["loop"]:
-        errs.append(f"所选深度循环配置需要 qwen4_loop.bin: {Path(cfg.model_dir) / 'qwen4_loop.bin'}")
+        errs.append(f"Selected loop preset requires sidecar: {Path(cfg.model_dir) / 'qwen4_loop.bin'}")
     return errs
 
 
@@ -438,7 +429,6 @@ def read_key() -> str:
         tty.setraw(fd)
         ch = os.read(fd, 1)
         if ch == b"\x1b":
-            # Possible escape sequence (arrow keys)
             os.set_blocking(fd, False)
             try:
                 rest = os.read(fd, 8)
@@ -478,23 +468,23 @@ def prompt_line(label: str, default: str) -> str:
 
 def badge_str(ok: bool, name: str) -> str:
     if ok:
-        return clr(f"✓{name}", C.GREEN)
-    return clr(f"✗{name}", C.DIM)
+        return clr(f"[OK] {name}", C.GREEN)
+    return clr(f"[--] {name}", C.DIM)
 
 
 def render_tui(cfg: LaunchConfig, notice: str = "") -> None:
     st = probe_files(cfg.model_dir, cfg.bin_dir)
     p = cfg.preset()
     cols = shutil.get_terminal_size((96, 30)).columns
-    w = min(max(cols - 2, 72), 104)
-    line = "─" * (w - 2)
+    w = min(max(cols - 2, 76), 104)
+    line = "-" * (w - 2)
 
     out: List[str] = [C.CLEAR]
-    out.append(clr(f"┌{line}┐", C.CYAN))
-    title = " hexagon-qwen4-v75 · Arduino VENTUNO Q (QCS8275 / Hexagon v75) 服务启动器 "
-    pad = max(0, (w - 2) - disp_width(title))
-    out.append(clr("│", C.CYAN) + clr(title, C.BOLD, C.WHITE) + (" " * pad) + clr("│", C.CYAN))
-    out.append(clr(f"└{line}┘", C.CYAN))
+    out.append(clr(f"+{line}+", C.CYAN))
+    title = " hexagon-qwen4-v75 | Arduino VENTUNO Q (QCS8275 / Hexagon v75) Server Launcher "
+    pad = max(0, (w - 2) - len(title))
+    out.append(clr("|", C.CYAN) + clr(title[:w - 2], C.BOLD, C.WHITE) + (" " * pad) + clr("|", C.CYAN))
+    out.append(clr(f"+{line}+", C.CYAN))
 
     # Environment status bar
     badges = "  ".join([
@@ -507,20 +497,20 @@ def render_tui(cfg: LaunchConfig, notice: str = "") -> None:
         badge_str(st["vit_q8"], "ViT-Q8"),
         badge_str(st["vit_q4"], "ViT-Q4"),
     ])
-    out.append(f"  {clr('权重目录', C.DIM)}: {cfg.model_dir}")
-    out.append(f"  {clr('程序目录', C.DIM)}: {cfg.bin_dir}")
-    out.append(f"  {clr('组件探测', C.DIM)}: {badges}")
+    out.append(f"  {clr('Model Dir', C.DIM)} : {cfg.model_dir}")
+    out.append(f"  {clr('Bin Dir  ', C.DIM)} : {cfg.bin_dir}")
+    out.append(f"  {clr('Detected ', C.DIM)} : {badges}")
     out.append("")
 
     # Preset list
-    out.append(clr("  [配置组合预设]  ↑/↓ 或 1-6 选择，Enter 启动服务", C.BOLD, C.YELLOW))
+    out.append(clr("  [Configuration Presets]  Up/Down or 1-6 to select, Enter to launch", C.BOLD, C.YELLOW))
     for i, item in enumerate(PRESETS):
         sel = (i == cfg.preset_idx)
         missing = (item.requires_loop and not st["loop"]) or not (Path(cfg.model_dir) / item.dense).is_file()
-        prefix = " ▸ " if sel else "   "
+        prefix = " > " if sel else "   "
         tag = f"[{item.badge}]"
-        warn = " (缺权重)" if missing else ""
-        row = f"{prefix}{i + 1}. {item.title}  {tag}{warn}"
+        warn = " (missing weights)" if missing else ""
+        row = f"{prefix}{i + 1}. {item.title:<42} {tag}{warn}"
         if sel:
             out.append(clr(row, C.BOLD, C.WHITE, C.BG_SEL))
         elif missing:
@@ -530,30 +520,30 @@ def render_tui(cfg: LaunchConfig, notice: str = "") -> None:
 
     out.append("")
     # Selected preset details
-    out.append(clr(f"  ┌─ 当前选中: {p.title} ", C.CYAN))
-    out.append(f"  │ 方案说明 : {p.summary}")
-    out.append(f"  │ 实板性能 : {clr(p.metrics, C.GREEN)}")
+    out.append(clr(f"  +-- Selected: {p.title} ", C.CYAN))
+    out.append(f"  | Summary  : {p.summary}")
+    out.append(f"  | Measured : {clr(p.metrics, C.GREEN)}")
     out.append(
-        f"  │ 核心参数 : dense={p.dense} | top_k={p.top_k}{' + Eq.4' if p.eq4 else ''} "
+        f"  | Params   : dense={p.dense} | top_k={p.top_k}{' + Eq.4' if p.eq4 else ''} "
         f"| MTP={p.mtp} | Loop={p.loop_mode} | T1={p.cache_mb}MB / T2={p.t2_mb}MB"
     )
-    out.append(clr("  └" + "─" * (w - 4), C.CYAN))
+    out.append(clr("  +" + "-" * (w - 4), C.CYAN))
     out.append("")
 
     # Runtime options
-    bind_desc = "0.0.0.0 (局域网可访问)" if cfg.bind == "0.0.0.0" else f"{cfg.bind} (仅本机)"
+    bind_desc = "0.0.0.0 (LAN)" if cfg.bind == "0.0.0.0" else f"{cfg.bind} (localhost)"
     ctx_desc = f"{cfg.max_seq // 1024}K ({cfg.max_seq})"
     vit_desc = f"{cfg.vision_file} (NPU {cfg.vit_split}%)" if cfg.vit_split > 0 else f"{cfg.vision_file} (CPU)"
-    preload_desc = "On (启动即加载 NPU)" if cfg.preload else "Off (首次请求懒加载)"
-    idle_desc = "常驻不卸载 (0s)" if cfg.idle_unload == 0 else f"{cfg.idle_unload}s 空闲自动卸载"
-    pin_desc = f"taskset -c {cfg.pin_cores} (4×A78C大核)" if cfg.pin_cores else "不绑核"
+    preload_desc = "On (eager load)" if cfg.preload else "Off (lazy load)"
+    idle_desc = "Disabled (resident)" if cfg.idle_unload == 0 else f"{cfg.idle_unload}s auto-unload"
+    pin_desc = f"taskset -c {cfg.pin_cores} (4xA78C)" if cfg.pin_cores else "Off"
 
-    out.append(clr("  [服务运行参数]  按对应字母快捷键实时调整", C.BOLD, C.YELLOW))
-    out.append(f"    {clr('[p]', C.CYAN)} 端口 Port      : {clr(str(cfg.port), C.BOLD)}      {clr('[b]', C.CYAN)} 监听 Bind : {clr(bind_desc, C.BOLD)}")
-    out.append(f"    {clr('[m]', C.CYAN)} 上下文 MaxSeq  : {clr(ctx_desc, C.BOLD)}      {clr('[v]', C.CYAN)} 视觉 ViT  : {clr(vit_desc, C.BOLD)}")
-    out.append(f"    {clr('[l]', C.CYAN)} 预加载 Preload : {clr(preload_desc, C.BOLD)}   {clr('[i]', C.CYAN)} 空闲卸载  : {clr(idle_desc, C.BOLD)}")
-    out.append(f"    {clr('[a]', C.CYAN)} 大核绑定 Pin   : {clr(pin_desc, C.BOLD)}")
-    out.append(f"    {clr('[d]', C.CYAN)} 修改权重目录    {clr('[e]', C.CYAN)} 修改程序目录    {clr('[c]', C.CYAN)} 预览启动命令    {clr('[q]', C.CYAN)} 退出")
+    out.append(clr("  [Runtime Options]  Press hotkey to toggle or edit", C.BOLD, C.YELLOW))
+    out.append(f"    {clr('[p]', C.CYAN)} Port        : {clr(f'{cfg.port:<20}', C.BOLD)} {clr('[b]', C.CYAN)} Bind        : {clr(bind_desc, C.BOLD)}")
+    out.append(f"    {clr('[m]', C.CYAN)} Max Context : {clr(f'{ctx_desc:<20}', C.BOLD)} {clr('[v]', C.CYAN)} Vision      : {clr(vit_desc, C.BOLD)}")
+    out.append(f"    {clr('[l]', C.CYAN)} Preload     : {clr(f'{preload_desc:<20}', C.BOLD)} {clr('[i]', C.CYAN)} Idle Unload : {clr(idle_desc, C.BOLD)}")
+    out.append(f"    {clr('[a]', C.CYAN)} CPU Pinning : {clr(pin_desc, C.BOLD)}")
+    out.append(f"    {clr('[d]', C.CYAN)} Model Dir    {clr('[e]', C.CYAN)} Bin Dir      {clr('[c]', C.CYAN)} Preview Cmd    {clr('[q]', C.CYAN)} Quit")
 
     if notice:
         out.append("")
@@ -565,11 +555,10 @@ def render_tui(cfg: LaunchConfig, notice: str = "") -> None:
 
 def run_interactive_menu(cfg: LaunchConfig) -> bool:
     if not sys.stdin.isatty():
-        # Fallback numeric prompt for non-TTY stdin
-        print("=== hexagon-qwen4-v75 服务启动器 (非交互终端模式) ===")
+        print("=== hexagon-qwen4-v75 Server Launcher (non-TTY mode) ===")
         for i, p in enumerate(PRESETS, 1):
-            print(f"  {i}. [{p.key}] {p.title} — {p.metrics}")
-        ans = input("请输入序号 [1]: ").strip()
+            print(f"  {i}. [{p.key}] {p.title} -- {p.metrics}")
+        ans = input("Select preset number [1]: ").strip()
         if ans.isdigit() and 1 <= int(ans) <= len(PRESETS):
             cfg.apply_preset(int(ans) - 1)
         return True
@@ -610,28 +599,28 @@ def run_interactive_menu(cfg: LaunchConfig) -> bool:
             elif key in ("a", "A"):
                 cfg.pin_cores = "" if cfg.pin_cores else "0-3"
             elif key in ("p", "P"):
-                raw = prompt_line("输入监听端口 (1024-65535)", str(cfg.port))
+                raw = prompt_line("Enter listen port (1-65535)", str(cfg.port))
                 sys.stdout.write(C.HIDE_CU)
                 if raw.isdigit() and 1 <= int(raw) <= 65535:
                     cfg.port = int(raw)
                 else:
-                    notice = f"无效端口: {raw}"
+                    notice = f"Invalid port: {raw}"
             elif key in ("d", "D"):
-                raw = prompt_line("输入打包权重目录 (--dir)", cfg.model_dir)
+                raw = prompt_line("Enter packed model directory (--dir)", cfg.model_dir)
                 sys.stdout.write(C.HIDE_CU)
                 cfg.model_dir = str(Path(raw).expanduser())
             elif key in ("e", "E"):
-                raw = prompt_line("输入二进制与 libqwen4_skel.so 目录", cfg.bin_dir)
+                raw = prompt_line("Enter binary & libqwen4_skel.so directory", cfg.bin_dir)
                 sys.stdout.write(C.HIDE_CU)
                 cfg.bin_dir = str(Path(raw).expanduser())
             elif key in ("c", "C"):
                 cmd, env = build_command(cfg)
                 sys.stdout.write(C.CLEAR + C.SHOW_CU)
-                print(clr("=== 启动命令预览 ===", C.BOLD, C.CYAN))
+                print(clr("=== Launch Command Preview ===", C.BOLD, C.CYAN))
                 print()
                 print(format_shell_cmd(cmd, env))
                 print()
-                print(clr("按任意键返回选单...", C.DIM))
+                print(clr("Press any key to return to menu...", C.DIM))
                 read_key()
                 sys.stdout.write(C.HIDE_CU)
             elif key in ("ENTER", "s", "S"):
@@ -658,25 +647,25 @@ def wait_and_print_ready(cfg: LaunchConfig, stop_ev: threading.Event) -> None:
                     lan_ip = get_lan_ip()
                     print("")
                     print(clr("========================================================================", C.GREEN))
-                    print(clr(f"  ✓ Qwen4-35B-A3B 服务已就绪 ({cfg.preset().title})", C.BOLD, C.GREEN))
-                    print(f"    本机地址 : http://127.0.0.1:{cfg.port}")
+                    print(clr(f"  [READY] Qwen4-35B-A3B Server Active ({cfg.preset().title})", C.BOLD, C.GREEN))
+                    print(f"    Local URL : http://127.0.0.1:{cfg.port}")
                     if cfg.bind == "0.0.0.0" and lan_ip != "127.0.0.1":
-                        print(f"    局域网   : http://{lan_ip}:{cfg.port}")
+                        print(f"    LAN URL   : http://{lan_ip}:{cfg.port}")
                     print(
-                        f"    状态摘要 : loaded={data.get('loaded')} npu={data.get('npu_ready')} "
+                        f"    Status    : loaded={data.get('loaded')} npu={data.get('npu_ready')} "
                         f"mode={data.get('mode')} top_k={data.get('top_k')} eq4={data.get('eq4')} "
                         f"loop={data.get('loop_mode')} max_seq={data.get('max_seq')} "
                         f"t1={data.get('t1_slots')} t2={data.get('t2_slots')} "
                         f"vision={data.get('vision_file')}({data.get('vit_split')}%)"
                     )
-                    print(clr("  常用测试命令:", C.CYAN))
+                    print(clr("  Quick Test Commands:", C.CYAN))
                     print(f"    curl -s http://127.0.0.1:{cfg.port}/v1/status")
                     print(
                         f"    curl -N http://127.0.0.1:{cfg.port}/v1/chat "
                         f"-H 'Content-Type: application/json' "
                         f"-d '{{\"message\":\"Explain Hexagon HVX in 2 sentences.\",\"max_tokens\":64}}'"
                     )
-                    print(clr("  按 Ctrl+C 优雅停止服务并释放 Hexagon NPU 资源。", C.DIM))
+                    print(clr("  Press Ctrl+C to stop gracefully and release Hexagon NPU resources.", C.DIM))
                     print(clr("========================================================================", C.GREEN))
                     print("")
                     return
@@ -697,8 +686,8 @@ def launch_server(cfg: LaunchConfig, dry_run: bool = False) -> int:
         return 0
 
     print(C.CLEAR if sys.stdout.isatty() else "", end="")
-    print(clr(f"[LAUNCHER] 启动配置: {cfg.preset().title}", C.BOLD, C.CYAN))
-    print(clr("[LAUNCHER] 执行命令:", C.DIM))
+    print(clr(f"[LAUNCHER] Preset: {cfg.preset().title}", C.BOLD, C.CYAN))
+    print(clr("[LAUNCHER] Command:", C.DIM))
     print(format_shell_cmd(cmd, env))
     print("")
 
@@ -710,7 +699,7 @@ def launch_server(cfg: LaunchConfig, dry_run: bool = False) -> int:
     def forward_sig(signum: int, _frame: object) -> None:
         stop_ev.set()
         if proc.poll() is None:
-            print(clr("\n[LAUNCHER] 收到中断信号，正在优雅关闭服务并释放 NPU/RAM...", C.YELLOW))
+            print(clr("\n[LAUNCHER] Signal received, shutting down server and releasing NPU/RAM...", C.YELLOW))
             proc.send_signal(signum)
 
     signal.signal(signal.SIGINT, forward_sig)
@@ -727,21 +716,21 @@ def launch_server(cfg: LaunchConfig, dry_run: bool = False) -> int:
 
 def parse_args(argv: List[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="hexagon-qwen4-v75 命令行交互式服务启动器 (Arduino VENTUNO Q / Hexagon v75)",
+        description="hexagon-qwen4-v75 Interactive CLI/TUI Server Launcher (Arduino VENTUNO Q / Hexagon v75)",
     )
-    ap.add_argument("--preset", choices=list(PRESET_BY_KEY.keys()), help="直接按指定预设启动（跳过交互选单）")
-    ap.add_argument("--list", action="store_true", help="列出所有优化配置组合")
-    ap.add_argument("--dir", dest="model_dir", help="打包模型目录（默认自动探测或 $QWEN4_PACKED_DIR）")
-    ap.add_argument("--bin-dir", dest="bin_dir", help="qwen4_ventuno 与 libqwen4_skel.so 目录")
-    ap.add_argument("--port", type=int, default=8765, help="HTTP/SSE 服务端口（默认 8765）")
-    ap.add_argument("--bind", default="127.0.0.1", help="监听地址（默认 127.0.0.1，局域网用 0.0.0.0）")
-    ap.add_argument("--max-seq", type=int, help="覆盖最大 KV 上下文长度（如 65536 或 131072）")
-    ap.add_argument("--vision", help="覆盖视觉权重文件名（qwen4_vision.bin 或 qwen4_vision_q4.bin）")
-    ap.add_argument("--vit-split", type=int, help="覆盖视觉双芯 NPU 比例（默认 72，0=纯CPU，100=纯NPU）")
-    ap.add_argument("--no-preload", action="store_true", help="关闭启动预加载（改为首次请求懒加载）")
-    ap.add_argument("--idle-unload", type=int, default=0, help="空闲自动卸载秒数（默认 0=常驻，300=5分钟）")
-    ap.add_argument("--no-pin", action="store_true", help="禁用 taskset -c 0-3 大核绑定")
-    ap.add_argument("--dry-run", action="store_true", help="仅打印完整启动命令而不运行")
+    ap.add_argument("--preset", choices=list(PRESET_BY_KEY.keys()), help="Launch preset directly (skip interactive TUI)")
+    ap.add_argument("--list", action="store_true", help="List all optimized configuration presets")
+    ap.add_argument("--dir", dest="model_dir", help="Packed model directory (auto-detected or $QWEN4_PACKED_DIR)")
+    ap.add_argument("--bin-dir", dest="bin_dir", help="Directory containing qwen4_ventuno and libqwen4_skel.so")
+    ap.add_argument("--port", type=int, default=8765, help="HTTP/SSE server port (default: 8765)")
+    ap.add_argument("--bind", default="127.0.0.1", help="Bind IP address (default: 127.0.0.1; use 0.0.0.0 for LAN)")
+    ap.add_argument("--max-seq", type=int, help="Override max KV context length (e.g., 65536 or 131072)")
+    ap.add_argument("--vision", help="Override vision weights file (qwen4_vision.bin or qwen4_vision_q4.bin)")
+    ap.add_argument("--vit-split", type=int, help="Override Dual-Chip ViT NPU percentage (default: 72; 0=CPU, 100=NPU)")
+    ap.add_argument("--no-preload", action="store_true", help="Disable eager preload (lazy-load on first chat request)")
+    ap.add_argument("--idle-unload", type=int, default=0, help="Idle auto-unload timeout in seconds (0=keep resident)")
+    ap.add_argument("--no-pin", action="store_true", help="Disable taskset -c 0-3 big-core CPU affinity")
+    ap.add_argument("--dry-run", action="store_true", help="Print resolved launch command without running")
     return ap.parse_args(argv)
 
 
@@ -749,11 +738,11 @@ def main(argv: List[str]) -> int:
     args = parse_args(argv)
 
     if args.list:
-        print("hexagon-qwen4-v75 优化配置组合预设：\n")
+        print("hexagon-qwen4-v75 Optimized Configuration Presets:\n")
         for i, p in enumerate(PRESETS, 1):
             print(f"  {i}. {p.key:<10} | {p.title} [{p.badge}]")
             print(f"     {p.summary}")
-            print(f"     实测: {p.metrics}\n")
+            print(f"     Measured: {p.metrics}\n")
         return 0
 
     cfg = LaunchConfig(
@@ -782,7 +771,7 @@ def main(argv: List[str]) -> int:
 
     if not args.preset:
         if not run_interactive_menu(cfg):
-            print("已取消启动。")
+            print("Launch cancelled.")
             return 0
 
     return launch_server(cfg, dry_run=args.dry_run)
