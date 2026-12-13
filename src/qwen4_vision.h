@@ -272,7 +272,41 @@ static void q4v_gemm_q8_slice(int tid, int nt, void *vctx) {
         const uint16_t *br = m->b + (size_t)r * (size_t)ng;
         float bval = bias ? bias[r] : 0.0f;
 #if defined(Q4_HAS_ARM_DOT)
-        for (int b = 0; b < B; b++) {
+        int b = 0;
+        for (; b + 3 < B; b += 4) {
+            const xq_cpu_t *q0 = &xqs[b + 0], *q1 = &xqs[b + 1], *q2 = &xqs[b + 2], *q3 = &xqs[b + 3];
+            float a0 = bval, a1 = bval, a2 = bval, a3 = bval;
+            for (int g = 0; g < ng; g++) {
+                const uint8_t *wg = wr + g * 64;
+                const int go = g * 64;
+                int32x4_t d0 = vdupq_n_s32(0), d1 = vdupq_n_s32(0), d2 = vdupq_n_s32(0), d3 = vdupq_n_s32(0);
+                for (int i = 0; i < 64; i += 16) {
+                    uint8x16_t wv = vld1q_u8(wg + i);
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+                    d0 = vusdotq_s32(d0, wv, vld1q_s8(q0->q + go + i));
+                    d1 = vusdotq_s32(d1, wv, vld1q_s8(q1->q + go + i));
+                    d2 = vusdotq_s32(d2, wv, vld1q_s8(q2->q + go + i));
+                    d3 = vusdotq_s32(d3, wv, vld1q_s8(q3->q + go + i));
+#else
+                    int8x16_t ws = vreinterpretq_s8_u8(veorq_u8(wv, vdupq_n_u8(0x80)));
+                    d0 = vdotq_s32(d0, ws, vld1q_s8(q0->q + go + i));
+                    d1 = vdotq_s32(d1, ws, vld1q_s8(q1->q + go + i));
+                    d2 = vdotq_s32(d2, ws, vld1q_s8(q2->q + go + i));
+                    d3 = vdotq_s32(d3, ws, vld1q_s8(q3->q + go + i));
+#endif
+                }
+                float fs = bf16_to_f32(sr[g]), fb = bf16_to_f32(br[g]);
+                a0 += (fs * q0->sc[g]) * (float)(vaddvq_s32(d0) + q4_u8_bias(q0->sq[g])) + fb * q0->sx[g];
+                a1 += (fs * q1->sc[g]) * (float)(vaddvq_s32(d1) + q4_u8_bias(q1->sq[g])) + fb * q1->sx[g];
+                a2 += (fs * q2->sc[g]) * (float)(vaddvq_s32(d2) + q4_u8_bias(q2->sq[g])) + fb * q2->sx[g];
+                a3 += (fs * q3->sc[g]) * (float)(vaddvq_s32(d3) + q4_u8_bias(q3->sq[g])) + fb * q3->sx[g];
+            }
+            c->y_all[(size_t)(b + 0) * (size_t)ys + r] = a0;
+            c->y_all[(size_t)(b + 1) * (size_t)ys + r] = a1;
+            c->y_all[(size_t)(b + 2) * (size_t)ys + r] = a2;
+            c->y_all[(size_t)(b + 3) * (size_t)ys + r] = a3;
+        }
+        for (; b < B; b++) {
             const xq_cpu_t *qb = &xqs[b];
             float acc = bval;
             for (int g = 0; g < ng; g++) {

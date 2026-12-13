@@ -44,6 +44,11 @@ if [ -f /src/src/pack_engram_fast.c ]; then
     /src/src/pack_engram_fast.c -o /out/pack_engram_fast
 fi
 
+if [ -f /src/src/pack_vision_fast.c ]; then
+  aarch64-linux-gnu-gcc -O3 -march=armv8.2-a+fp16+dotprod \
+    /src/src/pack_vision_fast.c -lm -o /out/pack_vision_fast
+fi
+
 if [ -f /src/src/test_v75_verify.c ]; then
   aarch64-linux-gnu-gcc -O3 -march=armv8.2-a+fp16+dotprod \
     /src/src/test_v75_verify.c -lm -ldl -lpthread -o /out/test_v75_verify

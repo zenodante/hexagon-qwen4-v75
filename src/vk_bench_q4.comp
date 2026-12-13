@@ -1,0 +1,108 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+/* Optimized Qwen4 Q4_g64 affine GEMV/GEMM for Adreno 623 (native subgroupSize = 128!):
+ *   - 128 threads = 1 full Adreno 623 subgroup -> zero shared memory, zero barrier(), single subgroupAdd()!
+ *   - Coalesced uvec2/uint loads per lane (each of 128 lanes processes 16 elements = 2 u32 words per 2048-col tile).
+ *   - Computes 4 rows x 1..4 tokens per subgroup? Start with 1 row x 128 lanes (full 128-lane subgroup, 0 wasted lanes at K=2048).
+ */
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly  buffer WBuf { uvec2 W2[]; }; /* [M, K/16] uvec2 = 16 x 4-bit nibbles */
+layout(set = 0, binding = 1) readonly  buffer SBuf { uint  S[];  }; /* [M, K/128] packed BF16 pairs */
+layout(set = 0, binding = 2) readonly  buffer BBuf { uint  BB[]; }; /* [M, K/128] packed BF16 pairs */
+layout(set = 0, binding = 3) readonly  buffer XBuf { vec4  X4[]; }; /* [B_tok, K/4] */
+layout(set = 0, binding = 4) writeonly buffer YBuf { float Y[];  };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;
+    uint B_tok;
+};
+
+shared float s_sg[4]; /* supports up to 4 subgroups per 128-thread WG (e.g., 2x64 or 4x32) */
+
+float bf16_lo(uint u) { return uintBitsToFloat((u & 0xffffu) << 16); }
+float bf16_hi(uint u) { return uintBitsToFloat(u & 0xffff0000u); }
+
+float wg_sum(float v) {
+    float s = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) s_sg[gl_SubgroupID] = s;
+    barrier();
+    float tot = 0.0;
+    if (gl_LocalInvocationID.x == 0u) {
+        for (uint i = 0u; i < gl_NumSubgroups; i++) tot += s_sg[i];
+    }
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (r >= M) return;
+
+    uint ng     = K >> 6;
+    uint w2_row = r * (K >> 4);
+    uint sb_row = r * (ng >> 1);
+    uint x4_str = K >> 2;
+
+    for (uint b0 = 0u; b0 < B_tok; b0 += 4u) {
+        uint nb = min(4u, B_tok - b0);
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+
+        for (uint base = 0u; base < K; base += 2048u) {
+            uint k0 = base + lid * 16u;
+            if (k0 < K) {
+                uint g = k0 >> 6;
+                uint sb_pair = sb_row + (g >> 1);
+                float sc = ((g & 1u) == 0u) ? bf16_lo(S[sb_pair])  : bf16_hi(S[sb_pair]);
+                float bi = ((g & 1u) == 0u) ? bf16_lo(BB[sb_pair]) : bf16_hi(BB[sb_pair]);
+
+                uvec2 pk2 = W2[w2_row + (k0 >> 4)];
+                uint p0 = pk2.x, p1 = pk2.y;
+                vec4 q0 = vec4(float(p0 & 0xfu), float((p0 >> 4u) & 0xfu), float((p0 >> 8u) & 0xfu), float((p0 >> 12u) & 0xfu));
+                vec4 q1 = vec4(float((p0 >> 16u) & 0xfu), float((p0 >> 20u) & 0xfu), float((p0 >> 24u) & 0xfu), float((p0 >> 28u) & 0xfu));
+                vec4 q2 = vec4(float(p1 & 0xfu), float((p1 >> 4u) & 0xfu), float((p1 >> 8u) & 0xfu), float((p1 >> 12u) & 0xfu));
+                vec4 q3 = vec4(float((p1 >> 16u) & 0xfu), float((p1 >> 20u) & 0xfu), float((p1 >> 24u) & 0xfu), float((p1 >> 28u) & 0xfu));
+
+                uint x4_off = k0 >> 2;
+                vec4 ones = vec4(1.0);
+                {
+                    uint xb = (b0 + 0u) * x4_str + x4_off;
+                    vec4 x0 = X4[xb + 0u], x1 = X4[xb + 1u], x2 = X4[xb + 2u], x3 = X4[xb + 3u];
+                    float sw = dot(q0, x0) + dot(q1, x1) + dot(q2, x2) + dot(q3, x3);
+                    float sx = dot(x0 + x1 + x2 + x3, ones);
+                    a0 += sc * sw + bi * sx;
+                }
+                if (nb > 1u) {
+                    uint xb = (b0 + 1u) * x4_str + x4_off;
+                    vec4 x0 = X4[xb + 0u], x1 = X4[xb + 1u], x2 = X4[xb + 2u], x3 = X4[xb + 3u];
+                    float sw = dot(q0, x0) + dot(q1, x1) + dot(q2, x2) + dot(q3, x3);
+                    float sx = dot(x0 + x1 + x2 + x3, ones);
+                    a1 += sc * sw + bi * sx;
+                }
+                if (nb > 2u) {
+                    uint xb = (b0 + 2u) * x4_str + x4_off;
+                    vec4 x0 = X4[xb + 0u], x1 = X4[xb + 1u], x2 = X4[xb + 2u], x3 = X4[xb + 3u];
+                    float sw = dot(q0, x0) + dot(q1, x1) + dot(q2, x2) + dot(q3, x3);
+                    float sx = dot(x0 + x1 + x2 + x3, ones);
+                    a2 += sc * sw + bi * sx;
+                }
+                if (nb > 3u) {
+                    uint xb = (b0 + 3u) * x4_str + x4_off;
+                    vec4 x0 = X4[xb + 0u], x1 = X4[xb + 1u], x2 = X4[xb + 2u], x3 = X4[xb + 3u];
+                    float sw = dot(q0, x0) + dot(q1, x1) + dot(q2, x2) + dot(q3, x3);
+                    float sx = dot(x0 + x1 + x2 + x3, ones);
+                    a3 += sc * sw + bi * sx;
+                }
+            }
+        }
+
+        float s0 = wg_sum(a0);
+        if (lid == 0u) Y[(b0 + 0u) * M + r] = s0;
+        if (nb > 1u) { float s1 = wg_sum(a1); if (lid == 0u) Y[(b0 + 1u) * M + r] = s1; }
+        if (nb > 2u) { float s2 = wg_sum(a2); if (lid == 0u) Y[(b0 + 2u) * M + r] = s2; }
+        if (nb > 3u) { float s3 = wg_sum(a3); if (lid == 0u) Y[(b0 + 3u) * M + r] = s3; }
+    }
+}

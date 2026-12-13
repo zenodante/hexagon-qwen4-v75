@@ -85,10 +85,37 @@ Measured on C11 SPSC lock-free ring buffer generation (`120 tok`, `taskset -c 0-
 | **`k=4 + Eq. 4`, `Loop=Auto`** | `2.44×` (~63L) | **`18.62 tok/s`** | **`5.82 tok/s`** | **`88.9%`** (`2.14`) | **`93.9%`** | `4.48 ms/tok` |
 | **`k=4 + Eq. 4`, `Loop=3x`** | `3.00×` (72L) | **`17.82 tok/s`** | **`4.97 tok/s`** | **`85.5%`** (`1.80`) | **`94.1%`** | `5.79 ms/tok` |
 
-### 2.4 Key Hardware Takeaways on VENTUNO Q
+### 2.4 On-Demand Qwen4-VL Vision Encoder (`qwen4_vision.bin`, `481.4 MB`)
+
+Packed directly on VENTUNO Q NVMe in **`4.70 s`** via zero-`numpy` [`src/pack_vision_fast.c`](../src/pack_vision_fast.c) (`333` BF16 tensors → Q8 `g64` `Q4VS` v1). Tested end-to-end on a `448×256` (`112` visual tokens, `448` ViT patches, `184.6 GMACs` across 27 blocks) architecture diagram (`docs/assets/arch-overview.png`):
+
+- **ViT Encoding (`448×256` → 112 tokens)**:
+  - Before 4-token `SDOT` unroll: `15.07 s` (`4×A78C`)
+  - After 4-token `SDOT` unroll ([`src/qwen4_vision.h`](../src/qwen4_vision.h)): **`13.12 s`** (`4×A78C`, `14.07 GMAC/s` sustained) / `12.93 s` (`8T`), immediately releasing `mmap` (`0 MB` idle RAM).
+- **Multimodal Prefill & Decode (`taskset -c 0-3 --threads 4`, `k=4 + Eq. 4 + MTP K=2`)**:
+  - Prefill (`145` multimodal tokens): **`24.46–24.79 tok/s`** (`5.44–5.93 s`)
+  - Decode (`99` tokens): **`7.05–7.40 tok/s`** (`135 ms/tok`, `92.3%` cache hit rate)
+  - Output accurately read diagram text & structure (*"Dual-Chip Snapdragon 8 Elite ... hexagon-qwen4 ... four main vertical columns: 1. Storage Layer..."*).
+- *Note*: If `< 3 s` ViT encoding is desired on VENTUNO Q, offloading ViT's 27-layer `Q8_g64` GEMMs to **Hexagon v75 `4×HVX`** (`68 GMAC/s`) is the right path (~5× faster than 4×Cortex-A78C `SDOT`).
+
+### 2.5 Adreno 623 Vulkan 1.3 Microbenchmark (`src/test_vulkan_adreno623.c`)
+
+Measured directly on VENTUNO Q via Mesa Turnip Vulkan 1.3.318 (`/dev/dri/renderD128`, `Adreno623`, `479–877 MHz`, `subgroupSize=128`, `fp16=1`, `int8=1`, `idot=1`, `11.2 GiB` UMA heap):
+
+| Metric | Adreno 623 (Vulkan 1.3 Turnip) | 4× Cortex-A78C (`SDOT`) | Hexagon v75 (`4×HVX-128B`) |
+| --- | ---: | ---: | ---: |
+| Zero-Copy Large Allocation | **`4.00 GiB`** (`16×256 MiB` UMA) | `14 GiB` Host RAM | `3.31 GiB` FastRPC IOVA |
+| Dispatch / Submit Latency | `46.1 us` (warm) / `229.6 us` (cold) | `0 us` (in-process) | **`5.5 us`** (`dspqueue` spin-poll) |
+| Peak Pure Read Bandwidth | `10.20–10.85 GB/s` (`64 MiB uvec4`) | ~`15–20 GB/s` | **`22.4 GB/s`** (`Q8 GEMV`) |
+| `Q4_g64` `1.77 MB` Expert (`B=1` / `B=3`) | `3.45–5.81 ms` / `7.37–13.76 ms` | `~0.35–0.45 ms` / `~1.0 ms` | **`0.10 ms`** (`0.80 ms` / 8-exp) |
+| `Q4_g64` `2048×2048` (`B=16` prefill) | `46.4–108.2 ms` (`0.6–1.5 GMAC/s` FP32) | `~14 GMAC/s` (ViT Q8) | **`0.99 ms` (`68.0 GMAC/s`)** |
+
+**Conclusion**: Adreno 623 on QCS8275 is an entry/display-class embedded GPU (`10.85 GB/s` read ceiling, `~1.5 GMAC/s` FP32; even theoretical FP16 at 877 MHz is ~`5–6 GMAC/s`) sharing the same LPDDR5 bus. It is **10–45× slower than Hexagon v75** and **3–10× slower than 4×Cortex-A78C `SDOT`**, so keeping all inference compute on **Hexagon v75 + 4×Cortex-A78C** is the hardware optimum.
+
+### 2.6 Key Hardware Takeaways on VENTUNO Q
 1. **Always pin to the 4 Cortex-A78C big cores (`taskset -c 0-3 --threads 4`)**: Static equal-row partitioning across all 8 cores stalls the 4 A78C big cores behind the 4 in-order A55 little cores. Pinning to `0-3` alone boosted decode from `4.69 → 6.13–6.47 tok/s` (`+31%`) and cut dense compute by `40%`.
 2. **In-place Tier-2 CPU (`--t2-npu 0`) beats Wave-2 NPU `memcpy` staging (`--t2-npu 1..3`)**: Staging 1.77 MB experts from Host RAM into `rpcmem` (`ec->miss_buf`) plus DMA cache flush + DSP read triples LPDDR5 traffic and slowed decode from `6.47` down to `5.46–5.97 tok/s`. Keep `--t2-npu 0` and maximize Tier-1 NPU zero-copy slots (`--cache-mb 2100`).
-3. **Adreno 623 GPU note**: VENTUNO Q ships with the open-source `msm` DRM kernel driver + Mesa Turnip Vulkan 1.3 (`Adreno623` on `/dev/dri/renderD128`) and no `libOpenCL_adreno` installed (`/dev/kgsl-3d0` conflicts with `msm`). Because CPU, Hexagon v75, and Adreno 623 share a single ~22.4 GB/s LPDDR5 bus, decode cannot double memory bandwidth via GPU offload.
+3. **Adreno 623 OpenCL note**: VENTUNO Q ships with the open-source `msm` DRM kernel driver + Mesa Turnip Vulkan 1.3 and no `libOpenCL_adreno` installed (`/dev/kgsl-3d0` conflicts with `msm`). Given the measured hardware ceiling above, switching kernel drivers for OpenCL is unnecessary.
 
 ---
 
