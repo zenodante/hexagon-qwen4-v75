@@ -559,6 +559,12 @@ static int g_spec_p = 2;        /* F2a-2: x_proxy speculative UFS prefetch width
 static int g_t2_npu_mode = 0;   /* 0=in-place CPU Tier-2 (fastest on Ventuno Q), 1..3=experimental Wave-2 NPU miss_buf staging */
 static int g_moe_active_k = Q4_TOP_K; /* active routed MoE experts per token (1..8, e.g. --top-k 4) */
 static int g_moe_eq4 = 0;             /* EMNLP 2026 Eq. 4 per-token rescaling: top_r(p) / top_8(p).sum() (--eq4) */
+#ifdef Q4_HAS_HEXAGON_NPU
+static int g_q4v_use_npu = 1;         /* Offload Qwen4-VL 27-layer ViT Q8 GEMMs to Hexagon NPU (--cpu-vision disables) */
+static int g_q4v_npu_pct = 72;        /* Dual-Chip ViT token share sent to NPU (72% NPU + 28% 4xA78C CPU; 100=NPU-only) */
+static npu_ctx_t *g_q4v_npu = NULL;
+static void      *g_q4v_ec  = NULL;   /* expert_cache_t* (reuses idle 15 MiB ec->miss_buf, 0 extra rpcmem!) */
+#endif
 
 static int pread_full(int fd, void *dst, size_t len, off_t off) {
     uint8_t *p = (uint8_t *)dst;
@@ -2693,6 +2699,12 @@ static int q4_model_load(q4_model_t *m, const char *dir, const char *dense_name,
     }
 
     q4_state_init(&m->state, m->layers, max_seq);
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (m->npu.enabled && m->experts.npu_backed && m->experts.miss_buf && m->experts.miss_va) {
+        g_q4v_npu = &m->npu;
+        g_q4v_ec  = &m->experts;
+    }
+#endif
     return 0;
 }
 
@@ -4383,6 +4395,7 @@ int main(int argc, char **argv) {
     int mtp_thr_user = 0;
     int kvswap_test_pages = 0;
     int verify_q6s = 0;
+    const char *vision_name = "qwen4_vision.bin";
     const char *image_rgb_path = NULL;
     const char *verify_vis_rgb = NULL;
     const char *verify_vis_emb = NULL;
@@ -4391,6 +4404,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) dir = argv[++i];
         else if (strcmp(argv[i], "--dense") == 0 && i + 1 < argc) dense_name = argv[++i];
+        else if (strcmp(argv[i], "--vision") == 0 && i + 1 < argc) vision_name = argv[++i];
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
         else if (strcmp(argv[i], "--image-rgb") == 0 && i + 1 < argc) image_rgb_path = argv[++i];
         else if (strcmp(argv[i], "--verify-vision") == 0 && i + 2 < argc) {
@@ -4430,6 +4444,10 @@ int main(int argc, char **argv) {
             if (g_moe_active_k > Q4_TOP_K) g_moe_active_k = Q4_TOP_K;
         }
         else if (strcmp(argv[i], "--eq4") == 0) g_moe_eq4 = 1;
+#ifdef Q4_HAS_HEXAGON_NPU
+        else if (strcmp(argv[i], "--cpu-vision") == 0) g_q4v_use_npu = 0;
+        else if (strcmp(argv[i], "--vit-split") == 0 && i + 1 < argc) g_q4v_npu_pct = atoi(argv[++i]);
+#endif
         else if (strcmp(argv[i], "--verify-q6s") == 0) verify_q6s = 1;
         else if (strcmp(argv[i], "--npu") == 0) use_npu = 1;
         else if (strcmp(argv[i], "--npu-moe-only") == 0) { use_npu = 1; npu_moe_only = 1; }
@@ -4526,7 +4544,7 @@ int main(int argc, char **argv) {
         fclose(fr); fclose(fe);
 
         char vpath[512];
-        snprintf(vpath, sizeof(vpath), "%s/qwen4_vision.bin", dir);
+        snprintf(vpath, sizeof(vpath), "%s/%s", dir, vision_name);
         float *got = NULL;
         int vgh = 0, vgw = 0;
         int nvis = q4_vision_encode_rgb(&vpool, vpath, rgb, (int)wh[0], (int)wh[1], &got, &vgh, &vgw);
@@ -4606,7 +4624,7 @@ int main(int argc, char **argv) {
         if (!rgb || fread(rgb, 1, nrgb, fr) != nrgb) { fclose(fr); free(rgb); return 1; }
         fclose(fr);
         char vpath[512];
-        snprintf(vpath, sizeof(vpath), "%s/qwen4_vision.bin", dir);
+        snprintf(vpath, sizeof(vpath), "%s/%s", dir, vision_name);
         int vgh = 0, vgw = 0;
         int nvis = q4_vision_encode_rgb(&m.pool, vpath, rgb, (int)wh[0], (int)wh[1], &vis_emb, &vgh, &vgw);
         free(rgb);

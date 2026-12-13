@@ -146,7 +146,7 @@ def write_q8_mat(f, w_f32, pad_k: int = 0):
     return (off_w, off_s, off_b)
 
 
-def pack_via_c_helper(rdr: SafetensorsReader, c_bin: str, out_path: str):
+def pack_via_c_helper(rdr: SafetensorsReader, c_bin: str, out_path: str, use_q4: bool = False):
     lines = []
     def add(kind: str, key: str, pad_k: int = 0):
         fp, off, shape = rdr.get_meta(key)
@@ -186,15 +186,20 @@ def pack_via_c_helper(rdr: SafetensorsReader, c_bin: str, out_path: str):
     add("F", "vision_tower.merger.linear_fc2.bias")
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    subprocess.run([c_bin, out_path], input="".join(lines).encode("utf-8"), check=True)
+    cmd = [c_bin, "-q4", out_path] if use_q4 else [c_bin, out_path]
+    subprocess.run(cmd, input="".join(lines).encode("utf-8"), check=True)
 
 
 def main():
     t0 = time.time()
-    rdr = SafetensorsReader(MODEL_DIR)
+    use_q4 = ("--q4" in sys.argv)
+    args = [a for a in sys.argv[1:] if a != "--q4"]
+    model_dir = args[0] if len(args) > 0 else MODEL_DIR
+    out_path  = args[1] if len(args) > 1 else OUT_PATH
+    rdr = SafetensorsReader(model_dir)
     c_bin = os.environ.get("PACK_VISION_BIN", os.path.join(REPO_ROOT, "pack_vision_fast"))
     if os.path.isfile(c_bin) and os.access(c_bin, os.X_OK):
-        pack_via_c_helper(rdr, c_bin, OUT_PATH)
+        pack_via_c_helper(rdr, c_bin, out_path, use_q4=use_q4)
         rdr.close()
         return
     if np is None:

@@ -6,15 +6,16 @@
 
 Full port details, hardware verification (`test_v75_verify`), and step-by-step reproduction guide: **[docs/VENTUNO_Q_V75.md](docs/VENTUNO_Q_V75.md)**
 
-| **7.11–7.93 tok/s** | **6.47 tok/s** | **29.21 tok/s** | **5.82 / 4.97 tok/s** | **100% 4K Recall** |
-| :---: | :---: | :---: | :---: | :---: |
-| `k=4 + Eq. 4` + MTP | Stock `k=8` + MTP | 2K Dual-Chip Prefill | `~63L Auto` / `72L 3x` Loop | `849271` @ 4K (`28.1 tok/s`) |
+| **7.11–7.93 tok/s** | **6.47 tok/s** | **29.21 tok/s** | **3.83 s ViT (`3.93×`)** | **5.82 / 4.97 tok/s** | **100% 4K Recall** |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| `k=4 + Eq. 4` + MTP | Stock `k=8` + MTP | 2K Dual-Chip Prefill | Dual-Chip Lossless Q8 ViT | `~63L Auto` / `72L 3x` Loop | `849271` @ 4K (`28.1 tok/s`) |
 
 ### What Changed for Hexagon v75 + VENTUNO Q
 - **Hexagon v75 `4×HVX-128B` + Stack-Overflow Fix** ([`src/qwen4_skel.c`](src/qwen4_skel.c)): Auto-sets `N_HVX_THREADS=4` when `__HEXAGON_ARCH__ < 79`, fixes the `y_acc[352] → [512]` 4-thread stack overflow in `exec_moe_down` / `exec_moe_b_down` (`MOE_Q4` error `118.6% → 1.63%`), and expands HVX worker stacks to `32 KiB`.
 - **Linux FastRPC & 6 GiB Tier-2 Cache** ([`src/qwen4_engine.c`](src/qwen4_engine.c)): Decouples `Q4_HAS_HEXAGON_NPU` from Android, loads `libcdsprpc.so.1`, maps up to `3.31 GiB` contiguous FastRPC IOVA (`1,208` Tier-1 NPU slots at `--cache-mb 2100`), and expands elastic Host-RAM Tier-2 up to `6 GiB` (`--t2-mb 4096`).
 - **Cortex-A78C ARMv8.2-A `DOTPROD` (`vdotq_s32`)** ([`src/qwen4_engine.c`](src/qwen4_engine.c), [`src/qwen4_batch.h`](src/qwen4_batch.h), [`src/qwen4_vision.h`](src/qwen4_vision.h)): Adds `Q4_HAS_ARM_DOT` for CPUs without `i8mm` (**`12.76×` Q4 / `10.41×` Q8** speedup over scalar FP32).
-- **Runtime `k=4 + Eq. 4` Rescaling & Zero-`numpy` Packing**: Adds `--top-k <1..8> --eq4` (EMNLP 2026 *"Watch Your Norms"*), zero-dependency C 20B Engram packer ([`src/pack_engram_fast.c`](src/pack_engram_fast.c)), pure-Python MTP shortlist packing, Docker cross-build ([`scripts/build_ventuno_v75.sh`](scripts/build_ventuno_v75.sh)), and hardware verification harness ([`src/test_v75_verify.c`](src/test_v75_verify.c)).
+- **Dual-Chip Hexagon v75 Vision Encoder (`15.07 s → 3.83 s`, `3.93×`)** ([`src/qwen4_skel.c`](src/qwen4_skel.c), [`src/qwen4_vision.h`](src/qwen4_vision.h), [`src/pack_vision_fast.c`](src/pack_vision_fast.c)): Adds `Q4_OP_Q8_GEMM_LARGE` (zero extra VTCM, branchless HVX tail reductions) + `pthread` Dual-Chip NPU/CPU token split (`--vit-split 72`, `0` extra permanent IOVA via idle `ec->miss_buf` reuse) for 100% lossless Q8 `g64` ViT (`3.83 s` on `448×256` = 112 visual tokens, `48.2 GMAC/s`, verbatim OCR), plus optional 4-bit `Q4VS` v2 (`pack_vision.py --q4` / `--vision qwen4_vision_q4.bin`, `277 MB`, `3.71 s`).
+- **Runtime `k=4 + Eq. 4` Rescaling & Zero-`numpy` Packing**: Adds `--top-k <1..8> --eq4` (EMNLP 2026 *"Watch Your Norms"*), zero-dependency C packers ([`src/pack_engram_fast.c`](src/pack_engram_fast.c), [`src/pack_vision_fast.c`](src/pack_vision_fast.c)), pure-Python MTP shortlist packing, Docker cross-build ([`scripts/build_ventuno_v75.sh`](scripts/build_ventuno_v75.sh)), and hardware verification harness ([`src/test_v75_verify.c`](src/test_v75_verify.c)).
 
 ### Quick Start (VENTUNO Q / Hexagon v75 Linux)
 ```bash

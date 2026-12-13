@@ -37,9 +37,17 @@
   - `Q8_g64` (256×2048): `521.3 us → 50.1 us` (**`10.41×`**, `cos=0.999993`)
 
 ### 1.4 Zero-`numpy` Packing & Runtime `k=4 + Eq. 4` MoE Routing
-- Added **`src/pack_engram_fast.c`** (zero-dependency C interleaver for the `12.80 GB` 20B Engram table; packs 128 shards on VENTUNO Q NVMe in `41.0 s`) and a pure-Python fallback in `scripts/pack_mtp_draft_head.py`.
+- Added **`src/pack_engram_fast.c`** (zero-dependency C interleaver for the `12.80 GB` 20B Engram table; packs 128 shards on VENTUNO Q NVMe in `41.0 s`), **`src/pack_vision_fast.c`** (packs 333 Qwen4-VL ViT tensors in `4.70 s` Q8 / `2.47 s` Q4), and a pure-Python fallback in `scripts/pack_mtp_draft_head.py`.
 - Added **`--top-k <1..8>`** and **`--eq4`** (EMNLP 2026 *"Watch Your Norms"* Eq. 4 per-token rescaling: `w_routed = top_r(p) / top_8(p).sum()`, shared expert untouched) across all three main-model routing paths in `src/qwen4_batch.h`.
-- Added experimental `--t2-npu <0|1|2|3>` Wave-2 Tier-2 staging via `ec->miss_buf` (default `0`; see Section 2.3 for physical measurements showing why in-place CPU Tier-2 wins on VENTUNO Q).
+- Added experimental `--t2-npu <0|1|2|3>` Wave-2 Tier-2 staging via `ec->miss_buf` (default `0`; see Section 2.6 for physical measurements showing why in-place CPU Tier-2 wins on VENTUNO Q).
+
+### 1.5 Dual-Chip Hexagon v75 Vision Encoder (`Q4_OP_Q8_GEMM_LARGE` + Optional `Q4VS` v2)
+- **Plan 1B (Default — 100% Lossless Q8 `g64` on Hexagon v75 + 4×A78C)**:
+  - Added `Q4_OP_Q8_GEMM_LARGE = 16` ([`src/q4_npu_cmd.h`](../src/q4_npu_cmd.h), [`src/qwen4_skel.c`](../src/qwen4_skel.c)) reusing the existing 8 MiB VTCM scratch via C unions (`0` extra VTCM bytes) with branchless HVX tail reductions (`K=1152`, `4352`, `4608`).
+  - Reuses the idle 15 MiB `ec->miss_buf` rpcmem staging buffer during pre-prefill ViT encoding (`0` extra permanent FastRPC IOVA; weights `mmap`-ed on demand and released immediately after encoding).
+  - Splits ViT patch tokens concurrently between **Hexagon v75 `4×HVX` (`72%`)** and **4×Cortex-A78C 4-token `SDOT` (`28%`)** via `pthread` (`--vit-split <pct>`, default `72`; `--cpu-vision` forces CPU-only).
+- **Plan 1A (Optional — 4-bit `Q4_g64` ViT `Q4VS` v2)**:
+  - Added `pack_vision_fast -q4` / `scripts/pack_vision.py --q4` (`Q4VS` v2, `K=1152 → 1280` 256-aligned for HVX) and generalized `Q4_OP_Q4_GEMM_LARGE` in `src/qwen4_skel.c` to any `(K % 256) == 0 && K <= 8192`, plus 4-token CPU Q4 `SDOT` and `--vision <filename>` in `src/qwen4_engine.c`.
 
 ---
 
@@ -85,18 +93,22 @@ Measured on C11 SPSC lock-free ring buffer generation (`120 tok`, `taskset -c 0-
 | **`k=4 + Eq. 4`, `Loop=Auto`** | `2.44×` (~63L) | **`18.62 tok/s`** | **`5.82 tok/s`** | **`88.9%`** (`2.14`) | **`93.9%`** | `4.48 ms/tok` |
 | **`k=4 + Eq. 4`, `Loop=3x`** | `3.00×` (72L) | **`17.82 tok/s`** | **`4.97 tok/s`** | **`85.5%`** (`1.80`) | **`94.1%`** | `5.79 ms/tok` |
 
-### 2.4 On-Demand Qwen4-VL Vision Encoder (`qwen4_vision.bin`, `481.4 MB`)
+### 2.4 Dual-Chip Hexagon v75 Qwen4-VL Vision Encoder (`15.07 s → 3.83 s`, `3.93×`)
 
-Packed directly on VENTUNO Q NVMe in **`4.70 s`** via zero-`numpy` [`src/pack_vision_fast.c`](../src/pack_vision_fast.c) (`333` BF16 tensors → Q8 `g64` `Q4VS` v1). Tested end-to-end on a `448×256` (`112` visual tokens, `448` ViT patches, `184.6 GMACs` across 27 blocks) architecture diagram (`docs/assets/arch-overview.png`):
+Packed directly on VENTUNO Q NVMe via zero-`numpy` [`src/pack_vision_fast.c`](../src/pack_vision_fast.c): `qwen4_vision.bin` (`481.4 MB`, Q8 `g64`, packed in `4.70 s`) and optional `qwen4_vision_q4.bin` (`277.1 MB`, Q4 `g64`, packed in `2.47 s`). Tested end-to-end on a `448×256` (`112` visual tokens, `448` ViT patches, `184.6 GMACs` across 27 blocks) architecture diagram (`docs/assets/arch-overview.png`) with `taskset -c 0-3 --threads 4 --dense qwen4_dense_q4.bin --npu --cache-mb 2100 --t2-mb 4096 --top-k 4 --eq4 --mtp 2 --spec-p 2`:
 
-- **ViT Encoding (`448×256` → 112 tokens)**:
-  - Before 4-token `SDOT` unroll: `15.07 s` (`4×A78C`)
-  - After 4-token `SDOT` unroll ([`src/qwen4_vision.h`](../src/qwen4_vision.h)): **`13.12 s`** (`4×A78C`, `14.07 GMAC/s` sustained) / `12.93 s` (`8T`), immediately releasing `mmap` (`0 MB` idle RAM).
-- **Multimodal Prefill & Decode (`taskset -c 0-3 --threads 4`, `k=4 + Eq. 4 + MTP K=2`)**:
-  - Prefill (`145` multimodal tokens): **`24.46–24.79 tok/s`** (`5.44–5.93 s`)
-  - Decode (`99` tokens): **`7.05–7.40 tok/s`** (`135 ms/tok`, `92.3%` cache hit rate)
-  - Output accurately read diagram text & structure (*"Dual-Chip Snapdragon 8 Elite ... hexagon-qwen4 ... four main vertical columns: 1. Storage Layer..."*).
-- *Note*: If `< 3 s` ViT encoding is desired on VENTUNO Q, offloading ViT's 27-layer `Q8_g64` GEMMs to **Hexagon v75 `4×HVX`** (`68 GMAC/s`) is the right path (~5× faster than 4×Cortex-A78C `SDOT`).
+| Vision Mode | File Size | ViT Time | Speedup | Effective MAC/s | OCR Quality (`arch-overview.png` title) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Original CPU 1-tok `SDOT` (Q8) | `481.4 MB` | `15.07 s` | `1.00×` | `12.2 GMAC/s` | Lossless Q8 |
+| CPU 4-tok `SDOT` Q8 (`--cpu-vision`) | `481.4 MB` | `13.12 s` | `1.15×` | `14.1 GMAC/s` | Lossless Q8 |
+| CPU 4-tok `SDOT` Q4 (`--cpu-vision`) | `277.1 MB` | `12.92 s` | `1.17×` | `14.3 GMAC/s` | Q4 |
+| **1B: Q8 NPU-only (`--vit-split 100`)** | `481.4 MB` | `4.69 s` | `3.21×` | `39.3 GMAC/s` | Verbatim (`"hexagon-qwen4: Dual-Chip..."`) |
+| **1A: Q4 NPU-only (`--vit-split 100`)** | `277.1 MB` | `4.64 s` | `3.25×` | `39.8 GMAC/s` | Minor small-text typo (`"Hexagon-qnerr4"`) |
+| **1B: Q8 Dual-Chip (`--vit-split 72`, Default)** | `481.4 MB` | **`3.83 s`** | **`3.93×`** | **`48.2 GMAC/s`** | **100% lossless Q8**, verbatim title, `7.80 tok/s` decode |
+| **1A: Q4 Dual-Chip (`--vit-split 75`)** | **`277.1 MB`** | **`3.71 s`** | **`4.06×`** | **`49.7 GMAC/s`** | Slight OCR drift (`"hexagon-qven4"`), `7.46 tok/s` decode |
+
+- **Multimodal Prefill & Decode (1B default)**: `145` multimodal tokens prefill in **`5.77 s` (`25.14 tok/s`)**, decode at **`7.80 tok/s`** (`128 ms/tok`, `92.0%` cache hit), immediately releasing `mmap` (`0 MB` idle RAM, `0` extra permanent FastRPC IOVA).
+- **Why Q4 ViT (1A) is only `0.12 s` (`3.1%`) faster than Q8 ViT (1B)**: At `B=64` patches/tile inside 8 MiB VTCM, ViT is **HVX compute-bound** (`~49 GMAC/s`), not LPDDR5 bandwidth-bound. On Hexagon v75, `Q4_g64` unpacks 1 vector into 2 and executes `2 vrmpy / 256 elems` — the exact same `1 vrmpy / 128 elems` throughput as `Q8_g64` — while `K=1152 → 1280` 256-byte alignment padding adds `+11.1%` wasted MACs on `qkv`/`proj`/`fc1`. **Recommendation**: use **Plan 1B (`qwen4_vision.bin`, default `--vit-split 72`)** for lossless OCR accuracy at `3.83 s`, and reserve **Plan 1A (`--vision qwen4_vision_q4.bin`)** for storage-constrained setups (`-42.4%` disk size).
 
 ### 2.5 Adreno 623 Vulkan 1.3 Microbenchmark (`src/test_vulkan_adreno623.c`)
 
@@ -129,6 +141,7 @@ Measured directly on VENTUNO Q via Mesa Turnip Vulkan 1.3.318 (`/dev/dri/renderD
 #   qwen4_ventuno      (Linux aarch64 ARMv8.2+FP16+DOTPROD + Hexagon v75 engine)
 #   requant_dense_q4   (Offline 8-bit -> 4-bit g64 dense requantizer)
 #   pack_engram_fast   (Zero-numpy C 20B Engram packer)
+#   pack_vision_fast   (Zero-numpy C Qwen4-VL Q8/Q4 vision packer)
 #   test_v75_verify    (DSP kernel accuracy, bandwidth & 3.31 GiB IOVA test suite)
 ```
 
@@ -154,6 +167,15 @@ python3 scripts/pack_mtp.py
 "$HOME/hexagon-qwen4/requant_dense_q4" "$QWEN4_PACKED_DIR/qwen4_dense.bin"     "$QWEN4_PACKED_DIR/qwen4_dense_q4.bin"
 "$HOME/hexagon-qwen4/requant_dense_q4" "$QWEN4_PACKED_DIR/qwen4_mtp_dense.bin" "$QWEN4_PACKED_DIR/qwen4_mtp_dense_q4.bin"
 python3 scripts/pack_mtp_draft_head.py
+```
+
+Optional: pack the Qwen4-VL Vision Encoder (default lossless Q8 `481 MB`, or `--q4` `277 MB`):
+```bash
+PACK_VISION_BIN=$HOME/hexagon-qwen4/pack_vision_fast \
+  python3 scripts/pack_vision.py "$QWEN4_MODEL_DIR" "$QWEN4_PACKED_DIR/qwen4_vision.bin"
+# Optional 4-bit compact vision file (277 MB):
+PACK_VISION_BIN=$HOME/hexagon-qwen4/pack_vision_fast \
+  python3 scripts/pack_vision.py --q4 "$QWEN4_MODEL_DIR" "$QWEN4_PACKED_DIR/qwen4_vision_q4.bin"
 ```
 
 Optional: pack the `22.8 MiB` `qwen4_loop.bin` sidecar from `rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B-4bit-MLX`:
@@ -182,4 +204,13 @@ taskset -c 0-3 "$HOME/hexagon-qwen4/qwen4_ventuno" \
   --top-k 4 --eq4 --loop "$QWEN4_PACKED_DIR/qwen4_loop.bin" --loop-mode auto \
   --mtp 2 --spec-p 2 --chat --gen 256 \
   --prompt "Write a concise C11 lock-free ring buffer (SPSC) using stdatomic.h."
+
+# Multimodal Vision (Dual-Chip lossless Q8 ViT: 3.83 s on 448x256, ~7.8 tok/s decode;
+# add `--vision qwen4_vision_q4.bin --vit-split 75` for 277 MB Q4 mode at 3.71 s)
+ADSP_LIBRARY_PATH="$HOME/hexagon-qwen4;/usr/lib/rfsa/adsp;/dsp/cdsp" \
+taskset -c 0-3 "$HOME/hexagon-qwen4/qwen4_ventuno" \
+  --dir "$QWEN4_PACKED_DIR" --dense qwen4_dense_q4.bin \
+  --npu --threads 4 --cache-mb 2100 --t2-mb 4096 \
+  --top-k 4 --eq4 --mtp 2 --spec-p 2 --image-rgb /tmp/image_448x256.rgb --chat --gen 256 \
+  --prompt "Describe this image in detail."
 ```

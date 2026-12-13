@@ -96,11 +96,18 @@ static double now_s(void) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <out_qwen4_vision.bin> < manifest.tsv\n", argv[0]);
+        fprintf(stderr, "Usage: %s [-q4] <out_qwen4_vision.bin> < manifest.tsv\n", argv[0]);
         return 1;
     }
-    int out_fd = open(argv[1], O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (out_fd < 0) { perror(argv[1]); return 1; }
+    int use_q4 = 0;
+    const char *out_path = argv[1];
+    if (strcmp(argv[1], "-q4") == 0) {
+        if (argc < 3) { fprintf(stderr, "Missing output path\n"); return 1; }
+        use_q4 = 1;
+        out_path = argv[2];
+    }
+    int out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out_fd < 0) { perror(out_path); return 1; }
 
     uint8_t *hdr_pad = (uint8_t *)calloc(1, HEADER_BYTES);
     if (write_all(out_fd, hdr_pad, HEADER_BYTES) != 0) { perror("hdr"); return 1; }
@@ -145,7 +152,7 @@ int main(int argc, char **argv) {
             for (size_t i = 0; i < n_el; i++) fbuf[i] = bf16_to_f32(raw[i]);
             offs[n_offs++] = write_blob(out_fd, &pos, fbuf, n_el * sizeof(float));
             free(fbuf);
-        } else if (kind == 'Q') {
+        } else if (kind == 'Q' && !use_q4) {
             int Kp = (pad_k > K) ? pad_k : K;
             int ng = Kp / (int)GS;
             uint8_t  *q_out = (uint8_t  *)malloc((size_t)M * (size_t)Kp);
@@ -187,6 +194,53 @@ int main(int argc, char **argv) {
             offs[n_offs++] = write_blob(out_fd, &pos, s_out, (size_t)M * (size_t)ng * sizeof(uint16_t));
             offs[n_offs++] = write_blob(out_fd, &pos, b_out, (size_t)M * (size_t)ng * sizeof(uint16_t));
             free(q_out); free(s_out); free(b_out);
+        } else if (kind == 'Q' && use_q4) {
+            /* Q4 g64 packed format (Q4VS v2): pad K up to next multiple of 256 so K/2 is 128B HVX-aligned! */
+            int Kp = (pad_k > K) ? pad_k : K;
+            Kp = (Kp + 255) & ~255;
+            int ng = Kp / (int)GS;
+            int K_half = Kp / 2;
+            uint8_t  *q_out = (uint8_t  *)calloc((size_t)M, (size_t)K_half);
+            uint16_t *s_out = (uint16_t *)malloc((size_t)M * (size_t)ng * sizeof(uint16_t));
+            uint16_t *b_out = (uint16_t *)malloc((size_t)M * (size_t)ng * sizeof(uint16_t));
+            for (int r = 0; r < M; r++) {
+                const uint16_t *rw = raw + (size_t)r * (size_t)K;
+                uint8_t  *qr = q_out + (size_t)r * (size_t)K_half;
+                uint16_t *sr = s_out + (size_t)r * (size_t)ng;
+                uint16_t *br = b_out + (size_t)r * (size_t)ng;
+                for (int g = 0; g < ng; g++) {
+                    float vals[64];
+                    float vmin = 1e30f, vmax = -1e30f;
+                    int c0 = g * 64;
+                    for (int i = 0; i < 64; i++) {
+                        float v = (c0 + i < K) ? bf16_to_f32(rw[c0 + i]) : 0.0f;
+                        vals[i] = v;
+                        if (v < vmin) vmin = v;
+                        if (v > vmax) vmax = v;
+                    }
+                    float span = vmax - vmin;
+                    float scale = (span > 1e-12f) ? (span / 15.0f) : 1.0f;
+                    uint16_t sb = f32_to_bf16(scale);
+                    uint16_t bb = f32_to_bf16(vmin);
+                    sr[g] = sb;
+                    br[g] = bb;
+                    float s_rt = bf16_to_f32(sb);
+                    float b_rt = bf16_to_f32(bb);
+                    float inv_rt = (span > 1e-12f) ? (1.0f / (s_rt > 1e-30f ? s_rt : 1e-30f)) : 0.0f;
+                    uint8_t *qg = qr + g * 32;
+                    for (int i = 0; i < 32; i++) {
+                        float q0 = nearbyintf((vals[2 * i + 0] - b_rt) * inv_rt);
+                        float q1 = nearbyintf((vals[2 * i + 1] - b_rt) * inv_rt);
+                        if (q0 < 0.0f) q0 = 0.0f; else if (q0 > 15.0f) q0 = 15.0f;
+                        if (q1 < 0.0f) q1 = 0.0f; else if (q1 > 15.0f) q1 = 15.0f;
+                        qg[i] = (uint8_t)((int)q0 | ((int)q1 << 4));
+                    }
+                }
+            }
+            offs[n_offs++] = write_blob(out_fd, &pos, q_out, (size_t)M * (size_t)K_half);
+            offs[n_offs++] = write_blob(out_fd, &pos, s_out, (size_t)M * (size_t)ng * sizeof(uint16_t));
+            offs[n_offs++] = write_blob(out_fd, &pos, b_out, (size_t)M * (size_t)ng * sizeof(uint16_t));
+            free(q_out); free(s_out); free(b_out);
         } else {
             fprintf(stderr, "Unknown kind %c\n", kind);
             return 1;
@@ -205,7 +259,8 @@ int main(int argc, char **argv) {
     /* Assemble exact Q4VS v1 header:
      * 12 x u32 | 3 x u64 (patch/pos) | 10 x u64 (merger) | 27*20 x u64 (blocks) */
     uint8_t *p = hdr_pad;
-    uint32_t meta[12] = { Q4VS_MAGIC, Q4VS_VER, DEPTH, HIDDEN, HEADS, INTER, INTER_PAD,
+    uint32_t ver = use_q4 ? 2u : Q4VS_VER;
+    uint32_t meta[12] = { Q4VS_MAGIC, ver, DEPTH, HIDDEN, HEADS, INTER, INTER_PAD,
                           OUT_HIDDEN, POS_N, PATCH_DIM, MERGER_DIM, GS };
     memcpy(p, meta, sizeof(meta)); p += sizeof(meta);
     /* patch/pos (indices 0..2) */
@@ -221,7 +276,7 @@ int main(int argc, char **argv) {
     }
     close(out_fd);
     free(hdr_pad);
-    printf("[vision-c] Packed %d tensors -> %s (%.1f MB) in %.2fs\n",
-           n_lines, argv[1], (double)pos / 1e6, now_s() - t0);
+    printf("[vision-c] Packed %d tensors (v%u %s) -> %s (%.1f MB) in %.2fs\n",
+           n_lines, ver, use_q4 ? "Q4_g64" : "Q8_g64", out_path, (double)pos / 1e6, now_s() - t0);
     return 0;
 }

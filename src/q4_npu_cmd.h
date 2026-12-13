@@ -28,6 +28,7 @@ enum q4_npu_op {
     Q4_OP_Q4_GEMM_LARGE     = 13, /* F2b-1: Large-batch VTCM Q4 g64 GEMM (B=1..64, K=256/512/2048+, 1x DDR weight read!) */
     Q4_OP_MOE_Q4_MACRO      = 14, /* F3-2/F4-1: Large-batch VTCM Fused Single-Expert MoE (B=1..64, Gate+Up+SwiGLU+Down!) */
     Q4_OP_HC_COLLAPSE_LARGE = 15, /* F4-2: Large-batch VTCM Fused mHC (B=1..64, down+silu+up+collapse, 0 mv_all DMA!) */
+    Q4_OP_Q8_GEMM_LARGE     = 16, /* Large-batch VTCM Q8 g64 GEMM (B=1..64, K%128==0, K<=8192, e.g. Qwen4-VL ViT) */
     Q4_OP_STOP              = 99
 };
 
