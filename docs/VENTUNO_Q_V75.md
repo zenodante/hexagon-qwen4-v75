@@ -278,6 +278,45 @@ Because Qwen4's 20B Engram table (`128` shards × `1,250,028` rows × `128` dims
 
 *Factuality notes*: BF16 Engram removes surface-form/character corruption (`高鹛` → `高鹗` on *Dream of the Red Chamber*) and improves historical detail (complete two-stage chief editors of *Yongle Encyclopedia*: `解缙` + `姚广孝`). Multi-hop facts encoded primarily in the 35B MoE/attention body (e.g., 1969 Nobel Physics laureate under 4-bit `OBLITERATED` weights) remain bounded by the main model weights.
 
+#### Dual-BF16 Offload (`--embed qwen4_embed_bf16.bin`), Leviathan Rejection Sampling (`temp > 0`), `MTP K=3`, Tier-1 Pre-Warm & Cache-Aware Router Bias
+
+Three additional NVMe/MoE/speculative optimizations were implemented and measured end-to-end on physical VENTUNO Q hardware (`--dense qwen4_dense_q4.bin --npu --threads 4 --cache-mb 2100 --t2-mb 4096`):
+
+1. **Lossless 1.02 GB BF16 Input Embedding (`--embed qwen4_embed_bf16.bin`, `scripts/download_embed_bf16.py`)**:
+   - Streams `model.language_model.embed_tokens.weight` (`248,320 × 2,048` BF16 = `1,017,118,720 B`) from `Qwen/Qwen4-35B-A3B` via HTTP Range (`59.2 s` on board), verified against `qwen4_embed.bin` (`cos = 0.999973`, Q8 `g64` relative error `0.740% → 0.000%`).
+   - Adds `0 MB` RAM (`pread` 1×4 KB row/token + NEON `vshll_n_u16`). Paired with `qwen4_engram_bf16.bin` on the 120-tok Chinese prompt (`k=4+Eq.4`, `--mtp 2`), decode rises **`10.61 → 11.14 tok/s`** (`MTP accept 72.1% → 75.9%`, `first_tok` logit `19.46 → 21.25`, `ple_io = 0.0 ms`).
+
+2. **Exact Leviathan Speculative Rejection Sampling (`temp > 0` in `--serve`) & Optional `MTP K=3` (`--mtp 3`, `--k3-margin`)**:
+   - Previously `--serve` disabled MTP whenever `temp > 0.01`. Exact Leviathan et al. rejection sampling over the top-48 drafter/verifier distributions now preserves the exact target distribution while keeping MTP active at `temp=0.6`:
+
+| Workload (`--serve`, `temp=0.6`, `top_p=0.9`, `k=4+Eq.4`, Dual-BF16) | `--mtp 0` (prior) | `--mtp 2` (Leviathan) | `--mtp 3` (Leviathan) |
+| --- | ---: | ---: | ---: |
+| JSON Tool Call (`80 tok`) | `9.55 tok/s` (`10.28 s`) | **`12.99 tok/s`** (`8.08 s`, **`+36.0%`**) | `11.88 tok/s` (`8.56 s`, `+24.4%`) |
+| Chinese Explanation (`115–117 tok`) | `8.93 tok/s` (`14.69 s`) | **`9.55 tok/s`** (`13.55 s`, **`+6.9%`**) | `8.68 tok/s` (`14.29 s`) |
+
+   - On greedy 4-task CLI (`json / c / en / zh`, Dual-BF16, `k=4+Eq.4`), `K=2` (`B=3`) beats `K=3` (`B=4`) on Hexagon v75 (`4×HVX`) — **`11.77 tok/s`** mean (`13.00 / 11.15 / 11.32 / 11.60`) vs **`11.14 tok/s`** (`12.13 / 11.14 / 10.15 / 11.13`) — because `B=4` dense verification latency jumps `+25%` (`93.3 → 116.9 ms/r` on JSON) while `avg tok/r` grows `+14.9%` (`2.55 → 2.93`). `json` verified **100% bit-exact** across `K=0`, `K=2`, and `K=3`. Therefore `--mtp 2` remains the default in `./qwen4-serve` while `--mtp 3` is available via CLI or `[t]` hotkey.
+
+3. **Persistent Hot-Expert Tier-1 Pre-Warm (`--prewarm`, `--save-hot`) & Cache-Aware Router Bias (`--router-bias <float>`)**:
+   - `--save-hot` atomically merges per-expert hit counts across sessions into `qwen4_hot_experts.bin` (`40 KB`, `Q4HOT001`). `--prewarm` loads the top `n_tier1` (`1,208` slots = `2,038 MB`) sorted by LBA across 4 threads into Tier-1 NPU `rpcmem` in **`1.36 s` cold NVMe (`1.57 GB/s`) / `0.20–0.34 s` warm page cache (`6–10 GB/s`)**, seeding `key_freq = 2` so unused pre-warmed experts demote cleanly to Tier-2 while current-turn hot experts promote smoothly into Tier-1 NPU.
+   - `--router-bias <val>` adds `+val` to Tier-1 and `+0.5*val` to Tier-2 logits **for expert selection only**, keeping the final routing weights and Eq. 4 renormalization denominator strictly computed from unbiased raw router logits:
+
+| Test Case (`Dual-BF16`, `--mtp 2`, fresh process) | Config | Prefill | Decode | `moe_io` / tok | Cache Hit (Misses) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Unseen Short zh (`28 tok` prompt, `k=4+Eq.4`) | Cold start | `15.24 tok/s` | `9.96 tok/s` | `11.8 ms` | `90.0%` (`1,944`) |
+| Unseen Short zh (`28 tok` prompt, `k=4+Eq.4`) | **`--prewarm`** | **`20.02 tok/s` (`+31.4%`)** | **`11.13 tok/s` (`+11.7%`)** | `11.6 ms` | **`91.7%`** (`1,550`, `-20%`) |
+| Unseen Long zh (`45 tok` prompt, `k=4+Eq.4`) | Cold start | `20.63 tok/s` | `10.80 tok/s` | `11.3 ms` | `91.6%` (`1,973`) |
+| Unseen Long zh (`45 tok` prompt, `k=4+Eq.4`) | **`--prewarm`** | **`22.20 tok/s` (`+7.6%`)** | **`11.81 tok/s` (`+9.4%`)** | **`8.3 ms` (`-26.5%`)** | **`92.4%`** (`1,612`, `-18%`) |
+| Sky/Sunset zh (`k=4+Eq.4`, `--prewarm`) | `--router-bias 0.00` | `21.48 tok/s` | `10.56 tok/s` | `9.4 ms` | `93.1%` (`1,653`) |
+| Sky/Sunset zh (`k=4+Eq.4`, `--prewarm`) | `--router-bias 0.15` | `21.50 tok/s` | **`11.48 tok/s` (`+8.7%`)** | **`5.1 ms` (`-45.7%`)** | **`94.9%`** (`1,133`) |
+| Sky/Sunset zh (`k=4+Eq.4`, `--prewarm`) | `--router-bias 0.30` | `21.58 tok/s` | **`11.56 tok/s` (`+9.5%`)** | **`3.6 ms` (`-61.7%`)** | **`95.7%`** (`977`, `-41%`) |
+| JSON Tool Call (`k=4+Eq.4`, `--prewarm`) | `--router-bias 0.00` | `22.31 tok/s` | `13.00 tok/s` | `11.8 ms` | `90.7%` (`1,286`) |
+| JSON Tool Call (`k=4+Eq.4`, `--prewarm`) | `--router-bias 0.15` | `22.28 tok/s` | **`13.39 tok/s` (`+3.0%`)** | **`6.0 ms` (`-49.2%`)** | **`94.6%`** (`745`) |
+| JSON Tool Call (`k=4+Eq.4`, `--prewarm`) | `--router-bias 0.30` | `22.15 tok/s` | `13.22 tok/s` (`+1.7%`) | **`3.5 ms` (`-70.3%`)** | **`96.3%`** (`528`, `-59%`) |
+| Unseen Long zh (`k=8`, `--prewarm`) | `--router-bias 0.00` | `15.43 tok/s` | `8.73 tok/s` | `23.6 ms` | `90.3%` (`4,984`) |
+| Unseen Long zh (`k=8`, `--prewarm`) | `--router-bias 0.30` | `15.71 tok/s` | **`9.39 tok/s` (`+7.6%`)** | **`7.6 ms` (`-67.8%`)** | **`95.7%`** (`2,112`, `-58%`) |
+
+   - All three JSON runs (`0.00 / 0.15 / 0.30`) produced **100% identical valid JSON**, and all Chinese runs remained fluent. `./qwen4-serve` enables `--prewarm --save-hot` automatically when `qwen4_hot_experts.bin` is present and defaults to `--router-bias 0.0` (strictly lossless) with `[r]` hotkey cycling `0.00 / 0.15 / 0.30`.
+
 To check the ARM kernels and I/O with the same toolchain as the engine, compile the following from the repository root inside the build container and run the resulting binary on the board with cores 0–7 available.
 
 ```bash

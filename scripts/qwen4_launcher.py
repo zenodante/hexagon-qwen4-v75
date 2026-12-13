@@ -223,7 +223,11 @@ class LaunchConfig:
     max_seq: int = 131072
     vision_file: str = "qwen4_vision.bin"
     vit_split: int = 72
+    embed_file: str = "qwen4_embed.bin"
     engram_file: str = "qwen4_engram.bin"
+    mtp_k: int = 3
+    router_bias: float = 0.0
+    prewarm: bool = True
     preload: bool = True
     idle_unload: int = 0   # 0 = keep resident; 300 = 5m auto-unload
     pin_workers: bool = True
@@ -237,6 +241,7 @@ class LaunchConfig:
         self.max_seq = p.max_seq
         self.vision_file = p.vision_file
         self.vit_split = p.vit_split
+        self.mtp_k = p.mtp
         # Graceful fallback if compact preset's Q4 vision file is not packed yet
         if self.model_dir and not (Path(self.model_dir) / self.vision_file).is_file():
             if (Path(self.model_dir) / "qwen4_vision.bin").is_file():
@@ -296,6 +301,11 @@ def detect_binary_path(bin_dir: str) -> Path:
     return p / "qwen4_ventuno"
 
 
+def embed_bf16_ready(model_dir: str) -> bool:
+    p = Path(model_dir) / "qwen4_embed_bf16.bin"
+    return p.is_file() and p.stat().st_size >= 1017118720
+
+
 def engram_bf16_ready(model_dir: str) -> bool:
     p = Path(model_dir) / "qwen4_engram_bf16.bin"
     ckpt = Path(model_dir) / "qwen4_engram_bf16.bin.done.json"
@@ -316,7 +326,9 @@ def probe_files(model_dir: str, bin_dir: str) -> Dict[str, bool]:
         "loop":     (mp / "qwen4_loop.bin").is_file(),
         "vit_q8":   (mp / "qwen4_vision.bin").is_file(),
         "vit_q4":   (mp / "qwen4_vision_q4.bin").is_file(),
+        "emb_bf16": embed_bf16_ready(model_dir),
         "eng_bf16": engram_bf16_ready(model_dir),
+        "hot_exp":  (mp / "qwen4_hot_experts.bin").is_file(),
     }
 
 
@@ -347,7 +359,7 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
         "--cache-mb", str(p.cache_mb),
         "--t2-mb", str(p.t2_mb),
         "--max-seq", str(cfg.max_seq),
-        "--mtp", str(p.mtp),
+        "--mtp", str(cfg.mtp_k),
         "--spec-p", str(p.spec_p),
         "--idle-unload", str(cfg.idle_unload),
     ]
@@ -365,8 +377,14 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
     if p.loop_mode != "off":
         cmd += ["--loop-mode", p.loop_mode]
 
+    if cfg.embed_file and cfg.embed_file != "qwen4_embed.bin":
+        cmd += ["--embed", cfg.embed_file]
     if cfg.engram_file and cfg.engram_file != "qwen4_engram.bin":
         cmd += ["--engram", cfg.engram_file]
+    if cfg.router_bias > 0.0:
+        cmd += ["--router-bias", f"{cfg.router_bias:.2f}"]
+    if cfg.prewarm:
+        cmd += ["--prewarm", "--save-hot"]
 
     if cfg.vision_file:
         cmd += ["--vision", cfg.vision_file]
@@ -496,8 +514,9 @@ def render_tui(cfg: LaunchConfig, notice: str = "") -> None:
         badge_str(st["mtp"], "MTP"),
         badge_str(st["loop"], "Loop72L"),
         badge_str(st["vit_q8"], "ViT-Q8"),
-        badge_str(st["vit_q4"], "ViT-Q4"),
+        badge_str(st["emb_bf16"], "Emb-BF16"),
         badge_str(st["eng_bf16"], "Eng-BF16"),
+        badge_str(st["hot_exp"], "HotExp"),
     ])
     out.append(f"  {clr('Model Dir', C.DIM)} : {cfg.model_dir}")
     out.append(f"  {clr('Bin Dir  ', C.DIM)} : {cfg.bin_dir}")
@@ -539,13 +558,18 @@ def render_tui(cfg: LaunchConfig, notice: str = "") -> None:
     preload_desc = "On (eager load)" if cfg.preload else "Off (lazy load)"
     idle_desc = "Disabled (resident)" if cfg.idle_unload == 0 else f"{cfg.idle_unload}s auto-unload"
     pin_desc = "Compute 0-3 / I/O 4-7" if cfg.pin_workers else "Off"
-    eng_desc = "BF16 (41GB lossless)" if "bf16" in cfg.engram_file.lower() else "Q4 (12.8GB)"
+    eng_desc = (
+        ("BF16" if "bf16" in cfg.embed_file.lower() else "Q8") + " Emb / " +
+        ("BF16" if "bf16" in cfg.engram_file.lower() else "Q4") + " Eng"
+    )
+    bias_desc = f"K={cfg.mtp_k} | bias={cfg.router_bias:.2f} | prewarm={'On' if cfg.prewarm else 'Off'}"
 
     out.append(clr("  [Runtime Options]  Press hotkey to toggle or edit", C.BOLD, C.YELLOW))
     out.append(f"    {clr('[p]', C.CYAN)} Port        : {clr(f'{cfg.port:<20}', C.BOLD)} {clr('[b]', C.CYAN)} Bind        : {clr(bind_desc, C.BOLD)}")
     out.append(f"    {clr('[m]', C.CYAN)} Max Context : {clr(f'{ctx_desc:<20}', C.BOLD)} {clr('[v]', C.CYAN)} Vision      : {clr(vit_desc, C.BOLD)}")
     out.append(f"    {clr('[l]', C.CYAN)} Preload     : {clr(f'{preload_desc:<20}', C.BOLD)} {clr('[i]', C.CYAN)} Idle Unload : {clr(idle_desc, C.BOLD)}")
-    out.append(f"    {clr('[a]', C.CYAN)} CPU Pinning : {clr(f'{pin_desc:<20}', C.BOLD)} {clr('[n]', C.CYAN)} Engram      : {clr(eng_desc, C.BOLD)}")
+    out.append(f"    {clr('[a]', C.CYAN)} CPU Pinning : {clr(f'{pin_desc:<20}', C.BOLD)} {clr('[n]', C.CYAN)} Tables      : {clr(eng_desc, C.BOLD)}")
+    out.append(f"    {clr('[r]', C.CYAN)} MTP/Router  : {clr(bias_desc, C.BOLD)}   {clr('[t]', C.CYAN)} MTP K  {clr('[w]', C.CYAN)} Prewarm")
     out.append(f"    {clr('[d]', C.CYAN)} Model Dir    {clr('[e]', C.CYAN)} Bin Dir      {clr('[c]', C.CYAN)} Preview Cmd    {clr('[q]', C.CYAN)} Quit")
 
     if notice:
@@ -590,10 +614,21 @@ def run_interactive_menu(cfg: LaunchConfig) -> bool:
                 if cfg.engram_file == "qwen4_engram.bin":
                     if engram_bf16_ready(cfg.model_dir):
                         cfg.engram_file = "qwen4_engram_bf16.bin"
+                        if embed_bf16_ready(cfg.model_dir):
+                            cfg.embed_file = "qwen4_embed_bf16.bin"
                     else:
                         notice = "qwen4_engram_bf16.bin not ready (run download_engram_bf16.py)"
                 else:
                     cfg.engram_file = "qwen4_engram.bin"
+                    cfg.embed_file = "qwen4_embed.bin"
+            elif key in ("r", "R"):
+                cycle = [0.0, 0.15, 0.30]
+                idx_r = next((idx for idx, val in enumerate(cycle) if abs(val - cfg.router_bias) < 1e-3), 0)
+                cfg.router_bias = cycle[(idx_r + 1) % len(cycle)]
+            elif key in ("t", "T"):
+                cfg.mtp_k = 3 if cfg.mtp_k == 2 else (0 if cfg.mtp_k == 3 else 2)
+            elif key in ("w", "W"):
+                cfg.prewarm = not cfg.prewarm
             elif key in ("v", "V"):
                 if cfg.vision_file == "qwen4_vision.bin":
                     cfg.vision_file = "qwen4_vision_q4.bin"
@@ -738,7 +773,11 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     ap.add_argument("--max-seq", type=int, help="Override max KV context length (e.g., 65536 or 131072)")
     ap.add_argument("--vision", help="Override vision weights file (qwen4_vision.bin or qwen4_vision_q4.bin)")
     ap.add_argument("--vit-split", type=int, help="Override Dual-Chip ViT NPU percentage (default: 72; 0=CPU, 100=NPU)")
+    ap.add_argument("--embed", help="Override input embedding file (qwen4_embed.bin Q8 or qwen4_embed_bf16.bin BF16)")
     ap.add_argument("--engram", help="Override Engram table file (qwen4_engram.bin Q4 or qwen4_engram_bf16.bin BF16)")
+    ap.add_argument("--mtp", type=int, choices=[0, 1, 2, 3], help="Override MTP speculative draft depth (0..3)")
+    ap.add_argument("--router-bias", type=float, default=0.0, help="Cache-aware router logit bias (0.0=stock, e.g. 0.15)")
+    ap.add_argument("--no-prewarm", action="store_true", help="Disable hot-expert Tier-1 prewarm & persistence")
     ap.add_argument("--no-preload", action="store_true", help="Disable eager preload (lazy-load on first chat request)")
     ap.add_argument("--idle-unload", type=int, default=0, help="Idle auto-unload timeout in seconds (0=keep resident)")
     ap.add_argument("--no-pin", action="store_true", help="Leave worker affinity to the OS")
@@ -779,10 +818,18 @@ def main(argv: List[str]) -> int:
         cfg.vision_file = args.vision
     if args.vit_split is not None:
         cfg.vit_split = args.vit_split
+    if args.embed is not None:
+        cfg.embed_file = args.embed
+    elif embed_bf16_ready(cfg.model_dir):
+        cfg.embed_file = "qwen4_embed_bf16.bin"
     if args.engram is not None:
         cfg.engram_file = args.engram
     elif engram_bf16_ready(cfg.model_dir):
         cfg.engram_file = "qwen4_engram_bf16.bin"
+    if args.mtp is not None:
+        cfg.mtp_k = args.mtp
+    cfg.router_bias = args.router_bias
+    cfg.prewarm = not args.no_prewarm
 
     if not args.preset:
         if not run_interactive_menu(cfg):

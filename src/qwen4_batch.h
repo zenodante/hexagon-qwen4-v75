@@ -4808,10 +4808,16 @@ static void run_moe_mlp_batch(q4_model_t *m, int l, const float *x_all, int B, f
     uniq_exp_t uexps[Q4_N_EXPERTS];
     int n_uniq = 0;
 
+    expert_cache_t *ec_rt = &m->experts;
+    const float rbias = g_moe_router_bias;
     for (int b = 0; b < B; b++) {
         float *lg = logits_all + (size_t)b * Q4_N_EXPERTS;
+        float raw_l[Q4_N_EXPERTS];
         float max_l = lg[0];
-        for (int i = 1; i < Q4_N_EXPERTS; i++) if (lg[i] > max_l) max_l = lg[i];
+        for (int i = 0; i < Q4_N_EXPERTS; i++) {
+            raw_l[i] = lg[i];
+            if (lg[i] > max_l) max_l = lg[i];
+        }
         float sum_e = 0.0f;
         for (int i = 0; i < Q4_N_EXPERTS; i++) { lg[i] = expf(lg[i] - max_l); sum_e += lg[i]; }
         for (int i = 0; i < Q4_N_EXPERTS; i++) lg[i] /= sum_e;
@@ -4820,14 +4826,47 @@ static void run_moe_mlp_batch(q4_model_t *m, int l, const float *x_all, int B, f
         int pick_k = (g_moe_eq4 && act_k < Q4_TOP_K) ? Q4_TOP_K : act_k;
         int top_idx[Q4_TOP_K];
         float top_w[Q4_TOP_K];
-        for (int k = 0; k < pick_k; k++) {
-            int best = -1; float bv = -1.0f;
-            for (int i = 0; i < Q4_N_EXPERTS; i++) if (lg[i] > bv) { bv = lg[i]; best = i; }
-            top_idx[k] = best; top_w[k] = bv; lg[best] = -2.0f;
+        if (rbias > 0.0f && ec_rt->key_to_slot) {
+            /* Cache-aware selection: small logit bonus for RAM-resident experts (Tier-1 = full bias,
+             * Tier-2 = half bias), while keeping final weights unbiased from true softmax(raw_l)! */
+            float score[Q4_N_EXPERTS];
+            const int base_key = l * Q4_N_EXPERTS;
+            for (int i = 0; i < Q4_N_EXPERTS; i++) {
+                int sl = ec_rt->key_to_slot[base_key + i];
+                float bonus = (sl >= 0) ? ((sl < ec_rt->n_tier1) ? rbias : (0.5f * rbias)) : 0.0f;
+                score[i] = raw_l[i] + bonus;
+            }
+            for (int k = 0; k < act_k; k++) {
+                int best = -1; float bv = -1e30f;
+                for (int i = 0; i < Q4_N_EXPERTS; i++) if (score[i] > bv) { bv = score[i]; best = i; }
+                top_idx[k] = best;
+                top_w[k] = lg[best];
+                score[best] = -1e30f;
+            }
+            float wsum = 0.0f;
+            if (g_moe_eq4 && act_k < Q4_TOP_K) {
+                /* True unbiased Eq. 4 denominator: sum of true top-8 probabilities */
+                float ptmp[Q4_N_EXPERTS];
+                memcpy(ptmp, lg, sizeof(ptmp));
+                for (int k = 0; k < Q4_TOP_K; k++) {
+                    int best = -1; float bv = -1.0f;
+                    for (int i = 0; i < Q4_N_EXPERTS; i++) if (ptmp[i] > bv) { bv = ptmp[i]; best = i; }
+                    wsum += bv; ptmp[best] = -2.0f;
+                }
+            } else {
+                for (int k = 0; k < act_k; k++) wsum += top_w[k];
+            }
+            for (int k = 0; k < act_k; k++) top_w[k] /= (wsum > 1e-12f ? wsum : 1.0f);
+        } else {
+            for (int k = 0; k < pick_k; k++) {
+                int best = -1; float bv = -1.0f;
+                for (int i = 0; i < Q4_N_EXPERTS; i++) if (lg[i] > bv) { bv = lg[i]; best = i; }
+                top_idx[k] = best; top_w[k] = bv; lg[best] = -2.0f;
+            }
+            float wsum = 0.0f;
+            for (int k = 0; k < pick_k; k++) wsum += top_w[k];
+            for (int k = 0; k < act_k; k++) top_w[k] /= wsum;
         }
-        float wsum = 0.0f;
-        for (int k = 0; k < pick_k; k++) wsum += top_w[k];
-        for (int k = 0; k < act_k; k++) top_w[k] /= wsum;
 
         for (int k = 0; k < act_k; k++) {
             int e = top_idx[k];

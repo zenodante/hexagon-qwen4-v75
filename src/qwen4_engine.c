@@ -99,8 +99,10 @@
 #define Q4_PLE_ROW_BYTES      80
 #define Q4_PLE_ROW_BYTES_BF16 256
 #define Q4_PLE_TOTAL_ROWS     160003584LL
-#define Q4_EMBED_ROW_BYTES    2176
+#define Q4_EMBED_ROW_BYTES      2176
+#define Q4_EMBED_ROW_BYTES_BF16 4096
 
+static const char *g_embed_name  = "qwen4_embed.bin";
 static const char *g_engram_name = "qwen4_engram.bin";
 
 /* ---------------- Fast BF16 & Math Helpers ---------------- */
@@ -566,6 +568,9 @@ static int g_spec_p = 2;        /* F2a-2: x_proxy speculative UFS prefetch width
 static int g_t2_npu_mode = 0;   /* 0=in-place CPU Tier-2 (fastest on Ventuno Q), 1..3=experimental Wave-2 NPU miss_buf staging */
 static int g_moe_active_k = Q4_TOP_K; /* active routed MoE experts per token (1..8, e.g. --top-k 4) */
 static int g_moe_eq4 = 0;             /* EMNLP 2026 Eq. 4 per-token rescaling: top_r(p) / top_8(p).sum() (--eq4) */
+static float g_moe_router_bias = 0.0f;/* Cache-aware router logit bonus for RAM-resident experts (--router-bias) */
+static int g_ec_prewarm = 0;          /* Pre-warm Tier-1 NPU cache from qwen4_hot_experts.bin (--prewarm) */
+static int g_ec_save_hot = 0;         /* Persist/merge expert frequency table to qwen4_hot_experts.bin (--save-hot) */
 #ifdef Q4_HAS_HEXAGON_NPU
 static int g_q4v_use_npu = 1;         /* Offload Qwen4-VL 27-layer ViT Q8 GEMMs to Hexagon NPU (--cpu-vision disables) */
 static int g_q4v_npu_pct = 72;        /* Dual-Chip ViT token share sent to NPU (72% NPU + 28% 4xA78C CPU; 100=NPU-only) */
@@ -1220,6 +1225,7 @@ typedef struct {
     uint8_t *slot_dirty;   /* 1 = written by ARM CPU, needs 1-time flush/inval before first NPU read! */
     int32_t *key_to_slot;
     uint8_t *key_freq;     /* [Q4_LAYERS * Q4_N_EXPERTS] 8-bit saturating W-TinyLFU counter (10 KB) */
+    uint32_t *key_hits;    /* [Q4_LAYERS * Q4_N_EXPERTS] cumulative expert frequency for hot-table persistence */
     uint32_t freq_ops;
     uint64_t clock;
     uint64_t hits;
@@ -1247,12 +1253,162 @@ static inline int ec_mark_seen_in_step(expert_cache_t *ec, int layer, int eid) {
 }
 
 static inline void ec_touch_freq(expert_cache_t *ec, int key, int add) {
+    if (ec->key_hits && key >= 0 && key < Q4_LAYERS * Q4_N_EXPERTS) {
+        ec->key_hits[key] += (uint32_t)add;
+    }
     if (!ec->key_freq) return;
     int v = (int)ec->key_freq[key] + add;
     ec->key_freq[key] = (uint8_t)(v > 255 ? 255 : v);
     if ((++ec->freq_ops & 0x7fffu) == 0u) {
         for (int i = 0; i < Q4_LAYERS * Q4_N_EXPERTS; i++) ec->key_freq[i] >>= 1;
     }
+}
+
+/* Persistent hot-expert table ("Q4HOT001", 40 KB) + parallel Tier-1 NPU pre-warm */
+#define Q4_HOT_MAGIC "Q4HOT001"
+
+static void ec_save_hot_experts(const expert_cache_t *ec, const char *dir) {
+    if (!ec || !ec->key_hits || !dir || !dir[0]) return;
+    const int N = Q4_LAYERS * Q4_N_EXPERTS;
+    uint32_t *merged = (uint32_t *)calloc((size_t)N, sizeof(uint32_t));
+    if (!merged) return;
+    char path[512], tmp[540];
+    snprintf(path, sizeof(path), "%s/qwen4_hot_experts.bin", dir);
+    snprintf(tmp,  sizeof(tmp),  "%s/qwen4_hot_experts.bin.tmp", dir);
+    FILE *fr = fopen(path, "rb");
+    if (fr) {
+        char magic[8];
+        uint32_t hdr[2];
+        if (fread(magic, 1, 8, fr) == 8 && memcmp(magic, Q4_HOT_MAGIC, 8) == 0 &&
+            fread(hdr, 4, 2, fr) == 2 && hdr[0] == Q4_LAYERS && hdr[1] == Q4_N_EXPERTS) {
+            if (fread(merged, sizeof(uint32_t), (size_t)N, fr) != (size_t)N) {
+                memset(merged, 0, (size_t)N * sizeof(uint32_t));
+            }
+        }
+        fclose(fr);
+    }
+    uint64_t new_tot = 0;
+    for (int i = 0; i < N; i++) {
+        uint64_t s = (uint64_t)merged[i] + (uint64_t)ec->key_hits[i];
+        merged[i] = (s > 0x7fffffffULL) ? 0x7fffffffu : (uint32_t)s;
+        new_tot += ec->key_hits[i];
+    }
+    if (new_tot > 0) {
+        FILE *fw = fopen(tmp, "wb");
+        if (fw) {
+            uint32_t hdr[2] = { Q4_LAYERS, Q4_N_EXPERTS };
+            if (fwrite(Q4_HOT_MAGIC, 1, 8, fw) == 8 &&
+                fwrite(hdr, 4, 2, fw) == 2 &&
+                fwrite(merged, sizeof(uint32_t), (size_t)N, fw) == (size_t)N) {
+                fclose(fw);
+                if (rename(tmp, path) == 0) {
+                    HEXA_LOG("[HOT-EXP] Saved merged frequency table -> %s (+%llu touches)",
+                             path, (unsigned long long)new_tot);
+                } else {
+                    unlink(tmp);
+                }
+            } else {
+                fclose(fw);
+                unlink(tmp);
+            }
+        }
+    }
+    free(merged);
+}
+
+typedef struct {
+    expert_cache_t *ec;
+    const int      *keys;
+    int             n_warm;
+} ec_prewarm_ctx_t;
+
+static void ec_prewarm_worker(int tid, int nt, void *vctx) {
+    const ec_prewarm_ctx_t *c = (const ec_prewarm_ctx_t *)vctx;
+    expert_cache_t *ec = c->ec;
+    int fd = ec->fd_normal;
+    int s0 = (c->n_warm * tid) / nt;
+    int s1 = (c->n_warm * (tid + 1)) / nt;
+    for (int s = s0; s < s1; s++) {
+        int key = c->keys[s];
+        uint8_t *dst = ec->slots[s].host;
+        off_t off = (off_t)key * (off_t)Q4_EXPERT_STRIDE;
+        size_t done = 0;
+        while (done < (size_t)Q4_EXPERT_STRIDE) {
+            ssize_t r = pread(fd, dst + done, (size_t)Q4_EXPERT_STRIDE - done, off + (off_t)done);
+            if (r <= 0) break;
+            done += (size_t)r;
+        }
+    }
+}
+
+static int ec_prewarm_tier1(expert_cache_t *ec, cpu_pool_t *pool, const char *dir) {
+    if (!ec || ec->n_tier1 <= 0 || !ec->slots || !dir || !dir[0]) return 0;
+    char path[512];
+    snprintf(path, sizeof(path), "%s/qwen4_hot_experts.bin", dir);
+    FILE *fr = fopen(path, "rb");
+    if (!fr) return 0;
+    const int N = Q4_LAYERS * Q4_N_EXPERTS;
+    char magic[8];
+    uint32_t hdr[2];
+    uint32_t *counts = (uint32_t *)malloc((size_t)N * sizeof(uint32_t));
+    if (!counts || fread(magic, 1, 8, fr) != 8 || memcmp(magic, Q4_HOT_MAGIC, 8) != 0 ||
+        fread(hdr, 4, 2, fr) != 2 || hdr[0] != Q4_LAYERS || hdr[1] != Q4_N_EXPERTS ||
+        fread(counts, sizeof(uint32_t), (size_t)N, fr) != (size_t)N) {
+        free(counts);
+        fclose(fr);
+        return 0;
+    }
+    fclose(fr);
+
+    int *order = (int *)malloc((size_t)N * sizeof(int));
+    int n_nz = 0;
+    for (int i = 0; i < N; i++) if (counts[i] > 0) order[n_nz++] = i;
+    if (n_nz == 0) { free(order); free(counts); return 0; }
+
+    /* Select top n_warm = min(n_tier1, n_nz) experts via partial selection / quick sort */
+    int n_warm = (n_nz < ec->n_tier1) ? n_nz : ec->n_tier1;
+    /* Simple heap / selection of top n_warm by count descending (N=10240 -> <1 ms) */
+    for (int i = 0; i < n_warm; i++) {
+        int best = i;
+        uint32_t bv = counts[order[i]];
+        for (int j = i + 1; j < n_nz; j++) {
+            if (counts[order[j]] > bv) { bv = counts[order[j]]; best = j; }
+        }
+        int tmp = order[i]; order[i] = order[best]; order[best] = tmp;
+    }
+    /* Sort selected keys ascending by LBA for sequential NVMe read! */
+    for (int i = 1; i < n_warm; i++) {
+        int kv = order[i], j = i - 1;
+        while (j >= 0 && order[j] > kv) { order[j + 1] = order[j]; j--; }
+        order[j + 1] = kv;
+    }
+
+    double t0 = now_s();
+    ec_prewarm_ctx_t pctx = { ec, order, n_warm };
+    if (pool && pool->nt > 1) cpu_pool_run(pool, ec_prewarm_worker, &pctx);
+    else ec_prewarm_worker(0, 1, &pctx);
+
+    ec->clock++;
+    for (int s = 0; s < n_warm; s++) {
+        int key = order[s];
+        ec->slot_key[s] = key;
+        ec->slot_lru[s] = ec->clock;
+        ec->key_to_slot[key] = s;
+        if (ec->slot_dirty) ec->slot_dirty[s] = 1;
+        if (ec->key_freq) {
+            /* Seed pre-warmed experts at freq=2 (enough to demote to Tier-2 instead of
+               dropping on eviction, while letting current-turn hot experts [cf>=4] promote
+               into Tier-1 NPU smoothly without getting pinned out by old high counts). */
+            ec->key_freq[key] = 2u;
+        }
+    }
+    double dt = now_s() - t0;
+    HEXA_LOG("[HOT-EXP] Pre-warmed %d/%d Tier-1 NPU slots (%.0f MB) in %.2fs (%.0f MB/s)",
+             n_warm, ec->n_tier1, ((double)n_warm * Q4_EXPERT_STRIDE) / (1024.0 * 1024.0),
+             dt, ((double)n_warm * Q4_EXPERT_STRIDE) / (dt * 1e6 + 1e-9));
+    free(order);
+    free(counts);
+    return n_warm;
 }
 
 static inline int ec_pick_victim_range(const expert_cache_t *ec, int lo, int hi,
@@ -1301,6 +1457,7 @@ static int expert_cache_init(expert_cache_t *ec, const char *path, int cache_mb
     ec->key_to_slot = (int32_t *)malloc(Q4_LAYERS * Q4_N_EXPERTS * sizeof(int32_t));
     for (int i = 0; i < Q4_LAYERS * Q4_N_EXPERTS; i++) ec->key_to_slot[i] = -1;
     ec->key_freq = (uint8_t *)calloc(Q4_LAYERS * Q4_N_EXPERTS, 1);
+    ec->key_hits = (uint32_t *)calloc(Q4_LAYERS * Q4_N_EXPERTS, sizeof(uint32_t));
 
 #ifdef Q4_HAS_HEXAGON_NPU
     if (npu && npu->enabled) {
@@ -2205,7 +2362,7 @@ typedef struct {
     dense_file_t dense;
     expert_cache_t experts;
     int fd_embed, fd_engram;
-    int engram_bf16;
+    int embed_bf16, engram_bf16;
     layer_weights_t layers[Q4_LAYERS];
     ple_weights_t ple;
     hc_weights_t final_hc;
@@ -2603,9 +2760,14 @@ static int q4_model_load(q4_model_t *m, const char *dir, const char *dense_name,
     if (expert_cache_init(&m->experts, path, cache_mb) != 0) return -3;
 #endif
 
-    snprintf(path, sizeof(path), "%s/qwen4_embed.bin", dir);
+    snprintf(path, sizeof(path), "%s/%s", dir, (g_embed_name && g_embed_name[0]) ? g_embed_name : "qwen4_embed.bin");
     m->fd_embed = open(path, O_RDONLY);
     if (m->fd_embed < 0) { perror("open embed"); return -4; }
+    {
+        struct stat emst;
+        m->embed_bf16 = (fstat(m->fd_embed, &emst) == 0 &&
+                         (int64_t)emst.st_size >= (int64_t)Q4_VOCAB * Q4_EMBED_ROW_BYTES_BF16);
+    }
 
     snprintf(path, sizeof(path), "%s/%s", dir, (g_engram_name && g_engram_name[0]) ? g_engram_name : "qwen4_engram.bin");
     m->fd_engram = open(path, O_RDONLY);
@@ -2616,8 +2778,10 @@ static int q4_model_load(q4_model_t *m, const char *dir, const char *dense_name,
         if (fstat(m->fd_engram, &est) == 0 && (int64_t)est.st_size >= Q4_PLE_TOTAL_ROWS * Q4_PLE_ROW_BYTES_BF16) {
             m->engram_bf16 = 1;
         }
-        HEXA_LOG("[LOAD] Experts=%d slots (direct=%d) + engram=%s (%s, %.2f GB), binding layers...",
+        HEXA_LOG("[LOAD] Experts=%d slots (direct=%d) + embed=%s (%s) + engram=%s (%s, %.2f GB), binding layers...",
                  m->experts.n_slots, m->experts.fd_direct >= 0,
+                 (g_embed_name && g_embed_name[0]) ? g_embed_name : "qwen4_embed.bin",
+                 m->embed_bf16 ? "BF16" : "Q8_g64",
                  (g_engram_name && g_engram_name[0]) ? g_engram_name : "qwen4_engram.bin",
                  m->engram_bf16 ? "BF16" : "Q4_g32",
                  (fstat(m->fd_engram, &est) == 0) ? (double)est.st_size / 1e9 : 0.0);
@@ -2728,6 +2892,21 @@ static int q4_model_load(q4_model_t *m, const char *dir, const char *dense_name,
 
 /* ---------------- Sub-block Implementations ---------------- */
 static void lookup_embed(q4_model_t *m, int32_t tok, float *out_e) {
+    if (m->embed_bf16) {
+        uint16_t row[Q4_D];
+        if (pread(m->fd_embed, row, sizeof(row), (off_t)tok * (off_t)Q4_EMBED_ROW_BYTES_BF16) != sizeof(row)) {
+            fprintf(stderr, "FATAL: embed bf16 pread tok=%d\n", tok); exit(1);
+        }
+#if defined(__aarch64__)
+        for (int i = 0; i < Q4_D; i += 4) {
+            uint16x4_t h = vld1_u16(row + i);
+            vst1q_f32(out_e + i, vreinterpretq_f32_u32(vshll_n_u16(h, 16)));
+        }
+#else
+        for (int i = 0; i < Q4_D; i++) out_e[i] = bf16_to_f32(row[i]);
+#endif
+        return;
+    }
     uint8_t row[Q4_EMBED_ROW_BYTES];
     if (pread(m->fd_embed, row, sizeof(row), (off_t)tok * (off_t)Q4_EMBED_ROW_BYTES) != sizeof(row)) {
         fprintf(stderr, "FATAL: embed pread tok=%d\n", tok); exit(1);
@@ -4188,6 +4367,26 @@ static int npu_run_q6_argmax(npu_ctx_t *npu, const qmat_t *mat, const float *x,
     if (v2_out) *v2_out = f2;
     return 0;
 }
+
+static int npu_run_q6_top48_single(npu_ctx_t *npu, const qmat_t *mat, const float *x, q4_top_ent_t *out_top) {
+    if (!npu->enabled || !mat->w_va || !out_top) return -1;
+    memcpy(npu->io_buf + Q4_NPU_IO_X_OFF, x, (size_t)mat->in_dim * sizeof(float));
+    struct q4_dq_buffer txb = { (uint32_t)npu->io_fd, (uint32_t)mat->in_dim * 4u, Q4_NPU_IO_X_OFF,
+                                Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+    q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.gemv.op         = Q4_OP_Q6_TOP48;
+    cmd.gemv.in_dim     = (uint32_t)mat->in_dim;
+    cmd.gemv.group_size = 64;
+    cmd.gemv.n_mats     = 1;
+    cmd.gemv.batch      = 1;
+    cmd.gemv.x_off      = Q4_NPU_IO_X_OFF;
+    cmd.gemv.mats[0]    = (q4_mat_desc_t){ mat->w_va, mat->s_va, mat->b_va, (uint32_t)mat->out_dim, Q4_NPU_IO_Y_OFF };
+    q4_npu_resp_t resp = npu_dq_call(npu, &cmd, &txb, 1);
+    if (resp.status != 0) return -2;
+    memcpy(out_top, npu->io_buf + Q4_NPU_IO_Y_OFF, Q4_LM_TOPK * sizeof(q4_top_ent_t));
+    cpu_top48_sort_desc(out_top, Q4_LM_TOPK);
+    return 0;
+}
 #endif
 
 static void x_proxy_prefetch_start(q4_model_t *m, int l, const float *H_all, int B);
@@ -4432,6 +4631,7 @@ int main(int argc, char **argv) {
     int npu_gemm_out = 1;
     float mtp_margin = 0.40f;
     float k2_m1 = -1.0f, k2_m2 = -1.0f;
+    float k3_m1 = -1.0f, k3_m3 = -1.0f;
     int mtp_thr_user = 0;
     int kvswap_test_pages = 0;
     int verify_q6s = 0;
@@ -4444,6 +4644,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) dir = argv[++i];
         else if (strcmp(argv[i], "--dense") == 0 && i + 1 < argc) dense_name = argv[++i];
+        else if (strcmp(argv[i], "--embed") == 0 && i + 1 < argc) g_embed_name = argv[++i];
         else if (strcmp(argv[i], "--engram") == 0 && i + 1 < argc) g_engram_name = argv[++i];
         else if (strcmp(argv[i], "--vision") == 0 && i + 1 < argc) vision_name = argv[++i];
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
@@ -4474,6 +4675,9 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--k2-margin") == 0 && i + 2 < argc) {
             k2_m1 = (float)atof(argv[++i]); k2_m2 = (float)atof(argv[++i]); mtp_thr_user = 1;
         }
+        else if (strcmp(argv[i], "--k3-margin") == 0 && i + 2 < argc) {
+            k3_m1 = (float)atof(argv[++i]); k3_m3 = (float)atof(argv[++i]); mtp_thr_user = 1;
+        }
         else if (strcmp(argv[i], "--kvswap-test") == 0 && i + 1 < argc) kvswap_test_pages = atoi(argv[++i]);
         else if (strcmp(argv[i], "--npu-hc") == 0) npu_hc = 1;
         else if (strcmp(argv[i], "--cpu-hc") == 0) npu_hc = 0;
@@ -4488,6 +4692,9 @@ int main(int argc, char **argv) {
             if (g_moe_active_k > Q4_TOP_K) g_moe_active_k = Q4_TOP_K;
         }
         else if (strcmp(argv[i], "--eq4") == 0) g_moe_eq4 = 1;
+        else if (strcmp(argv[i], "--router-bias") == 0 && i + 1 < argc) g_moe_router_bias = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--prewarm") == 0) g_ec_prewarm = 1;
+        else if (strcmp(argv[i], "--save-hot") == 0) g_ec_save_hot = 1;
 #ifdef Q4_HAS_HEXAGON_NPU
         else if (strcmp(argv[i], "--cpu-vision") == 0) g_q4v_use_npu = 0;
         else if (strcmp(argv[i], "--vit-split") == 0 && i + 1 < argc) g_q4v_npu_pct = atoi(argv[++i]);
@@ -4778,10 +4985,13 @@ int main(int argc, char **argv) {
             mtp.margin_thr = mtp_margin;
             if (k2_m1 >= 0.0f) mtp.k2_margin_thr = k2_m1;
             if (k2_m2 >= 0.0f) mtp.k2_second_thr = k2_m2;
+            if (k3_m1 >= 0.0f) mtp.k3_margin_thr = k3_m1;
+            if (k3_m3 >= 0.0f) mtp.k3_third_thr  = k3_m3;
             mtp.user_thr_override = mtp_thr_user;
         }
     }
     expert_cache_attach_tier2(&m.experts, t2_mb, 750);
+    if (g_ec_prewarm) ec_prewarm_tier1(&m.experts, &m.pool, dir);
 
     float *logits = (float *)malloc((size_t)(mtp_k > 0 ? (mtp_k + 1) : 1) * Q4_VOCAB * sizeof(float));
     int n_tail = (n_ids < Q4_MTP_TAIL_SEED) ? n_ids : Q4_MTP_TAIL_SEED;
@@ -4908,6 +5118,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < generated; i++) fprintf(stderr, "%s%d", i ? "," : "", gen_ids[i]);
     fprintf(stderr, "]\n");
 
+    if (g_ec_save_hot) ec_save_hot_experts(&m.experts, dir);
     free(logits);
     q4_mtp_free(&mtp);
     q4_loop_destroy(&m.loop);

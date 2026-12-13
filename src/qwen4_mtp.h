@@ -56,7 +56,9 @@ typedef struct {
     float margin_thr;    /* adaptive K=1 <-> K=0 logit margin gate (0 = always K>=1) */
     float k2_margin_thr; /* adaptive K=2 gate on seed_margin (default 1.8f stock) */
     float k2_second_thr; /* adaptive K=2 gate on 2nd draft margin (default 0.8f stock) */
-    int user_thr_override; /* 1 if CLI explicitly set --mtp-margin / --k2-margin */
+    float k3_margin_thr; /* adaptive K=3 gate on seed_margin (default 2.6f stock) */
+    float k3_third_thr;  /* adaptive K=3 gate on 2nd/3rd draft margin (default 1.2f stock) */
+    int user_thr_override; /* 1 if CLI explicitly set --mtp-margin / --k2-margin / --k3-margin */
     float ema_accept;
     float seed_H[Q4_CD];
 
@@ -104,6 +106,7 @@ static void q4_mtp_free(q4_mtp_t *mtp) {
     free(mtp->experts.slot_dirty);
     free(mtp->experts.key_to_slot);
     free(mtp->experts.key_freq);
+    free(mtp->experts.key_hits);
     for (int c = 0; c < mtp->experts.n_t2_chunks; c++) free(mtp->experts.t2_chunks[c]);
     free(mtp->experts.miss_buf);
     if (mtp->dense.base && mtp->dense.base != MAP_FAILED) munmap(mtp->dense.base, mtp->dense.file_size);
@@ -288,6 +291,8 @@ static int q4_mtp_load(q4_mtp_t *mtp, q4_model_t *main_m, const char *dir, int m
     mtp->margin_thr = 0.40f;    /* F1a: B=2 is ~1.15x B=1 -> skip only truly uncertain drafts */
     mtp->k2_margin_thr = 1.8f;  /* F3-4: tuned on SM8750 (1.48->1.56 tok/r, +2.7% decode) */
     mtp->k2_second_thr = 0.8f;
+    mtp->k3_margin_thr = 2.6f;  /* K=3 (B=4 verify) gate on high-confidence 1st draft */
+    mtp->k3_third_thr  = 1.2f;  /* K=3 gate on 2nd/3rd draft confidence */
     mtp->ema_accept = 0.80f;
 
     /* F1b: Zero-copy shared 65K shortlist prefix of main lm_head_lo (+104 MiB rpcmem saved!) */
@@ -384,6 +389,34 @@ static void mtp_draft_argmax(q4_model_t *m, q4_mtp_t *mtp, const float *x_vec,
     }
     *best_tok_out = b1;
     if (margin_out) *margin_out = v1 - v2;
+}
+
+/* Top-48 draft logits for lossless speculative rejection sampling (temp > 0) */
+static void mtp_draft_top48(q4_model_t *m, q4_mtp_t *mtp, const float *x_vec,
+                            float *logits_fallback, q4_top_ent_t *top_out) {
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (mtp->has_shortlist && m->npu.enabled) {
+        if (npu_run_q6_top48_single(&m->npu, &mtp->head_mat, x_vec, top_out) == 0) {
+            for (int k = 0; k < Q4_LM_TOPK; k++) {
+                int32_t r = top_out[k].id;
+                if (r >= 0 && r < mtp->head_mat.out_dim) top_out[k].id = mtp->head_id_map[r];
+            }
+            return;
+        }
+    }
+#endif
+    run_lm_head(m, x_vec, logits_fallback);
+    if (m->has_top48 >= 1) {
+        memcpy(top_out, m->last_top48[0], Q4_LM_TOPK * sizeof(q4_top_ent_t));
+        return;
+    }
+    float th = -1e30f;
+    int mi = 0;
+    for (int k = 0; k < Q4_LM_TOPK; k++) { top_out[k].id = -1; top_out[k].val = -1e30f; }
+    for (int i = 0; i < Q4_VOCAB; i++) {
+        if (logits_fallback[i] > th) cpu_top48_insert(top_out, &th, &mi, i, logits_fallback[i]);
+    }
+    cpu_top48_sort_desc(top_out, Q4_LM_TOPK);
 }
 
 static inline int mtp_kv_slot(int rel) {
@@ -1049,19 +1082,29 @@ static void mtp_seed_from_prefill(q4_model_t *m, q4_mtp_t *mtp, const int32_t *i
 /* One full lossless MTP speculative round (K drafts = 1..3, greedy verify + adaptive K=1 <-> K=0 gate).
  * Returns number of newly committed tokens (1 .. K+1) written into out_toks[].
  * `cur_tok` is updated to the final committed bonus token for the next round! */
-static inline void mtp_eff_thresholds(const q4_model_t *m, const q4_mtp_t *mtp,
-                                      float *out_m, float *out_k2_m1, float *out_k2_m2) {
+static inline void mtp_eff_thresholds_ex(const q4_model_t *m, const q4_mtp_t *mtp,
+                                         float *out_m, float *out_k2_m1, float *out_k2_m2,
+                                         float *out_k3_m1, float *out_k3_m3) {
     if (!mtp->user_thr_override && m->loop.loaded && m->loop.mode != Q4_LOOP_OFF) {
-        /* Loop-aware MTP thresholds: skip marginal drafts and gate B=3 verify more strictly
+        /* Loop-aware MTP thresholds: skip marginal drafts and gate B=3/4 verify more strictly
          * since rejected drafts multiply core-loop work by 2-3x. */
         *out_m     = 0.80f;
         *out_k2_m1 = 3.0f;
         *out_k2_m2 = 1.6f;
+        if (out_k3_m1) *out_k3_m1 = 4.2f;
+        if (out_k3_m3) *out_k3_m3 = 2.2f;
     } else {
         *out_m     = mtp->margin_thr;
         *out_k2_m1 = mtp->k2_margin_thr;
         *out_k2_m2 = mtp->k2_second_thr;
+        if (out_k3_m1) *out_k3_m1 = mtp->k3_margin_thr;
+        if (out_k3_m3) *out_k3_m3 = mtp->k3_third_thr;
     }
+}
+
+static inline void mtp_eff_thresholds(const q4_model_t *m, const q4_mtp_t *mtp,
+                                      float *out_m, float *out_k2_m1, float *out_k2_m2) {
+    mtp_eff_thresholds_ex(m, mtp, out_m, out_k2_m1, out_k2_m2, NULL, NULL);
 }
 
 static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
@@ -1070,13 +1113,10 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
     if (K < 1) K = 1;
     if (K > mtp->snaps.n_snaps) K = mtp->snaps.n_snaps;
 
-    float eff_margin = 0.0f, eff_k2_m1 = 0.0f, eff_k2_m2 = 0.0f;
-    mtp_eff_thresholds(m, mtp, &eff_margin, &eff_k2_m1, &eff_k2_m2);
+    float eff_margin = 0.0f, eff_k2_m1 = 0.0f, eff_k2_m2 = 0.0f, eff_k3_m1 = 0.0f, eff_k3_m3 = 0.0f;
+    mtp_eff_thresholds_ex(m, mtp, &eff_margin, &eff_k2_m1, &eff_k2_m2, &eff_k3_m1, &eff_k3_m3);
 
-    /* Adaptive K=0 <-> K=1 <-> K=2 Gate (auto-tightened when loop mode != OFF):
-     * - seed_margin < eff_margin: skip to fast B=1 (K=0)
-     * - K >= 2 && seed_margin < eff_k2_m1: cap this round to eff_K=1 (B=2)
-     * - K >= 2 && seed_margin >= eff_k2_m1: draft 2nd token and keep eff_K=2 only if margin >= eff_k2_m2 */
+    /* Adaptive K=0 <-> K=1 <-> K=2 <-> K=3 Gate (B=1..4 verify, auto-tightened in loop modes) */
     if (mtp->has_seed && eff_margin > 0.0f && mtp->seed_margin < eff_margin) {
         double tv0 = now_s();
         q4_forward_token_h(m, *cur_tok, verify_logits, verify_H, 0);
@@ -1099,6 +1139,8 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
     int eff_K = K;
     if (eff_K >= 2 && eff_k2_m1 > 0.0f && mtp->seed_margin < eff_k2_m1) {
         eff_K = 1;
+    } else if (eff_K >= 3 && eff_k3_m1 > 0.0f && mtp->seed_margin < eff_k3_m1) {
+        eff_K = 2;
     }
 
     double td0 = now_s();
@@ -1123,6 +1165,10 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
     float x_d[Q4_D], h_next[Q4_CD];
     while (n_draft < eff_K) {
         int32_t prev_t = drafts[n_draft - 1];
+        if (prev_t == Q4_TOK_EOS || prev_t == Q4_TOK_IM_END) {
+            eff_K = n_draft;
+            break;
+        }
         mtp_forward_tokens(m, mtp, &prev_t, h_prev, 1, x_d, h_next);
         mtp->round_appended++;
         float d_margin = 10.0f;
@@ -1138,8 +1184,22 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
             eff_K = 1;
             break;
         }
+        if (n_draft == 2 && eff_k3_m3 > 0.0f && d_margin < eff_k3_m3) {
+            /* Third draft uncertain -> trim tentative 3rd MTP step and verify K=2 (B=3) instead of B=4! */
+            mtp->pos--;
+            int rel_end = mtp->pos - mtp->kv_base;
+            if (rel_end < 0) rel_end = 0;
+            if (mtp->kv_len < Q4_MTP_RING_CAP) mtp->kv_len = rel_end;
+            mtp->round_appended--;
+            eff_K = 2;
+            break;
+        }
         drafts[n_draft++] = d_tok;
         memcpy(h_prev, h_next, sizeof(h_prev));
+        if (n_draft == 2 && eff_K >= 3 && eff_k3_m3 > 0.0f && d_margin < eff_k3_m3) {
+            eff_K = 2;
+            break;
+        }
     }
     K = eff_K;
     mtp->draft_time_s += now_s() - td0;
