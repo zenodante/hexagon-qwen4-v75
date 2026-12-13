@@ -571,6 +571,7 @@ static int g_moe_eq4 = 0;             /* EMNLP 2026 Eq. 4 per-token rescaling: t
 static float g_moe_router_bias = 0.0f;/* Cache-aware router logit bonus for RAM-resident experts (--router-bias) */
 static int g_ec_prewarm = 0;          /* Pre-warm Tier-1 NPU cache from qwen4_hot_experts.bin (--prewarm) */
 static int g_ec_save_hot = 0;         /* Persist/merge expert frequency table to qwen4_hot_experts.bin (--save-hot) */
+static int g_auto_think_tools = -1;   /* Auto-enable think on tool-calling turns (-1=auto when top_k<8, 1=on, 0=off) */
 #ifdef Q4_HAS_HEXAGON_NPU
 static int g_q4v_use_npu = 1;         /* Offload Qwen4-VL 27-layer ViT Q8 GEMMs to Hexagon NPU (--cpu-vision disables) */
 static int g_q4v_npu_pct = 72;        /* Dual-Chip ViT token share sent to NPU (72% NPU + 28% 4xA78C CPU; 100=NPU-only) */
@@ -4695,6 +4696,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--router-bias") == 0 && i + 1 < argc) g_moe_router_bias = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--prewarm") == 0) g_ec_prewarm = 1;
         else if (strcmp(argv[i], "--save-hot") == 0) g_ec_save_hot = 1;
+        else if (strcmp(argv[i], "--auto-think-tools") == 0) g_auto_think_tools = 1;
+        else if (strcmp(argv[i], "--no-auto-think-tools") == 0) g_auto_think_tools = 0;
 #ifdef Q4_HAS_HEXAGON_NPU
         else if (strcmp(argv[i], "--cpu-vision") == 0) g_q4v_use_npu = 0;
         else if (strcmp(argv[i], "--vit-split") == 0 && i + 1 < argc) g_q4v_npu_pct = atoi(argv[++i]);

@@ -27,6 +27,7 @@ All numbers below were measured on physical **Arduino VENTUNO Q** (`QCS8275`, `4
 | **Chinese Stability & Determinism** | Unified Qwen4 chat template + ordered parallel MoE reduction | **`8/8` clean Chinese** (`9.40–11.18 tok/s`), **`80/80` bit-exact** repeats | Fixes English CoT leak; `<0.6%` 2K prefill overhead (`28.43 tok/s`) |
 | **Dual-Chip Vision Encoder (ViT)** | `Q4_OP_Q8_GEMM_LARGE`, `--vit-split 72` (`448×256` = 112 tok) | **`3.83 s`** lossless Q8 (`3.93×`) / **`3.71 s`** Q4 (`277 MB`, `4.06×`) | Verbatim OCR in Q8, `0` extra permanent IOVA |
 | **Adaptive Recurrent Depth (`Q4LP`)** | `qwen4_loop.bin` (`22.8 MiB`, `40 → 72` layers, `1.00×` KV) | **`5.82 tok/s`** (`Auto ~63L`) / **`4.97 tok/s`** (`3x 72L`) | Instant mid-chat `Off \| Auto \| 3x` switching |
+| **Code / Math / Tool Eval (24-task)** | Automated HumanEval+LC (8) / GSM8K+MATH+AIME (8) / BFCL v3 (8) | Code **`8/8`** (`13.0 tok/s`), Tool **`8/8`** (`12.2 tok/s` auto-think), Math **`8/8`** (`k=8`, `10.8 tok/s`) / **`7/8`** (`k=4` think) | `--auto-think-tools` (default ON for `k<8`) lifts `fast` BFCL `50% → 100%` automatically |
 | **Long Context & KV Cache** | Asymmetric `g64` paged KV + `.kvswap` | **`29.21 tok/s`** 2K prefill, **`100%` 4K recall** (`849271`) | `64K` (`421 MiB`) / `128K` (`841 MiB`) selectable in `./qwen4-serve` |
 
 ### What Changed for Hexagon v75 + VENTUNO Q

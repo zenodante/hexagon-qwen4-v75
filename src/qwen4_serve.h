@@ -1152,6 +1152,33 @@ static int srv_apply_system_prompt(q4_model_t *m, const char *sys_prompt, int th
 
 #define Q4_MAX_CHAT_IMAGES 4
 
+static inline int srv_auto_think_tools_enabled(void) {
+    return (g_auto_think_tools < 0) ? (g_moe_active_k < Q4_TOP_K) : (g_auto_think_tools != 0);
+}
+
+/* Detect whether a /v1/chat turn is a tool-calling turn (schema, <tool_call>, tools array, or tool role). */
+static int srv_detect_tool_request(const char *body, const char *sys_prompt,
+                                   const char *msg, int is_tool_role) {
+    if (is_tool_role) return 1;
+    const char *tv = json_find_top_val(body, "tools");
+    if (tv && *tv == '[') {
+        const char *p = json_skip_ws(tv + 1);
+        if (*p && *p != ']') return 1;
+    }
+    if (sys_prompt && sys_prompt[0]) {
+        if (strstr(sys_prompt, "<tool_call>") || strstr(sys_prompt, "<tools>") ||
+            strstr(sys_prompt, "tool_calls") || strstr(sys_prompt, "function-calling") ||
+            strstr(sys_prompt, "function calling") || strstr(sys_prompt, "\"parameters\""))
+            return 1;
+    }
+    if (msg && msg[0]) {
+        if (strstr(msg, "<tool_call>") || strstr(msg, "<tools>") ||
+            (strstr(msg, "Tools:") && strstr(msg, "\"parameters\"")))
+            return 1;
+    }
+    return 0;
+}
+
 static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     size_t msg_cap = body_len + 64;
     if (msg_cap < 131072) msg_cap = 131072;
@@ -1172,7 +1199,24 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     if (json_get_string(body, "role", role, sizeof(role)) <= 0) strcpy(role, "user");
     int is_tool_role = (strcmp(role, "tool") == 0);
 
-    int think = json_get_bool(body, "think", 0);
+    const char *think_val = json_find_top_val(body, "think");
+    int think_explicit = (think_val != NULL);
+    int think_want_auto = 0;
+    if (think_val && *think_val == '"') {
+        char tstr[16] = {0};
+        if (json_get_string(body, "think", tstr, sizeof(tstr)) > 0 && strcmp(tstr, "auto") == 0) {
+            think_want_auto = 1;
+            think_explicit = 0;
+        }
+    }
+    int think = think_explicit ? json_get_bool(body, "think", 0) : 0;
+    int auto_think_triggered = 0;
+    if ((!think_explicit || think_want_auto) && srv_auto_think_tools_enabled() &&
+        srv_detect_tool_request(body, sys_prompt, msg, is_tool_role)) {
+        think = 1;
+        auto_think_triggered = 1;
+        HEXA_LOG("[HEXA-SRV] auto-think enabled for tool-calling turn (top_k=%d)", g_moe_active_k);
+    }
     int reset = json_get_bool(body, "reset", 0);
     float temp = (float)json_get_num(body, "temp", 0.6);
     char loop_mode_str[16] = {0};
@@ -1887,11 +1931,13 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     if (m->loop.loaded) m->loop.mode = g_srv.loop_mode;
     pthread_mutex_unlock(&g_srv.mu);
 
-    char done_ev[384];
+    char done_ev[448];
     snprintf(done_ev, sizeof(done_ev),
              "data: {\"done\":true,\"tokens\":%d,\"tok_s\":%.2f,\"pos\":%d,\"mem_avail_mb\":%ld,"
+             "\"think\":%s,\"auto_think\":%s,"
              "\"loop_mode\":\"%s\",\"loop_t_avg\":%.2f,\"loop_p1\":%llu,\"loop_p2\":%llu,\"loop_p3\":%llu}\n\n",
              generated, tok_s, cur_pos, get_mem_avail_mb(),
+             think ? "true" : "false", auto_think_triggered ? "true" : "false",
              q4_loop_mode_str(active_lm), lp_t_avg,
              (unsigned long long)lp_p1, (unsigned long long)lp_p2, (unsigned long long)lp_p3);
     send_all(cfd, done_ev, strlen(done_ev));
@@ -2169,7 +2215,7 @@ static void *client_thread(void *arg) {
             "\"mtp_accept\":%.1f,\"npu_ready\":%s,\"standalone_npu\":%s,\"qsa_active\":%s,\"vision_ready\":%s,"
             "\"vision_file\":\"%s\",\"vit_split\":%d,\"embed_file\":\"%s\",\"embed_bf16\":%s,"
             "\"engram_file\":\"%s\",\"engram_bf16\":%s,"
-            "\"top_k\":%d,\"eq4\":%s,\"router_bias\":%.2f,\"t2_mb\":%d,\"bind\":\"%s\","
+            "\"top_k\":%d,\"eq4\":%s,\"router_bias\":%.2f,\"auto_think_tools\":%s,\"t2_mb\":%d,\"bind\":\"%s\","
             "\"loop_available\":%s,\"loop_mode\":\"%s\","
             "\"state_id\":\"%s\",\"tok_s\":%.2f,\"pos\":%d,\"max_seq\":%d,\"cache_hit\":%.1f,\"mem_avail_mb\":%ld,"
             "\"t1_slots\":%d,\"t2_slots\":%d,\"kvswap_pages\":%d,\"spec_hit_rate\":%.1f,\"adp\":\"%s\"}",
@@ -2183,6 +2229,7 @@ static void *client_thread(void *arg) {
             (g_engram_name && g_engram_name[0]) ? g_engram_name : "qwen4_engram.bin",
             eng_bf16 ? "true" : "false",
             g_moe_active_k, g_moe_eq4 ? "true" : "false", g_moe_router_bias,
+            srv_auto_think_tools_enabled() ? "true" : "false",
             g_srv.t2_mb, g_srv.bind_addr,
             loop_available ? "true" : "false", q4_loop_mode_str(loop_mode),
             st_id, lts, pos, g_srv.max_seq, hit_pct, get_mem_avail_mb(),
