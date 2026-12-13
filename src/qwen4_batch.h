@@ -1683,6 +1683,7 @@ static void hc_collapse_batch(q4_model_t *m, const hc_weights_t *hc, const float
 
 typedef struct {
     int fd_engram;
+    int engram_bf16;
     int B;
     const int64_t *row_ids; /* [B * Q4_PLE_HEADS] */
     float *e_ple_all;       /* [B * Q4_D] */
@@ -1694,22 +1695,8 @@ static void ple_batch_io_worker(int tid, int nt, void *vctx) {
     for (int idx = tid; idx < total; idx += nt) {
         int b = idx / Q4_PLE_HEADS;
         int h = idx % Q4_PLE_HEADS;
-        uint8_t raw[Q4_PLE_ROW_BYTES];
-        if (pread(c->fd_engram, raw, Q4_PLE_ROW_BYTES, (off_t)c->row_ids[idx] * Q4_PLE_ROW_BYTES) != Q4_PLE_ROW_BYTES) {
-            fprintf(stderr, "FATAL: batch engram pread\n"); exit(1);
-        }
-        const uint8_t *w4 = raw;
-        const uint16_t *sc = (const uint16_t *)(raw + 64);
-        const uint16_t *bi = (const uint16_t *)(raw + 72);
-        float *dst = c->e_ple_all + (size_t)b * Q4_D + h * Q4_PLE_HDIM;
-        for (int g = 0; g < 4; g++) {
-            float fsc = bf16_to_f32(sc[g]), fbi = bf16_to_f32(bi[g]);
-            for (int i = 0; i < 16; i++) {
-                uint8_t byte = w4[g * 16 + i];
-                dst[g * 32 + 2 * i]     = (float)(byte & 0x0f) * fsc + fbi;
-                dst[g * 32 + 2 * i + 1] = (float)(byte >> 4)   * fsc + fbi;
-            }
-        }
+        q4_ple_read_row(c->fd_engram, c->engram_bf16, c->row_ids[idx],
+                        c->e_ple_all + (size_t)b * Q4_D + h * Q4_PLE_HDIM);
     }
 }
 
@@ -1767,7 +1754,7 @@ static void run_ple_engram_batch(q4_model_t *m, const int32_t *toks, int B, floa
                 p2 = s1;
                 p1 = s0;
             }
-            ple_batch_io_ctx_t ioc = { m->fd_engram, cb, row_ids, e_chunk };
+            ple_batch_io_ctx_t ioc = { m->fd_engram, m->engram_bf16, cb, row_ids, e_chunk };
             cpu_pool_run(&m->pool, ple_batch_io_worker, &ioc);
             m->ple_io_s += now_s() - tio0;
         }

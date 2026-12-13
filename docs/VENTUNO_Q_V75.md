@@ -145,6 +145,7 @@ Measured directly on VENTUNO Q via Mesa Turnip Vulkan 1.3.318 (`/dev/dri/renderD
 #   test_v75_verify    (DSP kernel accuracy, bandwidth & 3.31 GiB IOVA test suite)
 #   ventuno_zh_shortlist.py  (Chinese/English MTP token map)
 #   qwen4-serve        (Interactive CLI/TUI server launcher copied from scripts/qwen4_launcher.py)
+#   download_engram_bf16.py (Resumable HTTP Range streamer for official 40.96 GB BF16 Engram)
 ```
 
 Copy `build-ventuno-v75/*` (and `scripts/` for packing) to your VENTUNO Q board (e.g., `~/hexagon-qwen4/`).
@@ -181,6 +182,13 @@ PACK_VISION_BIN=$HOME/hexagon-qwen4/pack_vision_fast \
 # Optional 4-bit compact vision file (277 MB):
 PACK_VISION_BIN=$HOME/hexagon-qwen4/pack_vision_fast \
   python3 scripts/pack_vision.py --q4 "$QWEN4_MODEL_DIR" "$QWEN4_PACKED_DIR/qwen4_vision_q4.bin"
+```
+
+Optional: stream the **lossless 40.96 GB BF16 Engram table** directly from `Qwen/Qwen4-35B-A3B` onto NVMe (resumable, zero temporary disk space; eliminates `8.13%` Q4 `g32` lookup noise with `0.0 ms` decode I/O overhead):
+```bash
+python3 "$HOME/hexagon-qwen4/download_engram_bf16.py" "$QWEN4_PACKED_DIR/qwen4_engram_bf16.bin" --workers 8
+# Once complete, `./qwen4-serve` auto-detects and enables it (toggle with `[n]`),
+# or pass `--engram qwen4_engram_bf16.bin` directly to `qwen4_ventuno`.
 ```
 
 Optional: pack the `22.8 MiB` `qwen4_loop.bin` sidecar from `rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B-4bit-MLX`:
@@ -256,6 +264,19 @@ Verified on physical VENTUNO Q (`--dense qwen4_dense_q4.bin --npu --threads 4 --
 - **Chinese Language Stability (8/8 PASS)**: The sky/sunset benchmark prompt (`k=4+Eq.4` at `2100 MB` and `1024 MB`, `k=8` at `2100 MB`), 4 natural Chinese prompts without explicit "请用中文", `--think` mode (`9.91 tok/s`), and HTTP `/v1/chat` SSE (`10.13 tok/s`) all respond cleanly in Chinese at **`9.40–11.18 tok/s`** (`0/8` English leaks).
 - **Same-Config Determinism**: Repeated runs with identical `--cache-mb 2100` produce **80/80 bit-exact identical token IDs** (`first_tok=101850`, `logit=19.9990`, `10.17 / 10.05 tok/s`). Changing `--cache-mb` (`2100 → 1024 MB`) still shifts experts between Tier-1 Hexagon HVX and Tier-2 ARM SDOT, altering phrasing while remaining 100% Chinese (`11.18 tok/s`).
 - **2K Dual-Chip Prefill Overhead**: `2,048` tokens in `72.03 s` (**`28.43 tok/s`**, `moe=17.21 s` vs `17.10 s` prior).
+
+#### Lossless 40.96 GB BF16 Engram Offload (`--engram qwen4_engram_bf16.bin`)
+
+Because Qwen4's 20B Engram table (`128` shards × `1,250,028` rows × `128` dims) only performs 16 random row lookups per token (`16 × 256 B = 4 KB` in BF16 vs `16 × 80 B = 1.28 KB` in Q4 — identical 16×4KB NVMe page count!) asynchronously on the 4×A55 `io_pool`, swapping the 4-bit `g32` Engram (`12.80 GB`, **`8.13%` relative error**, `cos=0.9961–0.9973` verified across all 128 shards) for official `Qwen/Qwen4-35B-A3B` **BF16 (`40.961 GB`, `0.00%` error)** adds **zero extra RAM** and virtually **zero latency**:
+
+| Metric (`--dense qwen4_dense_q4.bin --npu --cache-mb 2100 --t2-mb 4096`) | Q4 Engram (`12.80 GB`) | BF16 Engram (`40.96 GB`) | Delta |
+| --- | ---: | ---: | ---: |
+| Engram Lookup Relative Error (all 128 shards) | `8.13%` | **`0.00%`** | **Lossless** |
+| 120-tok Chinese Decode (`k=4 + Eq. 4 + MTP`) | `10.39 tok/s` (`ple_io=0.0 ms`) | **`10.87 tok/s`** (`ple_io=0.0 ms`) | `+4.6%` (`0.0 ms` I/O) |
+| 8-Question Factual Mean Decode (`k=8 + MTP`) | `9.47 tok/s` | **`9.69 tok/s`** | `+2.3%` |
+| 2K Dual-Chip Prefill (`k=4 + Eq. 4`, `MTP=0`) | `28.46 tok/s` (`ple=0.99 s`) | **`28.37 tok/s`** (`ple=1.04 s`) | `-0.3%` (`+0.05 s`) |
+
+*Factuality notes*: BF16 Engram removes surface-form/character corruption (`高鹛` → `高鹗` on *Dream of the Red Chamber*) and improves historical detail (complete two-stage chief editors of *Yongle Encyclopedia*: `解缙` + `姚广孝`). Multi-hop facts encoded primarily in the 35B MoE/attention body (e.g., 1969 Nobel Physics laureate under 4-bit `OBLITERATED` weights) remain bounded by the main model weights.
 
 To check the ARM kernels and I/O with the same toolchain as the engine, compile the following from the repository root inside the build container and run the resulting binary on the board with cores 0–7 available.
 

@@ -1999,15 +1999,17 @@ static void *client_thread(void *arg) {
         snprintf(st_id, sizeof(st_id), "%s", g_srv.active_state_id);
         pthread_mutex_unlock(&g_srv.mu);
 
-        char js[1664];
+        char js[1792];
         int vit_split = 0;
 #ifdef Q4_HAS_HEXAGON_NPU
         vit_split = g_q4v_use_npu ? g_q4v_npu_pct : 0;
 #endif
+        int eng_bf16 = loaded ? g_srv.model.engram_bf16 : 0;
         snprintf(js, sizeof(js),
             "{\"ok\":true,\"loaded\":%s,\"loading\":%s,\"busy\":%s,\"mode\":\"%s\",\"mtp\":%s,"
             "\"mtp_accept\":%.1f,\"npu_ready\":%s,\"standalone_npu\":%s,\"qsa_active\":%s,\"vision_ready\":%s,"
-            "\"vision_file\":\"%s\",\"vit_split\":%d,\"top_k\":%d,\"eq4\":%s,\"t2_mb\":%d,\"bind\":\"%s\","
+            "\"vision_file\":\"%s\",\"vit_split\":%d,\"engram_file\":\"%s\",\"engram_bf16\":%s,"
+            "\"top_k\":%d,\"eq4\":%s,\"t2_mb\":%d,\"bind\":\"%s\","
             "\"loop_available\":%s,\"loop_mode\":\"%s\","
             "\"state_id\":\"%s\",\"tok_s\":%.2f,\"pos\":%d,\"max_seq\":%d,\"cache_hit\":%.1f,\"mem_avail_mb\":%ld,"
             "\"t1_slots\":%d,\"t2_slots\":%d,\"kvswap_pages\":%d,\"spec_hit_rate\":%.1f,\"adp\":\"%s\"}",
@@ -2015,7 +2017,10 @@ static void *client_thread(void *arg) {
             is_q4 ? "4bit" : "8bit", mtp_on ? "true" : "false",
             mtp_acc, npu_ready ? "true" : "false", standalone ? "true" : "false",
             qsa_active ? "true" : "false", vision_ready ? "true" : "false",
-            g_srv.vision_name, vit_split, g_moe_active_k, g_moe_eq4 ? "true" : "false",
+            g_srv.vision_name, vit_split,
+            (g_engram_name && g_engram_name[0]) ? g_engram_name : "qwen4_engram.bin",
+            eng_bf16 ? "true" : "false",
+            g_moe_active_k, g_moe_eq4 ? "true" : "false",
             g_srv.t2_mb, g_srv.bind_addr,
             loop_available ? "true" : "false", q4_loop_mode_str(loop_mode),
             st_id, lts, pos, g_srv.max_seq, hit_pct, get_mem_avail_mb(),

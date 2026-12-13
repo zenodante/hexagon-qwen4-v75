@@ -59,5 +59,7 @@ fi
 cp "$SCRIPT_DIR/qwen4_launcher.py" "$OUT_DIR/qwen4-serve"
 chmod +x "$OUT_DIR/qwen4-serve"
 cp "$SCRIPT_DIR/ventuno_zh_shortlist.py" "$OUT_DIR/ventuno_zh_shortlist.py"
+cp "$SCRIPT_DIR/download_engram_bf16.py" "$OUT_DIR/download_engram_bf16.py"
+chmod +x "$OUT_DIR/download_engram_bf16.py"
 ls -lh "$OUT_DIR/"
 echo "[build-ventuno-v75] Done! Deploy $OUT_DIR/* to VENTUNO Q and run: ./qwen4-serve"

@@ -94,10 +94,14 @@
 #define Q4_EXPERT_STRIDE 1769472 /* exact 432 * 4096 */
 
 /* PLE / Engram */
-#define Q4_PLE_HEADS     16
-#define Q4_PLE_HDIM      128
-#define Q4_PLE_ROW_BYTES 80
-#define Q4_EMBED_ROW_BYTES 2176
+#define Q4_PLE_HEADS          16
+#define Q4_PLE_HDIM           128
+#define Q4_PLE_ROW_BYTES      80
+#define Q4_PLE_ROW_BYTES_BF16 256
+#define Q4_PLE_TOTAL_ROWS     160003584LL
+#define Q4_EMBED_ROW_BYTES    2176
+
+static const char *g_engram_name = "qwen4_engram.bin";
 
 /* ---------------- Fast BF16 & Math Helpers ---------------- */
 static inline float bf16_to_f32(uint16_t b) {
@@ -2201,6 +2205,7 @@ typedef struct {
     dense_file_t dense;
     expert_cache_t experts;
     int fd_embed, fd_engram;
+    int engram_bf16;
     layer_weights_t layers[Q4_LAYERS];
     ple_weights_t ple;
     hc_weights_t final_hc;
@@ -2602,11 +2607,21 @@ static int q4_model_load(q4_model_t *m, const char *dir, const char *dense_name,
     m->fd_embed = open(path, O_RDONLY);
     if (m->fd_embed < 0) { perror("open embed"); return -4; }
 
-    snprintf(path, sizeof(path), "%s/qwen4_engram.bin", dir);
+    snprintf(path, sizeof(path), "%s/%s", dir, (g_engram_name && g_engram_name[0]) ? g_engram_name : "qwen4_engram.bin");
     m->fd_engram = open(path, O_RDONLY);
     if (m->fd_engram < 0) { perror("open engram"); return -5; }
-    HEXA_LOG("[LOAD] Experts=%d slots (direct=%d) + embed/engram opened, binding layers...",
-             m->experts.n_slots, m->experts.fd_direct >= 0);
+    {
+        struct stat est;
+        m->engram_bf16 = 0;
+        if (fstat(m->fd_engram, &est) == 0 && (int64_t)est.st_size >= Q4_PLE_TOTAL_ROWS * Q4_PLE_ROW_BYTES_BF16) {
+            m->engram_bf16 = 1;
+        }
+        HEXA_LOG("[LOAD] Experts=%d slots (direct=%d) + engram=%s (%s, %.2f GB), binding layers...",
+                 m->experts.n_slots, m->experts.fd_direct >= 0,
+                 (g_engram_name && g_engram_name[0]) ? g_engram_name : "qwen4_engram.bin",
+                 m->engram_bf16 ? "BF16" : "Q4_g32",
+                 (fstat(m->fd_engram, &est) == 0) ? (double)est.st_size / 1e9 : 0.0);
+    }
 
     /* Bind all 40 layers */
     int fa_i = 0;
@@ -2732,6 +2747,7 @@ static void io_pool_wait_copy(void);
 
 typedef struct {
     int fd_engram;
+    int engram_bf16;
     int B;
     int64_t row_ids[4][Q4_PLE_HEADS];
     float (*e_ple)[Q4_D];
@@ -2740,38 +2756,58 @@ typedef struct {
 
 static ple_prefetch_ctx_t g_ple_pf;
 
+static inline void q4_ple_read_row(int fd, int is_bf16, int64_t row_id, float *dst) {
+    if (is_bf16) {
+        uint16_t raw[Q4_PLE_HDIM];
+        if (pread(fd, raw, Q4_PLE_ROW_BYTES_BF16, (off_t)row_id * Q4_PLE_ROW_BYTES_BF16) != Q4_PLE_ROW_BYTES_BF16) {
+            fprintf(stderr, "FATAL: engram bf16 pread\n"); exit(1);
+        }
+#if defined(__aarch64__)
+        for (int i = 0; i < Q4_PLE_HDIM; i += 4) {
+            uint16x4_t h = vld1_u16(raw + i);
+            vst1q_f32(dst + i, vreinterpretq_f32_u32(vshll_n_u16(h, 16)));
+        }
+#else
+        for (int i = 0; i < Q4_PLE_HDIM; i++) dst[i] = bf16_to_f32(raw[i]);
+#endif
+        return;
+    }
+    uint8_t raw[Q4_PLE_ROW_BYTES];
+    if (pread(fd, raw, Q4_PLE_ROW_BYTES, (off_t)row_id * Q4_PLE_ROW_BYTES) != Q4_PLE_ROW_BYTES) {
+        fprintf(stderr, "FATAL: engram pread\n"); exit(1);
+    }
+    const uint8_t *w4 = raw;
+    const uint16_t *sc = (const uint16_t *)(raw + 64);
+    const uint16_t *bi = (const uint16_t *)(raw + 72);
+    for (int g = 0; g < 4; g++) {
+        float fsc = bf16_to_f32(sc[g]), fbi = bf16_to_f32(bi[g]);
+        for (int i = 0; i < 16; i++) {
+            uint8_t byte = w4[g * 16 + i];
+            dst[g * 32 + 2 * i]     = (float)(byte & 0x0f) * fsc + fbi;
+            dst[g * 32 + 2 * i + 1] = (float)(byte >> 4)   * fsc + fbi;
+        }
+    }
+}
+
 static void ple_prefetch_worker(int tid, int nt, void *vctx) {
     ple_prefetch_ctx_t *c = (ple_prefetch_ctx_t *)vctx;
     int total = c->B * Q4_PLE_HEADS;
     for (int idx = tid; idx < total; idx += nt) {
         int b = idx / Q4_PLE_HEADS;
         int h = idx % Q4_PLE_HEADS;
-        uint8_t raw[Q4_PLE_ROW_BYTES];
-        if (pread(c->fd_engram, raw, Q4_PLE_ROW_BYTES, (off_t)c->row_ids[b][h] * Q4_PLE_ROW_BYTES) != Q4_PLE_ROW_BYTES) {
-            fprintf(stderr, "FATAL: engram prefetch pread\n"); exit(1);
-        }
-        const uint8_t *w4 = raw;
-        const uint16_t *sc = (const uint16_t *)(raw + 64);
-        const uint16_t *bi = (const uint16_t *)(raw + 72);
-        float *dst = c->e_ple[b] + h * Q4_PLE_HDIM;
-        for (int g = 0; g < 4; g++) {
-            float fsc = bf16_to_f32(sc[g]), fbi = bf16_to_f32(bi[g]);
-            for (int i = 0; i < 16; i++) {
-                uint8_t byte = w4[g * 16 + i];
-                dst[g * 32 + 2 * i]     = (float)(byte & 0x0f) * fsc + fbi;
-                dst[g * 32 + 2 * i + 1] = (float)(byte >> 4)   * fsc + fbi;
-            }
-        }
+        q4_ple_read_row(c->fd_engram, c->engram_bf16, c->row_ids[b][h],
+                        c->e_ple[b] + h * Q4_PLE_HDIM);
     }
     atomic_fetch_add_explicit(&c->done_threads, 1, memory_order_release);
 }
 
-/* Dispatch Layer-1 Engram B*16x80B reads asynchronously on 4-thread io_pool BEFORE Layer 0 runs! */
+/* Dispatch Layer-1 Engram B*16 row reads asynchronously on 4-thread io_pool BEFORE Layer 0 runs! */
 static void ple_prefetch_start_batch(q4_model_t *m, const int32_t *toks, int B) {
     if (B < 1 || B > 4 || m->fd_engram < 0) return;
     int64_t p1 = m->state.ple_prev1;
     int64_t p2 = m->state.ple_prev2;
     g_ple_pf.fd_engram = m->fd_engram;
+    g_ple_pf.engram_bf16 = m->engram_bf16;
     g_ple_pf.B = B;
     g_ple_pf.e_ple = m->ple_e_buf;
     for (int b = 0; b < B; b++) {
@@ -2816,22 +2852,7 @@ static void run_ple_engram(q4_model_t *m, int32_t tok, float *H) {
         for (int h = 0; h < Q4_PLE_HEADS; h++) {
             int64_t mix = (h < 8) ? mix2 : mix3;
             int64_t row_id = (mix % m->ple.vocab_sizes[h]) + m->ple.offsets[h];
-            uint8_t raw[Q4_PLE_ROW_BYTES];
-            if (pread(m->fd_engram, raw, Q4_PLE_ROW_BYTES, (off_t)row_id * Q4_PLE_ROW_BYTES) != Q4_PLE_ROW_BYTES) {
-                fprintf(stderr, "FATAL: engram pread\n"); exit(1);
-            }
-            const uint8_t *w4 = raw;
-            const uint16_t *sc = (const uint16_t *)(raw + 64);
-            const uint16_t *bi = (const uint16_t *)(raw + 72);
-            float *dst = e_ple_local + h * Q4_PLE_HDIM;
-            for (int g = 0; g < 4; g++) {
-                float fsc = bf16_to_f32(sc[g]), fbi = bf16_to_f32(bi[g]);
-                for (int i = 0; i < 16; i++) {
-                    uint8_t byte = w4[g * 16 + i];
-                    dst[g * 32 + 2 * i]     = (float)(byte & 0x0f) * fsc + fbi;
-                    dst[g * 32 + 2 * i + 1] = (float)(byte >> 4)   * fsc + fbi;
-                }
-            }
+            q4_ple_read_row(m->fd_engram, m->engram_bf16, row_id, e_ple_local + h * Q4_PLE_HDIM);
         }
     }
     m->ple_io_s += now_s() - t0;
@@ -4423,6 +4444,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) dir = argv[++i];
         else if (strcmp(argv[i], "--dense") == 0 && i + 1 < argc) dense_name = argv[++i];
+        else if (strcmp(argv[i], "--engram") == 0 && i + 1 < argc) g_engram_name = argv[++i];
         else if (strcmp(argv[i], "--vision") == 0 && i + 1 < argc) vision_name = argv[++i];
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
         else if (strcmp(argv[i], "--image-rgb") == 0 && i + 1 < argc) image_rgb_path = argv[++i];

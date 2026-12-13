@@ -223,6 +223,7 @@ class LaunchConfig:
     max_seq: int = 131072
     vision_file: str = "qwen4_vision.bin"
     vit_split: int = 72
+    engram_file: str = "qwen4_engram.bin"
     preload: bool = True
     idle_unload: int = 0   # 0 = keep resident; 300 = 5m auto-unload
     pin_workers: bool = True
@@ -295,6 +296,12 @@ def detect_binary_path(bin_dir: str) -> Path:
     return p / "qwen4_ventuno"
 
 
+def engram_bf16_ready(model_dir: str) -> bool:
+    p = Path(model_dir) / "qwen4_engram_bf16.bin"
+    ckpt = Path(model_dir) / "qwen4_engram_bf16.bin.done.json"
+    return p.is_file() and not ckpt.is_file() and p.stat().st_size >= 40960917504
+
+
 def probe_files(model_dir: str, bin_dir: str) -> Dict[str, bool]:
     mp = Path(model_dir)
     bp = Path(bin_dir)
@@ -309,6 +316,7 @@ def probe_files(model_dir: str, bin_dir: str) -> Dict[str, bool]:
         "loop":     (mp / "qwen4_loop.bin").is_file(),
         "vit_q8":   (mp / "qwen4_vision.bin").is_file(),
         "vit_q4":   (mp / "qwen4_vision_q4.bin").is_file(),
+        "eng_bf16": engram_bf16_ready(model_dir),
     }
 
 
@@ -356,6 +364,9 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
 
     if p.loop_mode != "off":
         cmd += ["--loop-mode", p.loop_mode]
+
+    if cfg.engram_file and cfg.engram_file != "qwen4_engram.bin":
+        cmd += ["--engram", cfg.engram_file]
 
     if cfg.vision_file:
         cmd += ["--vision", cfg.vision_file]
@@ -486,6 +497,7 @@ def render_tui(cfg: LaunchConfig, notice: str = "") -> None:
         badge_str(st["loop"], "Loop72L"),
         badge_str(st["vit_q8"], "ViT-Q8"),
         badge_str(st["vit_q4"], "ViT-Q4"),
+        badge_str(st["eng_bf16"], "Eng-BF16"),
     ])
     out.append(f"  {clr('Model Dir', C.DIM)} : {cfg.model_dir}")
     out.append(f"  {clr('Bin Dir  ', C.DIM)} : {cfg.bin_dir}")
@@ -527,12 +539,13 @@ def render_tui(cfg: LaunchConfig, notice: str = "") -> None:
     preload_desc = "On (eager load)" if cfg.preload else "Off (lazy load)"
     idle_desc = "Disabled (resident)" if cfg.idle_unload == 0 else f"{cfg.idle_unload}s auto-unload"
     pin_desc = "Compute 0-3 / I/O 4-7" if cfg.pin_workers else "Off"
+    eng_desc = "BF16 (41GB lossless)" if "bf16" in cfg.engram_file.lower() else "Q4 (12.8GB)"
 
     out.append(clr("  [Runtime Options]  Press hotkey to toggle or edit", C.BOLD, C.YELLOW))
     out.append(f"    {clr('[p]', C.CYAN)} Port        : {clr(f'{cfg.port:<20}', C.BOLD)} {clr('[b]', C.CYAN)} Bind        : {clr(bind_desc, C.BOLD)}")
     out.append(f"    {clr('[m]', C.CYAN)} Max Context : {clr(f'{ctx_desc:<20}', C.BOLD)} {clr('[v]', C.CYAN)} Vision      : {clr(vit_desc, C.BOLD)}")
     out.append(f"    {clr('[l]', C.CYAN)} Preload     : {clr(f'{preload_desc:<20}', C.BOLD)} {clr('[i]', C.CYAN)} Idle Unload : {clr(idle_desc, C.BOLD)}")
-    out.append(f"    {clr('[a]', C.CYAN)} CPU Pinning : {clr(pin_desc, C.BOLD)}")
+    out.append(f"    {clr('[a]', C.CYAN)} CPU Pinning : {clr(f'{pin_desc:<20}', C.BOLD)} {clr('[n]', C.CYAN)} Engram      : {clr(eng_desc, C.BOLD)}")
     out.append(f"    {clr('[d]', C.CYAN)} Model Dir    {clr('[e]', C.CYAN)} Bin Dir      {clr('[c]', C.CYAN)} Preview Cmd    {clr('[q]', C.CYAN)} Quit")
 
     if notice:
@@ -573,6 +586,14 @@ def run_interactive_menu(cfg: LaunchConfig) -> bool:
                 cfg.bind = "0.0.0.0" if cfg.bind == "127.0.0.1" else "127.0.0.1"
             elif key in ("m", "M"):
                 cfg.max_seq = 65536 if cfg.max_seq >= 131072 else 131072
+            elif key in ("n", "N"):
+                if cfg.engram_file == "qwen4_engram.bin":
+                    if engram_bf16_ready(cfg.model_dir):
+                        cfg.engram_file = "qwen4_engram_bf16.bin"
+                    else:
+                        notice = "qwen4_engram_bf16.bin not ready (run download_engram_bf16.py)"
+                else:
+                    cfg.engram_file = "qwen4_engram.bin"
             elif key in ("v", "V"):
                 if cfg.vision_file == "qwen4_vision.bin":
                     cfg.vision_file = "qwen4_vision_q4.bin"
@@ -717,6 +738,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     ap.add_argument("--max-seq", type=int, help="Override max KV context length (e.g., 65536 or 131072)")
     ap.add_argument("--vision", help="Override vision weights file (qwen4_vision.bin or qwen4_vision_q4.bin)")
     ap.add_argument("--vit-split", type=int, help="Override Dual-Chip ViT NPU percentage (default: 72; 0=CPU, 100=NPU)")
+    ap.add_argument("--engram", help="Override Engram table file (qwen4_engram.bin Q4 or qwen4_engram_bf16.bin BF16)")
     ap.add_argument("--no-preload", action="store_true", help="Disable eager preload (lazy-load on first chat request)")
     ap.add_argument("--idle-unload", type=int, default=0, help="Idle auto-unload timeout in seconds (0=keep resident)")
     ap.add_argument("--no-pin", action="store_true", help="Leave worker affinity to the OS")
@@ -757,6 +779,10 @@ def main(argv: List[str]) -> int:
         cfg.vision_file = args.vision
     if args.vit_split is not None:
         cfg.vit_split = args.vit_split
+    if args.engram is not None:
+        cfg.engram_file = args.engram
+    elif engram_bf16_ready(cfg.model_dir):
+        cfg.engram_file = "qwen4_engram_bf16.bin"
 
     if not args.preset:
         if not run_interactive_menu(cfg):
