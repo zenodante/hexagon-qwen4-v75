@@ -6,9 +6,11 @@
 
 Full port details, hardware verification (`test_v75_verify`), and step-by-step reproduction guide: **[docs/VENTUNO_Q_V75.md](docs/VENTUNO_Q_V75.md)**
 
-| **7.11–7.93 tok/s** | **6.47 tok/s** | **29.21 tok/s** | **3.83 s ViT (`3.93×`)** | **5.82 / 4.97 tok/s** | **100% 4K Recall** |
+| **10.63 tok/s** | **6.47 tok/s** | **29.21 tok/s** | **3.83 s ViT (`3.93×`)** | **5.82 / 4.97 tok/s** | **100% 4K Recall** |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| `k=4 + Eq. 4` + MTP | Stock `k=8` + MTP | 2K Dual-Chip Prefill | Dual-Chip Lossless Q8 ViT | `~63L Auto` / `72L 3x` Loop | `849271` @ 4K (`28.1 tok/s`) |
+| `k=4 + Eq. 4` + MTP, four-task mean | Stock `k=8` + MTP | 2K Dual-Chip Prefill | Dual-Chip Lossless Q8 ViT | `~63L Auto` / `72L 3x` Loop | `849271` @ 4K (`28.1 tok/s`) |
+
+The default `fast` preset now uses all eight CPU cores alongside Hexagon v75. Four A78C cores run compute jobs and four A55 cores handle NVMe reads and expert cache transfers. Leave CPUs 0–7 available. The [decode measurements and reproduction steps](docs/VENTUNO_Q_V75.md#ventuno-q-default-scheduling-and-decode-results) include the Chinese/English MTP shortlist. Other columns above are earlier measurements.
 
 ### What Changed for Hexagon v75 + VENTUNO Q
 - **Hexagon v75 `4×HVX-128B` + Stack-Overflow Fix** ([`src/qwen4_skel.c`](src/qwen4_skel.c)): Auto-sets `N_HVX_THREADS=4` when `__HEXAGON_ARCH__ < 79`, fixes the `y_acc[352] → [512]` 4-thread stack overflow in `exec_moe_down` / `exec_moe_b_down` (`MOE_Q4` error `118.6% → 1.63%`), and expands HVX worker stacks to `32 KiB`.
@@ -22,17 +24,20 @@ Full port details, hardware verification (`test_v75_verify`), and step-by-step r
 ```bash
 # 1. Cross-compile DSP skeleton, Linux aarch64 engine, packers & qwen4-serve launcher (via Docker)
 ./scripts/build_ventuno_v75.sh
-# Copy build-ventuno-v75/* to VENTUNO Q (e.g. ~/hexagon-qwen4/)
+# Copy build-ventuno-v75/* to ~/hexagon-qwen4/ on the board.
 
-# 2. Interactive TUI Server Launcher (select preset with ↑/↓ or 1-6, Enter to start HTTP/SSE server)
-./qwen4-serve
-# Or non-interactive direct launch (LAN accessible on port 8765):
-./qwen4-serve --preset fast --port 8765 --bind 0.0.0.0
+# 2. On the board, set the path to an existing packed model.
+cd ~/hexagon-qwen4
+export QWEN4_PACKED_DIR=/path/to/qwen4-packed
+python3 ventuno_zh_shortlist.py "$QWEN4_PACKED_DIR"
 
-# 3. Direct one-shot CLI generation (pin to the 4 Cortex-A78C big cores with taskset -c 0-3!)
-ADSP_LIBRARY_PATH="$HOME/hexagon-qwen4;/usr/lib/rfsa/adsp;/dsp/cdsp" \
-taskset -c 0-3 "$HOME/hexagon-qwen4/qwen4_ventuno" \
-  --dir /path/to/qwen4-packed --dense qwen4_dense_q4.bin \
+# 3. Launch locally. Omit --preset fast to open the interactive menu.
+./qwen4-serve --preset fast
+
+# For a one-shot CLI run, stop the server first.
+ADSP_LIBRARY_PATH="$PWD;/usr/lib/rfsa/adsp;/dsp/cdsp" \
+./qwen4_ventuno \
+  --dir "$QWEN4_PACKED_DIR" --dense qwen4_dense_q4.bin \
   --npu --threads 4 --cache-mb 2100 --t2-mb 4096 \
   --top-k 4 --eq4 --mtp 2 --spec-p 2 --chat --gen 256 \
   --prompt "Explain how Hexagon HVX executes 4-bit groupwise matrix multiplication."

@@ -80,7 +80,6 @@ class Preset:
     loop_mode: str        # off | auto | t2 | t3
     vision_file: str      # qwen4_vision.bin | qwen4_vision_q4.bin
     vit_split: int        # 0..100
-    pin_cores: str        # e.g. "0-3" or ""
     requires_loop: bool = False
 
 
@@ -90,7 +89,7 @@ PRESETS: List[Preset] = [
         title="Fast Daily (k=4 + Eq. 4)",
         badge="Recommended",
         summary="4-bit Dense + Hexagon v75 NPU + k=4 Eq. 4 routing + 4-bit MTP + Dual-Chip Q8 ViT",
-        metrics="Decode 7.1-7.9 tok/s | 2K Prefill 29.2 tok/s | ViT 3.82s (Lossless Q8) | 128K KV",
+        metrics="Decode 10.63 tok/s (4-task mean, EN/ZH shortlist) | 2K Prefill 29.2 tok/s | ViT 3.82s (Lossless Q8) | 128K KV",
         dense="qwen4_dense_q4.bin",
         use_npu=True,
         threads=4,
@@ -104,7 +103,6 @@ PRESETS: List[Preset] = [
         loop_mode="off",
         vision_file="qwen4_vision.bin",
         vit_split=72,
-        pin_cores="0-3",
     ),
     Preset(
         key="stock",
@@ -125,7 +123,6 @@ PRESETS: List[Preset] = [
         loop_mode="off",
         vision_file="qwen4_vision.bin",
         vit_split=72,
-        pin_cores="0-3",
     ),
     Preset(
         key="loop-auto",
@@ -146,7 +143,6 @@ PRESETS: List[Preset] = [
         loop_mode="auto",
         vision_file="qwen4_vision.bin",
         vit_split=72,
-        pin_cores="0-3",
         requires_loop=True,
     ),
     Preset(
@@ -168,7 +164,6 @@ PRESETS: List[Preset] = [
         loop_mode="t3",
         vision_file="qwen4_vision.bin",
         vit_split=72,
-        pin_cores="0-3",
         requires_loop=True,
     ),
     Preset(
@@ -190,7 +185,6 @@ PRESETS: List[Preset] = [
         loop_mode="off",
         vision_file="qwen4_vision.bin",
         vit_split=72,
-        pin_cores="0-3",
     ),
     Preset(
         key="compact",
@@ -211,7 +205,6 @@ PRESETS: List[Preset] = [
         loop_mode="off",
         vision_file="qwen4_vision_q4.bin",
         vit_split=75,
-        pin_cores="0-3",
     ),
 ]
 
@@ -232,7 +225,7 @@ class LaunchConfig:
     vit_split: int = 72
     preload: bool = True
     idle_unload: int = 0   # 0 = keep resident; 300 = 5m auto-unload
-    pin_cores: str = "0-3"
+    pin_workers: bool = True
 
     def preset(self) -> Preset:
         return PRESETS[self.preset_idx]
@@ -243,7 +236,6 @@ class LaunchConfig:
         self.max_seq = p.max_seq
         self.vision_file = p.vision_file
         self.vit_split = p.vit_split
-        self.pin_cores = p.pin_cores
         # Graceful fallback if compact preset's Q4 vision file is not packed yet
         if self.model_dir and not (Path(self.model_dir) / self.vision_file).is_file():
             if (Path(self.model_dir) / "qwen4_vision.bin").is_file():
@@ -317,7 +309,6 @@ def probe_files(model_dir: str, bin_dir: str) -> Dict[str, bool]:
         "loop":     (mp / "qwen4_loop.bin").is_file(),
         "vit_q8":   (mp / "qwen4_vision.bin").is_file(),
         "vit_q4":   (mp / "qwen4_vision_q4.bin").is_file(),
-        "taskset":  shutil.which("taskset") is not None,
     }
 
 
@@ -338,9 +329,6 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
     bin_path = detect_binary_path(cfg.bin_dir)
     cmd: List[str] = []
 
-    if cfg.pin_cores and shutil.which("taskset"):
-        cmd += ["taskset", "-c", cfg.pin_cores]
-
     cmd += [
         str(bin_path),
         "--dir", cfg.model_dir,
@@ -356,6 +344,8 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
         "--idle-unload", str(cfg.idle_unload),
     ]
 
+    if not cfg.pin_workers:
+        cmd.append("--no-pin")
     if p.use_npu:
         cmd += ["--npu", "--skel-dir", cfg.bin_dir]
 
@@ -536,7 +526,7 @@ def render_tui(cfg: LaunchConfig, notice: str = "") -> None:
     vit_desc = f"{cfg.vision_file} (NPU {cfg.vit_split}%)" if cfg.vit_split > 0 else f"{cfg.vision_file} (CPU)"
     preload_desc = "On (eager load)" if cfg.preload else "Off (lazy load)"
     idle_desc = "Disabled (resident)" if cfg.idle_unload == 0 else f"{cfg.idle_unload}s auto-unload"
-    pin_desc = f"taskset -c {cfg.pin_cores} (4xA78C)" if cfg.pin_cores else "Off"
+    pin_desc = "Compute 0-3 / I/O 4-7" if cfg.pin_workers else "Off"
 
     out.append(clr("  [Runtime Options]  Press hotkey to toggle or edit", C.BOLD, C.YELLOW))
     out.append(f"    {clr('[p]', C.CYAN)} Port        : {clr(f'{cfg.port:<20}', C.BOLD)} {clr('[b]', C.CYAN)} Bind        : {clr(bind_desc, C.BOLD)}")
@@ -597,7 +587,7 @@ def run_interactive_menu(cfg: LaunchConfig) -> bool:
                 nxt = (cycle.index(cfg.idle_unload) + 1) % len(cycle) if cfg.idle_unload in cycle else 0
                 cfg.idle_unload = cycle[nxt]
             elif key in ("a", "A"):
-                cfg.pin_cores = "" if cfg.pin_cores else "0-3"
+                cfg.pin_workers = not cfg.pin_workers
             elif key in ("p", "P"):
                 raw = prompt_line("Enter listen port (1-65535)", str(cfg.port))
                 sys.stdout.write(C.HIDE_CU)
@@ -729,7 +719,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     ap.add_argument("--vit-split", type=int, help="Override Dual-Chip ViT NPU percentage (default: 72; 0=CPU, 100=NPU)")
     ap.add_argument("--no-preload", action="store_true", help="Disable eager preload (lazy-load on first chat request)")
     ap.add_argument("--idle-unload", type=int, default=0, help="Idle auto-unload timeout in seconds (0=keep resident)")
-    ap.add_argument("--no-pin", action="store_true", help="Disable taskset -c 0-3 big-core CPU affinity")
+    ap.add_argument("--no-pin", action="store_true", help="Leave worker affinity to the OS")
     ap.add_argument("--dry-run", action="store_true", help="Print resolved launch command without running")
     return ap.parse_args(argv)
 
@@ -752,6 +742,7 @@ def main(argv: List[str]) -> int:
         bind=args.bind,
         preload=not args.no_preload,
         idle_unload=args.idle_unload,
+        pin_workers=not args.no_pin,
     )
 
     if args.preset:
@@ -766,8 +757,6 @@ def main(argv: List[str]) -> int:
         cfg.vision_file = args.vision
     if args.vit_split is not None:
         cfg.vit_split = args.vit_split
-    if args.no_pin:
-        cfg.pin_cores = ""
 
     if not args.preset:
         if not run_interactive_menu(cfg):

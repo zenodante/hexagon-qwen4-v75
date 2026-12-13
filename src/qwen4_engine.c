@@ -165,6 +165,9 @@ static long get_mem_avail_mb(void) {
 }
 
 /* ---------------- Persistent Atomic Spin-Barrier CPU Thread Pool ---------------- */
+/* Longer bounded spins avoid repeatedly sleeping between short DSP jobs.
+ * The pools still park on futexes when the server is idle. */
+static int g_ventuno_fast;
 #define MAX_CPU_THREADS 8
 typedef void (*pool_fn_t)(int tid, int nt, void *ctx);
 
@@ -218,7 +221,7 @@ static void *cpu_pool_worker(void *arg) {
         uint32_t g;
         while ((g = atomic_load_explicit(&p->gen, memory_order_acquire)) == last_gen) {
             if (atomic_load_explicit(&p->stop, memory_order_relaxed)) return NULL;
-            if (++spins < 2000u) {
+            if (++spins < (g_ventuno_fast ? 1500000u : 2000u)) {
                 cpu_relax();
             } else {
                 atomic_fetch_or_explicit(&p->sleeping, my_bit, memory_order_seq_cst);
@@ -3949,6 +3952,14 @@ static io_parg_t g_iopargs[4];
 static io_pool_t g_io_pool;
 
 static void *io_pool_worker(void *varg) {
+#if defined(Q4_LINUX_NPU)
+    if (g_ventuno_fast) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(4 + ((io_parg_t *)varg)->tid, &mask);
+        if (sched_setaffinity(0, sizeof(mask), &mask)) perror("I/O affinity");
+    }
+#endif
     io_parg_t *a = (io_parg_t *)varg;
     io_pool_t *p = a->p;
     int tid = a->tid;
@@ -3958,7 +3969,7 @@ static void *io_pool_worker(void *varg) {
         uint32_t spins = 0, g;
         while ((g = atomic_load_explicit(&p->gen, memory_order_acquire)) == last_gen) {
             if (atomic_load_explicit(&p->stop, memory_order_relaxed)) return NULL;
-            if (++spins < 4000u) {
+            if (++spins < (g_ventuno_fast ? 5000000u : 4000u)) {
                 cpu_relax();
             } else {
                 atomic_fetch_or_explicit(&p->sleeping, my_bit, memory_order_seq_cst);
@@ -4366,7 +4377,11 @@ int main(int argc, char **argv) {
     const char *dense_name = "qwen4_dense.bin";
     const char *prompt = "The capital of France is";
     int n_gen = 12;
+#if defined(Q4_LINUX_NPU)
+    int auto_pin = 1, nthreads = -1;
+#else
     int nthreads = 8;
+#endif
     int cache_mb = 1024;
 #ifdef __ANDROID__
     int t2_mb = 1024;
@@ -4455,6 +4470,9 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--cpu-vision") == 0) g_q4v_use_npu = 0;
         else if (strcmp(argv[i], "--vit-split") == 0 && i + 1 < argc) g_q4v_npu_pct = atoi(argv[++i]);
 #endif
+#if defined(Q4_LINUX_NPU)
+        else if (strcmp(argv[i], "--no-pin") == 0) auto_pin = 0;
+#endif
         else if (strcmp(argv[i], "--verify-q6s") == 0) verify_q6s = 1;
         else if (strcmp(argv[i], "--npu") == 0) use_npu = 1;
         else if (strcmp(argv[i], "--npu-moe-only") == 0) { use_npu = 1; npu_moe_only = 1; }
@@ -4476,6 +4494,27 @@ int main(int argc, char **argv) {
         }
     }
 
+#if defined(Q4_LINUX_NPU)
+    if (nthreads < 0) nthreads = use_npu ? 4 : 8;
+    if (use_npu && auto_pin && nthreads == 4) {
+        cpu_set_t allowed, compute;
+        CPU_ZERO(&compute);
+        int available = sched_getaffinity(0, sizeof(allowed), &allowed) == 0;
+        for (int i = 0; available && i < 8; ++i) {
+            available = CPU_ISSET(i, &allowed);
+            if (i < 4) CPU_SET(i, &compute);
+        }
+        /* Respect an existing cpuset. Do not let I/O workers expand it. */
+        if (!available) {
+            fprintf(stderr, "[V75] CPU affinity restricted. Allow cores 0-7 for separate I/O workers.\n");
+        } else if (sched_setaffinity(0, sizeof(compute), &compute)) {
+            perror("Ventuno compute affinity");
+        } else {
+            g_ventuno_fast = 1;
+            fprintf(stderr, "[V75] compute=0-3 io=4-7 threads=4 (extended spin waits)\n");
+        }
+    }
+#endif
     if (verify_q6s) {
         char dpath[512];
         snprintf(dpath, sizeof(dpath), "%s/%s", dir, dense_name);

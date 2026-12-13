@@ -66,7 +66,7 @@
 | `Q4_OP_MOE_Q4_BATCH` (`B=3`, 12-exp) | Hexagon v75 4×HVX | `2.256%` | `0.999627` | `2.75 ms` (`2.17 ms` DSP) | PASS |
 | `Q4_OP_MOE_Q4_MACRO` (`B=16`, 1-exp) | Hexagon v75 4×HVX VTCM | `1.695%` | `0.999767` | `1.39 ms` (`0.76 ms` DSP) | PASS |
 
-### 2.2 End-to-End `Qwen4-35B-A3B-OBLITERATED-oQ4e-mtp` Benchmarks (Full 20B Engram + 128K KV)
+### 2.2 Earlier End-to-End `Qwen4-35B-A3B-OBLITERATED-oQ4e-mtp` Benchmarks (Full 20B Engram + 128K KV)
 
 All NPU runs use `--dense qwen4_dense_q4.bin --npu --cache-mb 2100 --t2-mb 4096` (`1,208` Tier-1 NPU slots + `2,368` Tier-2 RAM slots = `3,576` cached experts, `cpu_fallback=0`).
 
@@ -125,9 +125,9 @@ Measured directly on VENTUNO Q via Mesa Turnip Vulkan 1.3.318 (`/dev/dri/renderD
 **Conclusion**: Adreno 623 on QCS8275 is an entry/display-class embedded GPU (`10.85 GB/s` read ceiling, `~1.5 GMAC/s` FP32; even theoretical FP16 at 877 MHz is ~`5–6 GMAC/s`) sharing the same LPDDR5 bus. It is **10–45× slower than Hexagon v75** and **3–10× slower than 4×Cortex-A78C `SDOT`**, so keeping all inference compute on **Hexagon v75 + 4×Cortex-A78C** is the hardware optimum.
 
 ### 2.6 Key Hardware Takeaways on VENTUNO Q
-1. **Always pin to the 4 Cortex-A78C big cores (`taskset -c 0-3 --threads 4`)**: Static equal-row partitioning across all 8 cores stalls the 4 A78C big cores behind the 4 in-order A55 little cores. Pinning to `0-3` alone boosted decode from `4.69 → 6.13–6.47 tok/s` (`+31%`) and cut dense compute by `40%`.
+1. **Leave cores 0–7 available.** Four Cortex-A78C cores run matrix operations. Four A55 cores handle I/O. Restricting the whole process to 0–3 disables this split. Earlier benchmarks that explicitly mention `taskset` used the previous scheduling policy.
 2. **In-place Tier-2 CPU (`--t2-npu 0`) beats Wave-2 NPU `memcpy` staging (`--t2-npu 1..3`)**: Staging 1.77 MB experts from Host RAM into `rpcmem` (`ec->miss_buf`) plus DMA cache flush + DSP read triples LPDDR5 traffic and slowed decode from `6.47` down to `5.46–5.97 tok/s`. Keep `--t2-npu 0` and maximize Tier-1 NPU zero-copy slots (`--cache-mb 2100`).
-3. **Adreno 623 OpenCL note**: VENTUNO Q ships with the open-source `msm` DRM kernel driver + Mesa Turnip Vulkan 1.3 and no `libOpenCL_adreno` installed (`/dev/kgsl-3d0` conflicts with `msm`). Given the measured hardware ceiling above, switching kernel drivers for OpenCL is unnecessary.
+3. **Adreno 623 OpenCL.** On Ubuntu 24.04.4, an isolated test with Qualcomm's `qcom-adreno-cl1` package and `libOpenCL_adreno.so.1` reported OpenCL 3.0 build 0855.6. A 256×2048 test with FP16 multiplication and FP32 subgroup reduction matched all 256 reference rows. The decode benchmarks use CPU and Hexagon only and require no GPU driver changes.
 
 ---
 
@@ -143,6 +143,7 @@ Measured directly on VENTUNO Q via Mesa Turnip Vulkan 1.3.318 (`/dev/dri/renderD
 #   pack_engram_fast   (Zero-numpy C 20B Engram packer)
 #   pack_vision_fast   (Zero-numpy C Qwen4-VL Q8/Q4 vision packer)
 #   test_v75_verify    (DSP kernel accuracy, bandwidth & 3.31 GiB IOVA test suite)
+#   ventuno_zh_shortlist.py  (Chinese/English MTP token map)
 #   qwen4-serve        (Interactive CLI/TUI server launcher copied from scripts/qwen4_launcher.py)
 ```
 
@@ -168,7 +169,10 @@ python3 scripts/pack_mtp.py
 "$HOME/hexagon-qwen4/requant_dense_q4" "$QWEN4_PACKED_DIR/qwen4_dense.bin"     "$QWEN4_PACKED_DIR/qwen4_dense_q4.bin"
 "$HOME/hexagon-qwen4/requant_dense_q4" "$QWEN4_PACKED_DIR/qwen4_mtp_dense.bin" "$QWEN4_PACKED_DIR/qwen4_mtp_dense_q4.bin"
 python3 scripts/pack_mtp_draft_head.py
+python3 "$HOME/hexagon-qwen4/ventuno_zh_shortlist.py" "$QWEN4_PACKED_DIR"
 ```
+
+For an existing model, run only the last command after deploying the new build. It writes a 65,536-entry `qwen4_shortlist.bin` in place. This replaces any custom shortlist at that path. The engine prefers this ID map over the one embedded in `qwen4_mtp_head.bin`. The map contains up to 32,768 Chinese and CJK punctuation tokens, special tokens, ASCII punctuation and common English tokens. The full model verifies all proposals. Other languages may see different acceptance rates.
 
 Optional: pack the Qwen4-VL Vision Encoder (default lossless Q8 `481 MB`, or `--q4` `277 MB`):
 ```bash
@@ -186,11 +190,11 @@ python3 scripts/pack_loop_sidecar.py /path/to/loop_adapter_dir -o "$QWEN4_PACKED
 
 ### 3.4 Launch HTTP/SSE Server with Interactive TUI Launcher (`./qwen4-serve`)
 
-`build_ventuno_v75.sh` bundles [`scripts/qwen4_launcher.py`](../scripts/qwen4_launcher.py) directly into `build-ventuno-v75/qwen4-serve` (and `./qwen4-serve` at the repo root). It requires only Python 3 stdlib (zero third-party packages), auto-detects binaries, `libqwen4_skel.so`, packed weights, and `taskset -c 0-3` big-core pinning, and provides 6 hardware-verified presets:
+`build_ventuno_v75.sh` bundles [`scripts/qwen4_launcher.py`](../scripts/qwen4_launcher.py) directly into `build-ventuno-v75/qwen4-serve` (and `./qwen4-serve` at the repo root). It requires only Python 3 stdlib (zero third-party packages), auto-detects binaries, `libqwen4_skel.so`, and packed weights, and provides 6 hardware-verified presets:
 
 | Preset Key | Description | Key Configuration | Measured VENTUNO Q Performance |
 | --- | --- | --- | --- |
-| `fast` *(Default)* | Fast Daily (`k=4 + Eq. 4`) | `dense_q4`, NPU, `T1=2100 / T2=4096 MB`, `k=4 + Eq. 4`, MTP, Q8 ViT (`72%`) | `7.1–7.9 tok/s` decode · `29.2 tok/s` prefill · `3.82 s` ViT · `128K` KV |
+| `fast` *(Default)* | Fast Daily (`k=4 + Eq. 4`) | `dense_q4`, NPU, `T1=2100 / T2=4096 MB`, `k=4 + Eq. 4`, MTP, Q8 ViT (`72%`) | `10.63 tok/s` four-task decode mean · `29.2 tok/s` prefill · `3.82 s` ViT · `128K` KV |
 | `stock` | Stock `k=8` Routing | `dense_q4`, NPU, `T1=2100 / T2=4096 MB`, full `k=8`, MTP, Q8 ViT (`72%`) | `6.47 tok/s` decode · `25.5 tok/s` prefill · `3.82 s` ViT · `128K` KV |
 | `loop-auto` | Adaptive Loop (`40→~63L`) | `dense_q4`, `qwen4_loop.bin` (`auto`), `k=4 + Eq. 4`, Strict MTP, `1.00×` KV | `5.82 tok/s` decode · `88.9%` MTP accept · `~63L` |
 | `loop-3x` | Full Loop `3x` (`72L`) | `dense_q4`, `qwen4_loop.bin` (`t3`), `k=4 + Eq. 4`, Strict MTP, `1.00×` KV | `4.97 tok/s` decode · `85.5%` MTP accept · full `72L` |
@@ -217,11 +221,42 @@ curl -N http://127.0.0.1:8765/v1/chat \
 
 *Server CLI flags added in [`src/qwen4_serve.h`](../src/qwen4_serve.h) & [`src/qwen4_engine.c`](../src/qwen4_engine.c)*: `--bind <ip>` (default `127.0.0.1`, set `0.0.0.0` for LAN), `--preload` (load NPU/RAM immediately on startup), `--idle-unload <sec>` (`0` = keep resident, default `300`), plus full propagation of `--t2-mb`, `--vision`, `--vit-split`, `--loop-mode`, `--mtp`, `--top-k`, and `--eq4` into `--serve` mode with graceful `SIGINT`/`SIGTERM` shutdown.
 
+#### VENTUNO Q default scheduling and decode results
+
+The default launcher command is `./qwen4-serve --preset fast`. The engine selects the split automatically for Linux NPU runs with four compute threads, including when `--threads` is omitted. The TUI **a** key toggles affinity. To let the OS schedule workers, pass `--no-pin`. The engine also respects a restricted CPU set or an explicit alternate thread count.
+
+The following results use the production build with the Chinese/English shortlist on 2026-12-13. Each sample starts a fresh process with the same packed oQ4e weights, `--top-k 4 --eq4 --mtp 2 --spec-p 2`, and a 120-token generation limit. Decode excludes load and prefill. The mean gives each prompt equal weight. The comparison column uses two runs of commit `a2dd347` with its original draft vocabulary.
+
+| Task | Earlier mean | Run 1 | Run 2 | New mean |
+|---|---:|---:|---:|---:|
+| English HVX explanation | 7.240 | 9.85 | 9.57 | 9.71 |
+| C11 ring buffer | 7.375 | 10.99 | 10.30 | 10.65 |
+| Chinese sky question | 7.145 | 10.90 | 9.25 | 10.08 |
+| Flight booking JSON | 8.585 | 12.23 | 11.97 | 12.10 |
+| **Equal-weight mean** | **7.59** | | | **10.63** |
+
+All speeds are decode tokens per second. Each run received 1,208 Tier-1 slots and 2,368 Tier-2 slots. Both JSON completions matched the baseline byte for byte. The Chinese question elicited a mostly English response in run 1 and a Chinese response in run 2. The 40.2% overall increase includes both the scheduling and kernel changes and the new draft vocabulary.
+
+To reproduce the new measurements, copy [the benchmark script](../tests/bench_ventuno.sh) to the board and run `bash bench_ventuno.sh "$HOME/hexagon-qwen4" "$QWEN4_PACKED_DIR" results-v75`. Use a new log directory each time. The prompts include a 52-token flight booking request, different from the 49-token prompt in the earlier benchmarks. Check the allocated Tier-1 slots in each log and inspect the completions. Answers can differ across runs, including their language. These short runs measure decode speed. Sustained throughput and answer quality require separate testing.
+
+With the earlier shortlist held constant, a separate two-run comparison raised mean throughput from 7.59 to 9.78 tok/s (+28.9%). The flight JSON matched byte for byte across those four runs. The Chinese question elicited English responses on the earlier engine and Chinese responses on the optimized engine. To compare Chinese generation directly we also supplied an identical 50-token prefix ending with a Chinese title. In one run each, the earlier engine decoded 5.22 tok/s, the optimized engine with the earlier shortlist decoded 7.41 tok/s, and the optimized engine with the bilingual shortlist decoded 10.52 tok/s. The last two runs accepted 21.1% and 64.9% of draft tokens respectively.
+
+The engine sets four compute threads on the A78C cluster and pins each I/O worker to an A55. For one or two outstanding experts it partitions aligned reads across all four workers. A consumer waits for every part of its expert. Deferred cache transfers use the same disjoint byte ranges. Short gaps between jobs use longer bounded spin waits, so expect more CPU activity under load. The pools park on futexes at idle.
+
+The small-batch ARM kernel rearranges quantized activations once per column, computes four groups with SDOT and retains the FP32 group summation order. The router shares each BF16 weight load across two or three columns. For a single host expert, all four compute threads split the rows. The DSP skeleton, weights and model settings are unchanged. The GPU is idle for this path.
+
+To check the ARM kernels and I/O with the same toolchain as the engine, compile the following from the repository root inside the build container and run the resulting binary on the board with cores 0–7 available.
+
+```bash
+aarch64-linux-gnu-gcc -O3 -DQ4_LINUX_NPU -march=armv8.2-a+fp16+dotprod \
+  tests/ventuno_kernels.c -lm -ldl -lpthread -o /out/ventuno_kernels
+```
+
 ### 3.5 Direct One-Shot CLI Inference
 ```bash
-# Fast everyday mode (k=4 + Eq. 4, ~7.1–7.9 tok/s decode, ~29.2 tok/s 2K prefill)
+# Fast everyday mode (k=4 + Eq. 4, default CPU affinity)
 ADSP_LIBRARY_PATH="$HOME/hexagon-qwen4;/usr/lib/rfsa/adsp;/dsp/cdsp" \
-taskset -c 0-3 "$HOME/hexagon-qwen4/qwen4_ventuno" \
+"$HOME/hexagon-qwen4/qwen4_ventuno" \
   --dir "$QWEN4_PACKED_DIR" --dense qwen4_dense_q4.bin \
   --npu --threads 4 --cache-mb 2100 --t2-mb 4096 \
   --top-k 4 --eq4 --mtp 2 --spec-p 2 --chat --gen 256 \
@@ -232,7 +267,7 @@ taskset -c 0-3 "$HOME/hexagon-qwen4/qwen4_ventuno" \
 
 # Adaptive recurrent depth (40 -> 72 effective layers in 1.00x KV RAM, ~5.4–5.8 tok/s)
 ADSP_LIBRARY_PATH="$HOME/hexagon-qwen4;/usr/lib/rfsa/adsp;/dsp/cdsp" \
-taskset -c 0-3 "$HOME/hexagon-qwen4/qwen4_ventuno" \
+"$HOME/hexagon-qwen4/qwen4_ventuno" \
   --dir "$QWEN4_PACKED_DIR" --dense qwen4_dense_q4.bin \
   --npu --threads 4 --cache-mb 2100 --t2-mb 4096 \
   --top-k 4 --eq4 --loop "$QWEN4_PACKED_DIR/qwen4_loop.bin" --loop-mode auto \
@@ -242,7 +277,7 @@ taskset -c 0-3 "$HOME/hexagon-qwen4/qwen4_ventuno" \
 # Multimodal Vision (Dual-Chip lossless Q8 ViT: 3.83 s on 448x256, ~7.8 tok/s decode;
 # add `--vision qwen4_vision_q4.bin --vit-split 75` for 277 MB Q4 mode at 3.71 s)
 ADSP_LIBRARY_PATH="$HOME/hexagon-qwen4;/usr/lib/rfsa/adsp;/dsp/cdsp" \
-taskset -c 0-3 "$HOME/hexagon-qwen4/qwen4_ventuno" \
+"$HOME/hexagon-qwen4/qwen4_ventuno" \
   --dir "$QWEN4_PACKED_DIR" --dense qwen4_dense_q4.bin \
   --npu --threads 4 --cache-mb 2100 --t2-mb 4096 \
   --top-k 4 --eq4 --mtp 2 --spec-p 2 --image-rgb /tmp/image_448x256.rgb --chat --gen 256 \

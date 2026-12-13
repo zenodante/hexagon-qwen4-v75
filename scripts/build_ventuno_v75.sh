@@ -54,11 +54,10 @@ if [ -f /src/src/test_v75_verify.c ]; then
     /src/src/test_v75_verify.c -lm -ldl -lpthread -o /out/test_v75_verify
 fi
 
-if [ -f /src/scripts/qwen4_launcher.py ]; then
-  cp /src/scripts/qwen4_launcher.py /out/qwen4-serve
-  chmod +x /out/qwen4-serve
-fi
-
-ls -lh /out/
 '
+# Copy Python entry points on the host so repeated builds work on bind mounts.
+cp "$SCRIPT_DIR/qwen4_launcher.py" "$OUT_DIR/qwen4-serve"
+chmod +x "$OUT_DIR/qwen4-serve"
+cp "$SCRIPT_DIR/ventuno_zh_shortlist.py" "$OUT_DIR/ventuno_zh_shortlist.py"
+ls -lh "$OUT_DIR/"
 echo "[build-ventuno-v75] Done! Deploy $OUT_DIR/* to VENTUNO Q and run: ./qwen4-serve"
