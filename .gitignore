@@ -8,6 +8,7 @@ packed/
 
 # Build artifacts & compiled binaries
 build/
+build-ventuno-v75/
 android/build/
 *.o
 *.so
@@ -24,6 +25,7 @@ android/build/
 # OS / editor / temporary files
 logs/
 .DS_Store
+._*
 *.swp
 *.swo
 *.log

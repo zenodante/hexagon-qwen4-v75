@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Build hexagon-qwen4 for Arduino VENTUNO Q (QCS8275, Ubuntu 24.04 aarch64, Hexagon v75 4xHVX-128B)
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+OUT_DIR="${1:-$REPO_DIR/build-ventuno-v75}"
+DOCKER_IMAGE="${HEXAGON_DOCKER_IMAGE:-ghcr.io/snapdragon-toolchain/arm64-linux:v0.7}"
+
+mkdir -p "$OUT_DIR"
+
+echo "[build-ventuno-v75] Repo:  $REPO_DIR"
+echo "[build-ventuno-v75] Out:   $OUT_DIR"
+echo "[build-ventuno-v75] Image: $DOCKER_IMAGE"
+
+docker run --rm --platform linux/amd64 \
+  -v "$REPO_DIR:/src:ro" \
+  -v "$OUT_DIR:/out" \
+  "$DOCKER_IMAGE" bash -c '
+set -euo pipefail
+HEX_BIN=/opt/hexagon/6.6.0.0/tools/HEXAGON_Tools/19.0.07/Tools/bin
+
+echo "=== 1. Hexagon v75 DSP skeleton (4xHVX-128B, IEEE FP32) ==="
+"$HEX_BIN/hexagon-clang" \
+  -mv75 -mhvx -mhvx-length=128b -mhvx-ieee-fp -DN_HVX_THREADS=4 \
+  -O3 -fPIC -ffreestanding -fno-builtin -Wall -Wextra \
+  -c /src/src/qwen4_skel.c -o /tmp/qwen4_skel_v75.o
+
+"$HEX_BIN/hexagon-clang" -shared -mv75 \
+  -Wl,-T,/src/src/hexagon_skel.lds -Wl,-soname,libqwen4_skel.so -nostdlib \
+  -o /out/libqwen4_skel.so /tmp/qwen4_skel_v75.o
+
+echo "=== 2. Linux aarch64 Engine (Cortex-A78C/A55 ARMv8.2-A + FP16 + DOTPROD + Hexagon v75 NPU) ==="
+aarch64-linux-gnu-gcc -O3 -DQ4_LINUX_NPU -march=armv8.2-a+fp16+dotprod \
+  -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-format-truncation \
+  /src/src/qwen4_engine.c -lm -ldl -lpthread -o /out/qwen4_ventuno
+
+echo "=== 3. Auxiliary tools & v75 verification harness ==="
+aarch64-linux-gnu-gcc -O3 -march=armv8.2-a+fp16+dotprod \
+  /src/src/requant_dense_q4.c -lm -o /out/requant_dense_q4
+
+if [ -f /src/src/pack_engram_fast.c ]; then
+  aarch64-linux-gnu-gcc -O3 -march=armv8.2-a+fp16+dotprod \
+    /src/src/pack_engram_fast.c -o /out/pack_engram_fast
+fi
+
+if [ -f /src/src/test_v75_verify.c ]; then
+  aarch64-linux-gnu-gcc -O3 -march=armv8.2-a+fp16+dotprod \
+    /src/src/test_v75_verify.c -lm -ldl -lpthread -o /out/test_v75_verify
+fi
+
+ls -lh /out/
+'

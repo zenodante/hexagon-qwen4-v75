@@ -17,9 +17,12 @@ Output binary format ("Q4MHEAD1", all tensors 128B aligned for zero-copy Hexagon
 NOTE: Verifier ALWAYS uses the full 248,320 lm_head, so speculative decoding remains
 100% mathematically lossless for EVERY language and token in the full vocabulary!
 """
-import json, math, os, re, struct, sys, time
+import array, json, math, os, re, struct, sys, time
 from pathlib import Path
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 REPO_ROOT  = Path(__file__).resolve().parent.parent
 PACKED_DIR = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(os.environ.get("QWEN4_PACKED_DIR", str(REPO_ROOT / "packed")))
@@ -184,7 +187,7 @@ def select_shortlist(toks: dict, v_short: int):
     assert len(id_list) == v_short, f"Got {len(id_list)} != {v_short}"
     return id_list
 
-def repack_q6_rows_planar(w_raw: np.ndarray) -> np.ndarray:
+def repack_q6_rows_planar(w_raw):
     """
     Exact vectorization of repack_q6_to_planar() from src/qwen4_engine.c:
     Input:  w_raw shape [V, 384] uint32 (384 uint32s = 1536 bytes/row = 4 chunks x 32 quads x 3 uint32s)
@@ -194,6 +197,19 @@ def repack_q6_rows_planar(w_raw: np.ndarray) -> np.ndarray:
     # Reshape [V, 4 chunks, 32 quads, 3 words] -> transpose to [V, 4 chunks, 3 words, 32 quads]
     planar = np.ascontiguousarray(w_raw.reshape(V, 4, 32, 3).transpose(0, 1, 3, 2))
     return planar.view(np.uint8).reshape(V, 1536)
+
+def repack_q6_row_pure(row_bytes: bytes) -> bytes:
+    words = array.array("I")
+    words.frombytes(row_bytes)
+    out = array.array("I", [0]) * 384
+    for c in range(4):
+        src_c = c * 96
+        dst_c = c * 96
+        for q in range(32):
+            out[dst_c + q]      = words[src_c + q * 3]
+            out[dst_c + 32 + q] = words[src_c + q * 3 + 1]
+            out[dst_c + 64 + q] = words[src_c + q * 3 + 2]
+    return out.tobytes()
 
 def main():
     t0 = time.time()
@@ -224,23 +240,43 @@ def main():
         eb = ents["language_model.lm_head.biases"]
 
         f.seek(ew["offset"])
-        w_all = np.frombuffer(f.read(ew["size"]), dtype=np.uint32).reshape(248320, 384)
+        w_raw_bytes = f.read(ew["size"])
         f.seek(es["offset"])
-        s_all = np.frombuffer(f.read(es["size"]), dtype=np.uint16).reshape(248320, 32)
+        s_raw_bytes = f.read(es["size"])
         f.seek(eb["offset"])
-        b_all = np.frombuffer(f.read(eb["size"]), dtype=np.uint16).reshape(248320, 32)
+        b_raw_bytes = f.read(eb["size"])
 
-    idx = np.array(id_list, dtype=np.int32)
-    w_sub = repack_q6_rows_planar(w_all[idx])  # [V_SHORT, 1536] uint8 Planar HVX!
-    s_sub = np.ascontiguousarray(s_all[idx])   # [V_SHORT, 32] uint16
-    b_sub = np.ascontiguousarray(b_all[idx])   # [V_SHORT, 32] uint16
+    if np is not None:
+        w_all = np.frombuffer(w_raw_bytes, dtype=np.uint32).reshape(248320, 384)
+        s_all = np.frombuffer(s_raw_bytes, dtype=np.uint16).reshape(248320, 32)
+        b_all = np.frombuffer(b_raw_bytes, dtype=np.uint16).reshape(248320, 32)
+        idx = np.array(id_list, dtype=np.int32)
+        w_bytes = repack_q6_rows_planar(w_all[idx]).tobytes()
+        s_bytes = np.ascontiguousarray(s_all[idx]).tobytes()
+        b_bytes = np.ascontiguousarray(b_all[idx]).tobytes()
+        idx_bytes = idx.tobytes()
+    else:
+        w_mv = memoryview(w_raw_bytes)
+        s_mv = memoryview(s_raw_bytes)
+        b_mv = memoryview(b_raw_bytes)
+        w_buf = bytearray(V_SHORT * 1536)
+        s_buf = bytearray(V_SHORT * 64)
+        b_buf = bytearray(V_SHORT * 64)
+        for i, r in enumerate(id_list):
+            w_buf[i*1536:(i+1)*1536] = repack_q6_row_pure(w_mv[r*1536:(r+1)*1536].tobytes())
+            s_buf[i*64:(i+1)*64] = s_mv[r*64:(r+1)*64]
+            b_buf[i*64:(i+1)*64] = b_mv[r*64:(r+1)*64]
+        w_bytes = bytes(w_buf)
+        s_bytes = bytes(s_buf)
+        b_bytes = bytes(b_buf)
+        idx_bytes = array.array("i", id_list).tobytes()
 
     def align128(x): return (x + 127) & ~127
     w_off      = 128
-    s_off      = align128(w_off + w_sub.nbytes)
-    b_off      = align128(s_off + s_sub.nbytes)
-    id_map_off = align128(b_off + b_sub.nbytes)
-    total_sz   = align128(id_map_off + idx.nbytes)
+    s_off      = align128(w_off + len(w_bytes))
+    b_off      = align128(s_off + len(s_bytes))
+    id_map_off = align128(b_off + len(b_bytes))
+    total_sz   = align128(id_map_off + len(idx_bytes))
 
     hdr = struct.pack("<8sIIIIII32s", b"Q4MHEAD1", V_SHORT, IN_DIM, w_off, s_off, b_off, id_map_off, b"\x00" * 32)
     assert len(hdr) == 64
@@ -248,14 +284,14 @@ def main():
     with open(OUT_PATH, "wb") as f:
         f.write(hdr)
         f.write(b"\x00" * (w_off - len(hdr)))
-        f.write(w_sub.tobytes())
-        f.write(b"\x00" * (s_off - (w_off + w_sub.nbytes)))
-        f.write(s_sub.tobytes())
-        f.write(b"\x00" * (b_off - (s_off + s_sub.nbytes)))
-        f.write(b_sub.tobytes())
-        f.write(b"\x00" * (id_map_off - (b_off + b_sub.nbytes)))
-        f.write(idx.tobytes())
-        f.write(b"\x00" * (total_sz - (id_map_off + idx.nbytes)))
+        f.write(w_bytes)
+        f.write(b"\x00" * (s_off - (w_off + len(w_bytes))))
+        f.write(s_bytes)
+        f.write(b"\x00" * (b_off - (s_off + len(s_bytes))))
+        f.write(b_bytes)
+        f.write(b"\x00" * (id_map_off - (b_off + len(b_bytes))))
+        f.write(idx_bytes)
+        f.write(b"\x00" * (total_sz - (id_map_off + len(idx_bytes))))
 
     print(f"[Packed] {OUT_PATH} ({OUT_PATH.stat().st_size / (1024*1024):.2f} MB) in {time.time()-t0:.2f}s "
           f"| w_off={w_off} s_off={s_off} b_off={b_off} id_map_off={id_map_off}")

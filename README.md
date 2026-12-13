@@ -1,4 +1,38 @@
-# hexagon-qwen4
+# hexagon-qwen4-v75 (Arduino VENTUNO Q / Hexagon v75 Linux Port)
+
+> **Upstream Project & Original Author**: This repository is a **Hexagon v75 + Linux aarch64** port of [**afsozer/hexagon-qwen4**](https://github.com/afsozer/hexagon-qwen4) by [**@afsozer**](https://github.com/afsozer) (MIT License). All core bare-metal Hexagon HVX kernels, Dual-Chip prefill, Asymmetric `g64` 128K KV cache, native 4-bit MTP speculative decoding, and `Q4LP` zero-LoRA recurrent depth (`40 → 72` layers) originate from upstream.
+
+## Arduino VENTUNO Q (`QCS8275` / Hexagon v75 / Ubuntu 24.04 aarch64) Highlights
+
+Full port details, hardware verification (`test_v75_verify`), and step-by-step reproduction guide: **[docs/VENTUNO_Q_V75.md](docs/VENTUNO_Q_V75.md)**
+
+| **7.11–7.93 tok/s** | **6.47 tok/s** | **29.21 tok/s** | **5.82 / 4.97 tok/s** | **100% 4K Recall** |
+| :---: | :---: | :---: | :---: | :---: |
+| `k=4 + Eq. 4` + MTP | Stock `k=8` + MTP | 2K Dual-Chip Prefill | `~63L Auto` / `72L 3x` Loop | `849271` @ 4K (`28.1 tok/s`) |
+
+### What Changed for Hexagon v75 + VENTUNO Q
+- **Hexagon v75 `4×HVX-128B` + Stack-Overflow Fix** ([`src/qwen4_skel.c`](src/qwen4_skel.c)): Auto-sets `N_HVX_THREADS=4` when `__HEXAGON_ARCH__ < 79`, fixes the `y_acc[352] → [512]` 4-thread stack overflow in `exec_moe_down` / `exec_moe_b_down` (`MOE_Q4` error `118.6% → 1.63%`), and expands HVX worker stacks to `32 KiB`.
+- **Linux FastRPC & 6 GiB Tier-2 Cache** ([`src/qwen4_engine.c`](src/qwen4_engine.c)): Decouples `Q4_HAS_HEXAGON_NPU` from Android, loads `libcdsprpc.so.1`, maps up to `3.31 GiB` contiguous FastRPC IOVA (`1,208` Tier-1 NPU slots at `--cache-mb 2100`), and expands elastic Host-RAM Tier-2 up to `6 GiB` (`--t2-mb 4096`).
+- **Cortex-A78C ARMv8.2-A `DOTPROD` (`vdotq_s32`)** ([`src/qwen4_engine.c`](src/qwen4_engine.c), [`src/qwen4_batch.h`](src/qwen4_batch.h), [`src/qwen4_vision.h`](src/qwen4_vision.h)): Adds `Q4_HAS_ARM_DOT` for CPUs without `i8mm` (**`12.76×` Q4 / `10.41×` Q8** speedup over scalar FP32).
+- **Runtime `k=4 + Eq. 4` Rescaling & Zero-`numpy` Packing**: Adds `--top-k <1..8> --eq4` (EMNLP 2026 *"Watch Your Norms"*), zero-dependency C 20B Engram packer ([`src/pack_engram_fast.c`](src/pack_engram_fast.c)), pure-Python MTP shortlist packing, Docker cross-build ([`scripts/build_ventuno_v75.sh`](scripts/build_ventuno_v75.sh)), and hardware verification harness ([`src/test_v75_verify.c`](src/test_v75_verify.c)).
+
+### Quick Start (VENTUNO Q / Hexagon v75 Linux)
+```bash
+# 1. Cross-compile DSP skeleton + Linux aarch64 binaries (via Docker)
+./scripts/build_ventuno_v75.sh
+
+# 2. Run on VENTUNO Q (pin to the 4 Cortex-A78C big cores with taskset -c 0-3!)
+ADSP_LIBRARY_PATH="$HOME/hexagon-qwen4;/usr/lib/rfsa/adsp;/dsp/cdsp" \
+taskset -c 0-3 "$HOME/hexagon-qwen4/qwen4_ventuno" \
+  --dir /path/to/qwen4-packed --dense qwen4_dense_q4.bin \
+  --npu --threads 4 --cache-mb 2100 --t2-mb 4096 \
+  --top-k 4 --eq4 --mtp 2 --spec-p 2 --chat --gen 256 \
+  --prompt "Explain how Hexagon HVX executes 4-bit groupwise matrix multiplication."
+```
+
+---
+
+## Original Upstream README (`afsozer/hexagon-qwen4`)
 
 A bare-metal C and Qualcomm Hexagon v79 NPU inference engine with a standalone Android app (**Hexa**) for running **Qwen4-35B-A3B** (35B MoE + 20B Engram = 55B total parameters, 33.8 GB packed weights) offline on a 12 GB **Snapdragon 8 Elite (SM8750)** smartphone and Apple Silicon Macs.
 
