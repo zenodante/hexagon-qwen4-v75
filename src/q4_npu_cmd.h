@@ -58,6 +58,9 @@ enum q4_npu_op {
 #define Q4_DN_F_CONV_TILE_MAJ 0x10u  /* qkv_f16 & z_f16 are tile-major [ntiles][B][32] FP16 in L2-hot g_io_base */
 #define Q4_FA_F_O_FP16     0x01u  /* write gated O as __fp16[B][4096] instead of float */
 #define Q4_FA_F_NO_O_FLUSH 0x02u  /* keep gated O on DSP (for back-to-back fa_o) without flushing back to CPU */
+#define Q4_FA_F_QSA_MASK   0x04u  /* one 16-bit mask per 64-key tile and query */
+#define Q4_FA_QSA_GROUP    4u
+#define Q4_FA_QSA_MAX_KV   4096u
 #define Q4_HMX_GS_PACK(gs, bits, flags) \
     (((uint32_t)(gs) & 0xffu) | (((uint32_t)(bits) & 0xffu) << 8) | (((uint32_t)(flags) & 0xffu) << 16))
 
@@ -247,6 +250,7 @@ typedef struct {
     uint32_t v_off;      /* offset in base_va: __fp16 V[n_blk][2][64][256] (64-tok block-major) */
     uint32_t o_off;      /* offset in g_io_base: gated O[B][4096] (FP16 or FP32) */
     uint32_t flags;      /* Q4_FA_F_* */
+    uint32_t mask_off;   /* [ceil(kv_len/64)][B] uint16_t, one bit per 4 keys */
 } q4_cmd_hmx_fa_t;
 
 typedef union {

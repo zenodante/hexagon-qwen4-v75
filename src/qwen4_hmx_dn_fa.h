@@ -1329,6 +1329,7 @@ typedef struct {
     const uint16_t *Gate_f16; /* [16][B][256] head-major */
     const uint16_t *K_f16;    /* [n_blk][2][64][256] block-major */
     const uint16_t *V_f16;    /* [n_blk][2][64][256] block-major */
+    const uint16_t *qsa_mask; /* [n_blk][B], one bit per 4 keys */
     void           *O_out;    /* [B][4096] FP16 or FP32 */
     int B, nbt;
     int base_pos, kv_len;
@@ -1446,6 +1447,12 @@ static void hmx_fa_softmax_hvx(int tid) {
     const HVX_Vector vidx1 = *(const HVX_Vector *)lane_idx1;
     const HVX_Vector vkpos0 = Q6_Vw_vadd_VwVw(vidx0, Q6_V_vsplat_R(kb));
     const HVX_Vector vkpos1 = Q6_Vw_vadd_VwVw(vidx1, Q6_V_vsplat_R(kb));
+    static const int32_t qsa_bits[32] __attribute__((aligned(128))) = {
+        1,1,1,1, 2,2,2,2, 4,4,4,4, 8,8,8,8,
+        16,16,16,16, 32,32,32,32, 64,64,64,64, 128,128,128,128,
+    };
+    const HVX_Vector vbits = *(const HVX_Vector *)qsa_bits;
+    const uint16_t *qsa = j->qsa_mask ? j->qsa_mask + (size_t)(kb >> 6) * B : 0;
 
     for (int bt = 0; bt < nbt; bt++) {
         int b0 = bt * 32;
@@ -1468,6 +1475,16 @@ static void hmx_fa_softmax_hvx(int tid) {
                 int b_0 = b0 + lr0, b_1 = b0 + lr1;
                 HVX_Vector r00 = Q6_V_lo_W(ps0), r01 = Q6_V_lo_W(ps1);
                 HVX_Vector r10 = Q6_V_hi_W(ps0), r11 = Q6_V_hi_W(ps1);
+                int valid0 = b_0 < B, valid1 = b_1 < B;
+                if (qsa) {
+                    uint32_t m0 = valid0 ? qsa[b_0] : 0, m1 = valid1 ? qsa[b_1] : 0;
+                    valid0 = m0 && base_pos + b_0 >= kb;
+                    valid1 = m1 && base_pos + b_1 >= kb;
+                    r00 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(Q6_V_vand_VV(vbits, Q6_V_vsplat_R(m0 & 255u)), vz), r00, vninf);
+                    r01 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(Q6_V_vand_VV(vbits, Q6_V_vsplat_R(m0 >> 8)), vz), r01, vninf);
+                    r10 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(Q6_V_vand_VV(vbits, Q6_V_vsplat_R(m1 & 255u)), vz), r10, vninf);
+                    r11 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(Q6_V_vand_VV(vbits, Q6_V_vsplat_R(m1 >> 8)), vz), r11, vninf);
+                }
                 if (need_mask) {
                     if (b_0 < B) {
                         int ql = base_pos + b_0 + 1; if (ql > kb + kcnt) ql = kb + kcnt;
@@ -1482,10 +1499,12 @@ static void hmx_fa_softmax_hvx(int tid) {
                         r11 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(vq, vkpos1), r11, vninf);
                     }
                 }
-                float a0 = 0.0f, a1 = 0.0f;
+                float a0 = (qsa && kb && !valid0) ? 1.0f : 0.0f;
+                float a1 = (qsa && kb && !valid1) ? 1.0f : 0.0f;
                 HVX_Vector vm0 = vz, vm1 = vz;
-                if (b_0 < B) {
+                if (valid0) {
                     float m_blk = hvx_reduce_max_sf32(Q6_Vsf_vmax_VsfVsf(r00, r01));
+                    if (qsa && m_blk == -1e30f) valid0 = 0;
                     float m_old = sc->m_max[qt][lr0];
                     float m_new = (m_blk > m_old) ? m_blk : m_old;
                     a0 = (kb == 0) ? 0.0f : fast_expf(m_old - m_new);
@@ -1493,8 +1512,9 @@ static void hmx_fa_softmax_hvx(int tid) {
                     union { float f; int32_t u; } um; um.f = m_new;
                     vm0 = Q6_V_vsplat_R(um.u);
                 }
-                if (b_1 < B) {
+                if (valid1) {
                     float m_blk = hvx_reduce_max_sf32(Q6_Vsf_vmax_VsfVsf(r10, r11));
+                    if (qsa && m_blk == -1e30f) valid1 = 0;
                     float m_old = sc->m_max[qt][lr1];
                     float m_new = (m_blk > m_old) ? m_blk : m_old;
                     a1 = (kb == 0) ? 0.0f : fast_expf(m_old - m_new);
@@ -1513,9 +1533,9 @@ static void hmx_fa_softmax_hvx(int tid) {
                 } else {
                     hvx_fast_exp_sf2(Q6_Vsf_vsub_VsfVsf(r00, vm0), Q6_Vsf_vsub_VsfVsf(r10, vm1), &e00, &e10);
                 }
-                if (b_0 < B) sc->l_sum[qt][lr0] = sc->l_sum[qt][lr0] * a0 + hvx_reduce_sf32(Q6_Vsf_vadd_VsfVsf(e00, e01));
+                if (valid0) sc->l_sum[qt][lr0] = sc->l_sum[qt][lr0] * a0 + hvx_reduce_sf32(Q6_Vsf_vadd_VsfVsf(e00, e01));
                 else         { e00 = vz; e01 = vz; }
-                if (b_1 < B) sc->l_sum[qt][lr1] = sc->l_sum[qt][lr1] * a1 + hvx_reduce_sf32(Q6_Vsf_vadd_VsfVsf(e10, e11));
+                if (valid1) sc->l_sum[qt][lr1] = sc->l_sum[qt][lr1] * a1 + hvx_reduce_sf32(Q6_Vsf_vadd_VsfVsf(e10, e11));
                 else         { e10 = vz; e11 = vz; }
 
                 s0_v[p] = hvx_f32_to_f16_shuff(e00, e10);
@@ -1610,7 +1630,15 @@ static void hmx_fa_finish_hvx(int tid) {
 static int hmx_fa_cmd(q4_npu_resp_t *resp) {
     if (!g_hmx_mode || !g_hmx) { resp->status = -2; return 0; }
     const uint32_t B = g_cur_fa.batch;
-    if (B < 1u || B > Q4_HMX_FP16_MAX_B || !g_cur_fa.base_va || g_cur_fa.kv_len == 0u) {
+    const uint32_t kv_len_u = g_cur_fa.kv_len;
+    const uint32_t o_bytes = B * 4096u * ((g_cur_fa.flags & Q4_FA_F_O_FP16) ? 2u : 4u);
+    if (B < 1u || B > Q4_HMX_FP16_MAX_B || !g_cur_fa.base_va ||
+        kv_len_u < B || kv_len_u > Q4_FA_QSA_MAX_KV || g_cur_fa.base_pos != kv_len_u - B ||
+        g_cur_fa.o_off > g_hmx_io_size || o_bytes > g_hmx_io_size - g_cur_fa.o_off) {
+        resp->status = -3; return 0;
+    }
+    const int sparse = (g_cur_fa.flags & Q4_FA_F_QSA_MASK) != 0;
+    if (sparse && ((g_cur_fa.mask_off & 127u) || g_cur_fa.mask_off > 14u * 1024u * 1024u)) {
         resp->status = -3; return 0;
     }
 
@@ -1620,6 +1648,7 @@ static int hmx_fa_cmd(q4_npu_resp_t *resp) {
     g_hmx_fa_job.Gate_f16 = (const uint16_t *)(base + g_cur_fa.gate_off);
     g_hmx_fa_job.K_f16    = (const uint16_t *)(base + g_cur_fa.k_off);
     g_hmx_fa_job.V_f16    = (const uint16_t *)(base + g_cur_fa.v_off);
+    g_hmx_fa_job.qsa_mask = sparse ? (const uint16_t *)(base + g_cur_fa.mask_off) : 0;
     g_hmx_fa_job.O_out    = (void *)(g_io_base + g_cur_fa.o_off);
     g_hmx_fa_job.B        = (int)B;
     g_hmx_fa_job.nbt      = ((int)B + 31) >> 5;

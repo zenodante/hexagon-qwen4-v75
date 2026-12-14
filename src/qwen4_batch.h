@@ -1572,6 +1572,7 @@ static int g_pf_env_inited  = 0;
 #ifdef Q4_EXPERIMENTAL_HMX
 static uint32_t g_pf_hmx_dma;
 static int g_pf_moe_list = 1;
+static int g_pf_qsa_hmx;
 #endif
 
 typedef struct {
@@ -1615,6 +1616,9 @@ static inline void q4_pf_env_init(int hmx_active) {
 #ifdef Q4_EXPERIMENTAL_HMX
     if ((e = getenv("Q4_PF_HMX_DMA")) && !strcmp(e, "1")) g_pf_hmx_dma = Q4_HMX_F_USE_DMA;
     if ((e = getenv("Q4_PF_MOE_LIST")) && !strcmp(e, "0")) g_pf_moe_list = 0;
+    if ((e = getenv("Q4_PF_QSA_HMX"))) {
+        g_pf_qsa_hmx = !strcmp(e, "check") ? 2 : !strcmp(e, "1");
+    }
 #endif
 }
 
@@ -5566,6 +5570,97 @@ static void fa_batch_worker(int tid, int nt, void *vctx) {
 #if defined(Q4_HAS_HEXAGON_NPU) && defined(Q4_EXPERIMENTAL_HMX)
 static int g_hmx_fa_layer = -1;
 static int g_hmx_fa_len   = 0;
+static int g_hmx_fa_sparse;
+
+enum {
+    PF_QSA_K_OFF = 2 * 1024 * 1024,
+    PF_QSA_V_OFF = PF_QSA_K_OFF + Q4_FA_QSA_MAX_KV * 1024,
+    PF_QSA_MASK_OFF = PF_QSA_V_OFF + Q4_FA_QSA_MAX_KV * 1024,
+};
+_Static_assert(Q4_QSA_BLOCK == Q4_FA_QSA_GROUP, "QSA mask must match selector block size");
+_Static_assert(PF_QSA_MASK_OFF + (Q4_FA_QSA_MAX_KV / 64) * Q4_HMX_FP16_MAX_B * 2
+               <= Q4_TOP_K * Q4_EXPERT_STRIDE, "QSA staging must fit in the expert bounce buffer");
+
+typedef struct {
+    const q4_state_t *st;
+    uint8_t *staging;
+    int fi, first, end;
+    _Atomic int missing;
+} qsa_hmx_stage_t;
+
+static void qsa_hmx_stage_kv(int tid, int nt, void *arg) {
+    qsa_hmx_stage_t *c = arg;
+    uint16_t *kf = (uint16_t *)(c->staging + PF_QSA_K_OFF);
+    uint16_t *vf = (uint16_t *)(c->staging + PF_QSA_V_OFF);
+    kv_page_t scratch;
+    float dk[Q4_FA_HD], dv[Q4_FA_HD];
+    for (int pg = c->first / Q4_KV_PAGE_TOKENS + tid; pg * Q4_KV_PAGE_TOKENS < c->end; pg += nt) {
+        const kv_page_t *p = q4_kv_get_page(c->st, c->fi, pg, &scratch);
+        if (!p) {
+            atomic_store_explicit(&c->missing, 1, memory_order_relaxed);
+            continue;
+        }
+        for (int pos = pg * Q4_KV_PAGE_TOKENS; pos < c->end && pos / Q4_KV_PAGE_TOKENS == pg; pos++) {
+            if (pos < c->first) continue;
+            const int t = pos % Q4_KV_PAGE_TOKENS;
+            for (int kv = 0; kv < Q4_FA_HKV; kv++) {
+                float rs = (float)p->k_rot_s[kv][t];
+                for (int d = 0; d < Q4_FA_ROTARY; d++) dk[d] = (float)p->k_rot[kv][t][d] * rs;
+                for (int g = 0; g < Q4_KV_NOPE_GROUPS; g++) {
+                    const uint8_t *q = p->k_nope[kv][t] + g * 32;
+                    float *d = dk + Q4_FA_ROTARY + g * 64;
+                    float s = (float)p->k_nope_s[kv][t][g], b = (float)p->k_nope_b[kv][t][g];
+                    for (int i = 0; i < 32; i++) {
+                        d[i]      = (float)(q[i] & 15u) * s + b;
+                        d[i + 32] = (float)(q[i] >> 4) * s + b;
+                    }
+                }
+                kv_dequant_v_asym_g64(p, kv, t, dv);
+                size_t off = (((size_t)(pos >> 6) * Q4_FA_HKV + kv) * 64u + (pos & 63)) * Q4_FA_HD;
+                hmx_f32_to_f16_buf(dk, kf + off, Q4_FA_HD);
+                hmx_f32_to_f16_buf(dv, vf + off, Q4_FA_HD);
+            }
+        }
+    }
+}
+
+static void qsa_hmx_build_masks(uint16_t *mask, const int32_t *selected, int base_pos, int B) {
+    memset(mask, 0, (size_t)((base_pos + B + 63) / 64) * B * sizeof(*mask));
+    for (int b = 0; b < B; b++) {
+        int seq = base_pos + b + 1;
+        int n_complete = seq / Q4_QSA_BLOCK;
+        if (n_complete <= Q4_QSA_TOPK) {
+            for (int k = 0; k * 64 < seq; k++) mask[k * B + b] = UINT16_MAX;
+            continue;
+        }
+        const int32_t *ids = selected + (size_t)b * Q4_QSA_TOPK;
+        for (int i = 0; i < Q4_QSA_TOPK; i++) {
+            int id = ids[i];
+            mask[(id / 16) * B + b] |= (uint16_t)(1u << (id % 16));
+        }
+        if (seq % Q4_QSA_BLOCK) {
+            mask[(n_complete / 16) * B + b] |= (uint16_t)(1u << (n_complete % 16));
+        }
+    }
+}
+
+typedef struct {
+    const float *q, *gate;
+    uint16_t *qh, *gh;
+    int B;
+} qsa_hmx_q_ctx_t;
+
+static void qsa_hmx_stage_q(int tid, int nt, void *arg) {
+    qsa_hmx_q_ctx_t *c = arg;
+    for (int h = tid; h < Q4_FA_HQ; h += nt) {
+        for (int b = 0; b < c->B; b++) {
+            size_t src = ((size_t)b * Q4_FA_HQ + h) * Q4_FA_HD;
+            size_t dst = ((size_t)h * c->B + b) * Q4_FA_HD;
+            hmx_f32_to_f16_buf(c->q + src, c->qh + dst, Q4_FA_HD);
+            hmx_f32_to_f16_buf(c->gate + src, c->gh + dst, Q4_FA_HD);
+        }
+    }
+}
 #endif
 
 typedef struct {
@@ -5699,12 +5794,15 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
 #if defined(Q4_HAS_HEXAGON_NPU) && defined(Q4_EXPERIMENTAL_HMX)
     int use_hmx_fa = 0;
     const int fa_dense_ok = !(has_qsa && ((base_pos + B) / Q4_QSA_BLOCK) > Q4_QSA_TOPK);
-    if (sn == NULL && !skip_out_proj && fa_dense_ok && B >= 16 && B <= Q4_HMX_FP16_MAX_B &&
-        base_pos + B <= 2048 && m->npu.enabled && m->npu.hmx_mode == Q4_HMX_FP16 &&
-        m->experts.miss_buf && m->experts.miss_va && npu_q4_gemm_large_supported(m, &lw->fa_o) &&
-        (base_pos == 0 || (g_hmx_fa_layer == l && g_hmx_fa_len == base_pos))) {
+    const int hmx_fa_supported = sn == NULL && !skip_out_proj && B >= 16 && B <= Q4_HMX_FP16_MAX_B &&
+        m->npu.enabled && m->npu.hmx_mode == Q4_HMX_FP16 && m->experts.miss_buf &&
+        m->experts.miss_va && npu_q4_gemm_large_supported(m, &lw->fa_o);
+    const int use_hmx_qsa = g_pf_qsa_hmx && hmx_fa_supported && !fa_dense_ok &&
+        base_pos + B <= (int)Q4_FA_QSA_MAX_KV && !pos3d;
+    if (hmx_fa_supported && fa_dense_ok && base_pos + B <= 2048 &&
+        (base_pos == 0 || (g_hmx_fa_layer == l && g_hmx_fa_len == base_pos && !g_hmx_fa_sparse))) {
         use_hmx_fa = 1;
-        if (base_pos == 0) { g_hmx_fa_layer = l; g_hmx_fa_len = 0; }
+        if (base_pos == 0) { g_hmx_fa_layer = l; g_hmx_fa_len = 0; g_hmx_fa_sparse = 0; }
     }
 #endif
 
@@ -6011,12 +6109,27 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
     float *o_in_all = ds ? ds->o_in : (float *)malloc((size_t)B * Q4_FA_HQ * Q4_FA_HD * sizeof(float));
 #if defined(Q4_HAS_HEXAGON_NPU) && defined(Q4_EXPERIMENTAL_HMX)
     int fa_o_on_dsp = 0;
-    if (use_hmx_fa && sel_blocks_all == NULL) {
+    int use_hmx_mask = 0;
+    uint32_t kv_first = (uint32_t)base_pos;
+    if (use_hmx_qsa && sel_blocks_all) {
+        uint8_t *mb = m->experts.miss_buf;
+        if (!g_hmx_fa_sparse || g_hmx_fa_layer != l || g_hmx_fa_len != base_pos) kv_first = 0;
+        qsa_hmx_stage_t stage = { .st = &m->state, .staging = mb, .fi = fi,
+                                  .first = (int)kv_first, .end = base_pos + B };
+        cpu_pool_run(&m->pool, qsa_hmx_stage_kv, &stage);
+        use_hmx_mask = !atomic_load_explicit(&stage.missing, memory_order_relaxed);
+        if (use_hmx_mask) {
+            qsa_hmx_q_ctx_t qs = { q_all, gate_all, (uint16_t *)mb, (uint16_t *)(mb + 1048576u), B };
+            cpu_pool_run(&m->pool, qsa_hmx_stage_q, &qs);
+            qsa_hmx_build_masks((uint16_t *)(mb + PF_QSA_MASK_OFF), sel_blocks_all, base_pos, B);
+        }
+    }
+    if ((use_hmx_fa && sel_blocks_all == NULL) || use_hmx_mask) {
         const uint32_t q_off    = 0u;
         const uint32_t gate_off = 1048576u;
-        const uint32_t k_off    = 2097152u;
-        const uint32_t v_off    = 4194304u;
-        uint32_t blk0 = (uint32_t)(base_pos >> 6);
+        const uint32_t k_off    = use_hmx_mask ? PF_QSA_K_OFF : 2097152u;
+        const uint32_t v_off    = use_hmx_mask ? PF_QSA_V_OFF : 4194304u;
+        uint32_t blk0 = kv_first >> 6;
         uint32_t blk1 = (uint32_t)((base_pos + B + 63) >> 6);
         uint32_t kv_fl_off = blk0 * 65536u;
         uint32_t kv_fl_sz  = (blk1 - blk0) * 65536u;
@@ -6034,7 +6147,10 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
         cmd.fa.o_off    = 0u;
         cmd.fa.flags    = Q4_FA_F_O_FP16 | Q4_FA_F_NO_O_FLUSH;
 
-        struct q4_dq_buffer txb[3];
+        const int check_mask = use_hmx_mask && g_pf_qsa_hmx == 2 &&
+            (base_pos == 2048 || base_pos + B == (int)Q4_FA_QSA_MAX_KV);
+        struct q4_dq_buffer txb[4];
+        uint32_t n_tx = 3;
         txb[0] = (struct q4_dq_buffer){ (uint32_t)m->experts.miss_fd,
                                         gate_off + (uint32_t)B * Q4_FA_HQ * Q4_FA_HD * sizeof(uint16_t), q_off,
                                         Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
@@ -6042,7 +6158,15 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
                                         Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
         txb[2] = (struct q4_dq_buffer){ (uint32_t)m->experts.miss_fd, kv_fl_sz, v_off + kv_fl_off,
                                         Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
-        q4_npu_resp_t r = npu_dq_call(&m->npu, &cmd, txb, 3);
+        if (use_hmx_mask) {
+            cmd.fa.flags |= Q4_FA_F_QSA_MASK;
+            if (check_mask) cmd.fa.flags &= ~Q4_FA_F_NO_O_FLUSH;
+            cmd.fa.mask_off = PF_QSA_MASK_OFF;
+            txb[n_tx++] = (struct q4_dq_buffer){ (uint32_t)m->experts.miss_fd,
+                (blk1 * (uint32_t)B * 2u + 127u) & ~127u, cmd.fa.mask_off,
+                Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+        }
+        q4_npu_resp_t r = npu_dq_call(&m->npu, &cmd, txb, n_tx);
         hmx_fp16_require(r, "FlashAttention");
         g_hmx_dsp_us += r.dsp_us;
         if (r.reserved) {
@@ -6052,7 +6176,23 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
         }
         g_npu_gl_calls++;
         g_npu_gl_dsp_s += (double)r.dsp_us * 1e-6;
+        if (check_mask) {
+            fa_batch_ctx_t ref = { &m->state, fi, base_pos, B, q_all, gate_all, sel_blocks_all, o_in_all };
+            cpu_pool_run(&m->pool, fa_batch_worker, &ref);
+            const uint16_t *got = (const uint16_t *)m->npu.io_buf;
+            double e2 = 0.0, r2 = 0.0;
+            for (size_t i = 0; i < (size_t)B * Q4_FA_HQ * Q4_FA_HD; i++) {
+                float a = o_in_all[i], b;
+                hmx_f16_to_f32_buf(got + i, &b, 1);
+                e2 += (double)(a - b) * (a - b);
+                r2 += (double)a * a;
+            }
+            fprintf(stderr, "[QSA CHECK] layer=%d base=%d B=%d rel_l2=%.5f hmx_us=%u\n",
+                    l, base_pos, B, sqrt(e2 / (r2 + 1e-20)), r.reserved);
+        }
+        g_hmx_fa_layer = l;
         g_hmx_fa_len = base_pos + B;
+        g_hmx_fa_sparse = use_hmx_mask;
         fa_o_on_dsp = 1;
     } else
 #endif

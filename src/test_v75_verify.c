@@ -1060,62 +1060,78 @@ int main(void) {
                 const int st[4] = { 0, 31, 64, 127 };
                 float *fa_ref = (float *)malloc(16u * 256u * sizeof(float));
                 float *fa_got = (float *)malloc(16u * 256u * sizeof(float));
-                for (int hi = 0; hi < 4; hi++) {
-                    int h = sh[hi], kv = h >> 3;
-                    for (int ti = 0; ti < 4; ti++) {
-                        int t = st[ti], qpos = base_p + t;
-                        float qf[256], sc[1024], mx = -1e30f;
-                        for (int d = 0; d < 256; d++) qf[d] = (float)Q_h[((size_t)h * B_fa + t) * 256u + d] * 0.0625f;
-                        for (int k = 0; k <= qpos; k++) {
-                            int blk = k >> 6, lk = k & 63;
-                            const __fp16 *kp = K_h + (((size_t)blk * 2u + (size_t)kv) * 64u + (size_t)lk) * 256u;
-                            float s = 0.0f;
-                            for (int d = 0; d < 256; d++) s += qf[d] * (float)kp[d];
-                            sc[k] = s; if (s > mx) mx = s;
-                        }
-                        float lsum = 0.0f, acc[256] = {0};
-                        for (int k = 0; k <= qpos; k++) {
-                            float p = expf(sc[k] - mx);
-                            lsum += p;
-                            int blk = k >> 6, lk = k & 63;
-                            const __fp16 *vp = V_h + (((size_t)blk * 2u + (size_t)kv) * 64u + (size_t)lk) * 256u;
-                            for (int d = 0; d < 256; d++) acc[d] += p * (float)vp[d];
-                        }
-                        float *ro = fa_ref + ((size_t)hi * 4u + (size_t)ti) * 256u;
-                        for (int d = 0; d < 256; d++) {
-                            float g = (float)G_h[((size_t)h * B_fa + t) * 256u + d];
-                            ro[d] = (acc[d] / lsum) * sigmoid_f(g);
-                        }
+                uint16_t *mask = (uint16_t *)(wbuf + tot_fl);
+                for (int blk = 0; blk < kv_len / 64; blk++) {
+                    for (int t = 0; t < B_fa; t++) {
+                        mask[blk * B_fa + t] = (blk % 5 == t % 5 || (blk == 0 && t % 2 == 0))
+                            ? 0u : (t % 2 ? 0x5a5au : 0xa5a5u);
                     }
                 }
-
-                struct q4_dq_buffer flfa = { (uint32_t)wfd, tot_fl, 0,
-                                             Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
-                memset(&cmd, 0, sizeof(cmd));
-                cmd.fa.op       = Q4_OP_HMX_FA;
-                cmd.fa.batch    = (uint32_t)B_fa;
-                cmd.fa.base_pos = (uint32_t)base_p;
-                cmd.fa.kv_len   = (uint32_t)kv_len;
-                cmd.fa.base_va  = wva;
-                cmd.fa.q_off    = q_off;
-                cmd.fa.gate_off = gate_off;
-                cmd.fa.k_off    = k_off;
-                cmd.fa.v_off    = v_off;
-                cmd.fa.o_off    = 0u;
-                cmd.fa.flags    = 0u; /* FP32 output */
-                resp = dq_call_bufs(q, &cmd, &flfa, 1);
-                printf("  [FP16-HMX FlashAttn B=128 kv=1024] status=%d dsp_us=%u hmx_us=%u\n",
-                       resp.status, resp.dsp_us, resp.reserved);
-                if (resp.status != 0) g_failures++;
-
-                const float *og = (const float *)io_buf;
-                for (int hi = 0; hi < 4; hi++) {
-                    for (int ti = 0; ti < 4; ti++) {
-                        memcpy(fa_got + ((size_t)hi * 4u + (size_t)ti) * 256u,
-                               og + (size_t)st[ti] * 4096u + (size_t)sh[hi] * 256u, 256u * sizeof(float));
+                for (int masked = 0; masked <= 1; masked++) {
+                    for (int hi = 0; hi < 4; hi++) {
+                        int h = sh[hi], kv = h >> 3;
+                        for (int ti = 0; ti < 4; ti++) {
+                            int t = st[ti], qpos = base_p + t;
+                            float qf[256], sc[1024], mx = -1e30f;
+                            for (int d = 0; d < 256; d++) qf[d] = (float)Q_h[((size_t)h * B_fa + t) * 256u + d] * 0.0625f;
+                            for (int k = 0; k <= qpos; k++) {
+                                int blk = k >> 6, lk = k & 63;
+                                if (masked && !(mask[blk * B_fa + t] & (1u << (lk / 4)))) {
+                                    sc[k] = -INFINITY;
+                                    continue;
+                                }
+                                const __fp16 *kp = K_h + (((size_t)blk * 2u + (size_t)kv) * 64u + (size_t)lk) * 256u;
+                                float s = 0.0f;
+                                for (int d = 0; d < 256; d++) s += qf[d] * (float)kp[d];
+                                sc[k] = s; if (s > mx) mx = s;
+                            }
+                            float lsum = 0.0f, acc[256] = {0};
+                            for (int k = 0; k <= qpos; k++) {
+                                float p = expf(sc[k] - mx);
+                                lsum += p;
+                                int blk = k >> 6, lk = k & 63;
+                                const __fp16 *vp = V_h + (((size_t)blk * 2u + (size_t)kv) * 64u + (size_t)lk) * 256u;
+                                for (int d = 0; d < 256; d++) acc[d] += p * (float)vp[d];
+                            }
+                            float *ro = fa_ref + ((size_t)hi * 4u + (size_t)ti) * 256u;
+                            for (int d = 0; d < 256; d++) {
+                                float g = (float)G_h[((size_t)h * B_fa + t) * 256u + d];
+                                ro[d] = (acc[d] / lsum) * sigmoid_f(g);
+                            }
+                        }
                     }
+
+                    struct q4_dq_buffer flfa = { (uint32_t)wfd, tot_fl, 0,
+                                                 Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+                    memset(&cmd, 0, sizeof(cmd));
+                    cmd.fa.op       = Q4_OP_HMX_FA;
+                    cmd.fa.batch    = (uint32_t)B_fa;
+                    cmd.fa.base_pos = (uint32_t)base_p;
+                    cmd.fa.kv_len   = (uint32_t)kv_len;
+                    cmd.fa.base_va  = wva;
+                    cmd.fa.q_off    = q_off;
+                    cmd.fa.gate_off = gate_off;
+                    cmd.fa.k_off    = k_off;
+                    cmd.fa.v_off    = v_off;
+                    cmd.fa.o_off    = 0u;
+                    cmd.fa.flags    = masked ? Q4_FA_F_QSA_MASK : 0u;
+                    cmd.fa.mask_off = tot_fl;
+                    if (masked) flfa.size += (uint32_t)(kv_len / 64 * B_fa * sizeof(*mask));
+                    resp = dq_call_bufs(q, &cmd, &flfa, 1);
+                    printf("  [FP16-HMX FlashAttn B=128 kv=1024 mask=%d] status=%d dsp_us=%u hmx_us=%u\n",
+                           masked, resp.status, resp.dsp_us, resp.reserved);
+                    if (resp.status != 0) g_failures++;
+
+                    const float *og = (const float *)io_buf;
+                    for (int hi = 0; hi < 4; hi++) {
+                        for (int ti = 0; ti < 4; ti++) {
+                            memcpy(fa_got + ((size_t)hi * 4u + (size_t)ti) * 256u,
+                                   og + (size_t)st[ti] * 4096u + (size_t)sh[hi] * 256u, 256u * sizeof(float));
+                        }
+                    }
+                    check_rel(masked ? "HMX-FP16 masked FlashAttn" : "HMX-FP16 FlashAttn B=128 kv=1024",
+                              fa_ref, fa_got, 16 * 256, 1.5f);
                 }
-                check_rel("HMX-FP16 FlashAttn B=128 kv=1024", fa_ref, fa_got, 16 * 256, 1.5f);
                 free(fa_ref); free(fa_got);
             }
 
