@@ -99,6 +99,7 @@ static void q4_mtp_free(q4_mtp_t *mtp) {
     free(mtp->scr_buf);
     if (mtp->experts.fd_direct >= 0) close(mtp->experts.fd_direct);
     if (mtp->experts.fd_normal >= 0) close(mtp->experts.fd_normal);
+    expert_cache_shrink_tier2(&mtp->experts, 0);
     free(mtp->experts.cpu_pool);
     free(mtp->experts.slots);
     free(mtp->experts.slot_key);
@@ -107,7 +108,6 @@ static void q4_mtp_free(q4_mtp_t *mtp) {
     free(mtp->experts.key_to_slot);
     free(mtp->experts.key_freq);
     free(mtp->experts.key_hits);
-    for (int c = 0; c < mtp->experts.n_t2_chunks; c++) free(mtp->experts.t2_chunks[c]);
     free(mtp->experts.miss_buf);
     if (mtp->dense.base && mtp->dense.base != MAP_FAILED) munmap(mtp->dense.base, mtp->dense.file_size);
     if (mtp->dense.fd >= 0) close(mtp->dense.fd);

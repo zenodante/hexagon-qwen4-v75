@@ -1569,20 +1569,24 @@ static void expert_cache_attach_tier2(expert_cache_t *ec, int max_t2_mb, int min
         long cur_avail = get_mem_avail_mb();
         long eff_avail = (init_avail - added_mb < cur_avail) ? (init_avail - added_mb) : cur_avail;
         if (eff_avail < (long)(min_avail_mb + 64)) break;
-        uint8_t *blk = NULL;
-        if (posix_memalign((void **)&blk, 4096, chunk_sz) != 0 || !blk) break;
         int ci = ec->n_t2_chunks++;
-        ec->t2_chunks[ci] = blk;
-        ec->t2_chunk_slots[ci] = per_chunk;
+        ec->t2_chunks[ci] = NULL;
+        int got = 0;
         for (int s = 0; s < per_chunk; s++) {
+            uint8_t *slot_buf = NULL;
+            if (posix_memalign((void **)&slot_buf, 4096, Q4_EXPERT_STRIDE) != 0 || !slot_buf) break;
             int idx = ec->n_slots++;
-            ec->slots[idx] = (slot_loc_t){ blk + (size_t)s * Q4_EXPERT_STRIDE, 0u, -1, 0u };
+            ec->slots[idx] = (slot_loc_t){ slot_buf, 0u, -1, 0u };
             ec->slot_key[idx] = -1;
             ec->slot_lru[idx] = 0;
             if (ec->slot_dirty) ec->slot_dirty[idx] = 0;
+            got++;
         }
-        added_mb += 64;
-        added_slots += per_chunk;
+        if (got == 0) { ec->n_t2_chunks--; break; }
+        ec->t2_chunk_slots[ci] = got;
+        added_mb += (int)(((size_t)got * Q4_EXPERT_STRIDE) / (1024ULL * 1024ULL));
+        added_slots += got;
+        if (got < per_chunk) break;
     }
     if (added_slots > 0) {
         HEXA_LOG("[NPU-MOE-TIER2] Attached %d Host-RAM slots (%d MB, %d chunks) -> total %d RAM slots | MemAvail=%ld MB (est_full=%ld MB)",
@@ -1604,6 +1608,7 @@ static void expert_cache_shrink_tier2(expert_cache_t *ec, int keep_chunks) {
             if (k >= 0 && ec->key_to_slot[k] == s) ec->key_to_slot[k] = -1;
             ec->slot_key[s] = -1;
             ec->slot_lru[s] = 0;
+            if (!ec->t2_chunks[ci]) { free(ec->slots[s].host); ec->slots[s].host = NULL; }
         }
         ec->n_slots = start;
         free(ec->t2_chunks[ci]);

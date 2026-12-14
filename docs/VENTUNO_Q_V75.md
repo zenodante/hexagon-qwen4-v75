@@ -341,6 +341,29 @@ Interleaved on-board A/B results (`Dual-BF16`, `T1=1208`, `T2=2368`, `--spec-p 2
 | Stock `zh` / `en` (`k=8, --prewarm`) | `9.38–9.69 tok/s` | **`10.29 / 10.22 tok/s`** | — | **`+6% to +10%`** | Stock `k=8` breaks **10 tok/s** |
 | 2K Prefill (`k=4+Eq.4`, SDOT + DSP `l2fetch`) | `28.15 tok/s` | **`36.25 tok/s`** (`56.50 s`) | — | **`+28.8%`** | `Gen IDs = [11751,13,561,6511]` bit-exact |
 
+#### Zero-Copy `spec_hit -> Tier-2` Swap, Tier-1 Admission Hysteresis & Cancellable Speculative Prefetch (`xp_wait` `-85% to -95%`)
+
+Profiling the `+3.3 ms/tok` `hc` overhead observed when `--spec-p > 0` revealed that `x_proxy_prefetch_start()` was stalling **`4.6–11.3 ms/tok`** inside `io_pool_wait_copy()`, waiting for the previous layer's Phase-2 Tier-1/Tier-2 `memcpy` on the 4 Cortex-A55 cores (`3.9–8.7 GB` copied in a single 96-token decode!). Single-variable A/B testing on the physical board ruled out four tempting dead-ends before isolating the root cause:
+- **Ruled out (measured net slower on v75)**:
+  - **P4 (`Q4_OP_OUT_RES_HC_BATCH`)**: Transfers 38% more FastRPC DMA bytes (`264 KB` vs `192 KB`, including `H_in` + `H_out` writeback), slowing decode (`11.90 → 11.63 tok/s` zh, `10.29 → 10.00 tok/s` json) and introducing 1-ULP DSP RMSNorm token drift.
+  - **Parallel `hc_rmsnorm` on `m->pool`**: 4-core barrier overhead (`0.80 ms/tok`) exceeded single-threaded NEON `rmsnorm_0centered` (`0.41 ms/tok`).
+  - **Separate `g_copy_pool` running concurrently with `g_io_pool` on A55**: Saturated the 4 little cores and LPDDR5 bus, raising `moe_io` (`+5.6 to +7.2 ms`) more than `hc` saved (`-4.8 ms`).
+  - **Direct `O_DIRECT` into Tier-1 `rpcmem`**: Linux 6.8 `fastrpc` dma-buf rejected `O_DIRECT` and fell back to buffered `fd_normal`.
+- **Shipped (100% lossless, zero math approximation, 12/12 A/B wins)**:
+  1. **O(1) zero-copy `spec_hit -> Tier-2` pointer swap**: Allocates each Tier-2 slot individually (`posix_memalign(4096, Q4_EXPERT_STRIDE)`) and swaps `ec->slots[victim].host <-> g_spec_buf[s]` right after `io_pool_wait()`, eliminating `100%` of `spec_hit -> Tier-2` `1.77 MB` copies (`500–2,500` copies/run).
+  2. **Tier-1 admission hysteresis (`Q4_T1_ADMIT_HYST = 3`) & demotion threshold (`Q4_T1_DEMOTE_MIN = 3`)**: Requires `cf >= vf1 + 3` before evicting an occupied Tier-1 slot (empty slots still fill immediately) and skips the `1.77 MB` T1→T2 demotion copy for cold/untouched (`old_f < 3`) victims, eliminating ~74% of A55 `memcpy` thrashing while **improving** overall cache hit rate.
+  3. **Cancellable `spec_io` on 0-miss warm layers**: Sets `g_spec_io.cancel = 1` immediately when a layer has 0 misses so `spec_pure_io_worker` aborts remaining unused NVMe chunks.
+
+Physical VENTUNO Q A/B results (`Dual-BF16`, `T1=1169` at `--cache-mb 2040 --t2-mb 2560`, `--mtp 2`, 128 tok, `test_v75_verify` `failures=0`):
+
+| Workload / Mode | Before (P1–P3 Base) | **After (Zero-Copy + `HYST=3`)** | Speedup | `xp_wait` / Cache Hit |
+| --- | ---: | ---: | ---: | --- |
+| Fast Cold-Start 4-Task Mean (`json/c/en/zh`) | `12.68 tok/s` (`13.03/13.24/12.42/12.02`) | **`13.54 tok/s`** (`13.51/14.41/13.43/12.81`) | **`+6.8%`** | `3.10 → 0.48 ms/tok` (`-84.5%`) |
+| Fast `--prewarm` 4-Task Mean (`json/c/en/zh`) | `12.16 tok/s` (`12.32/13.49/11.70/11.11`) | **`13.42 tok/s`** (`13.90/14.74/12.55/12.49`) | **`+10.4%`** | `5.54 → 0.50 ms/tok` (`-91.0%`) |
+| Turbo `json` / `zh` (`--prewarm --router-bias 0.15`) | `12.49 / 11.51 tok/s` | **`14.79 / 13.58 tok/s`** | **`+17.5% / +16.6%`** | `6.13→0.54` / `4.58→0.36 ms`, `92.6%` hit |
+| Stock `k=8` `en` / `zh` (`--prewarm`) | `8.97 / 9.31 tok/s` | **`10.07 / 10.59 tok/s`** | **`+12.0% / +13.7%`** | `10.3→2.1` / `8.9→1.6 ms`, `verify -13.8%` |
+| 2K Prefill (`k=4+Eq.4`, SDOT + DSP `l2fetch`) | `36.25 tok/s` (`56.50 s`) | **`36.40 tok/s`** (`56.26 s`) | **`+0.4%`** | `Gen IDs = [11751,13,561,6511]` bit-exact |
+
 To check the ARM kernels and I/O with the same toolchain as the engine, compile the following from the repository root inside the build container and run the resulting binary on the board with cores 0–7 available.
 
 ```bash

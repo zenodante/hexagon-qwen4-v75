@@ -504,6 +504,7 @@ static void q4_model_free(q4_model_t *m) {
     /* Free expert cache */
     if (m->experts.fd_direct >= 0) close(m->experts.fd_direct);
     if (m->experts.fd_normal >= 0) close(m->experts.fd_normal);
+    expert_cache_shrink_tier2(&m->experts, 0);
     free(m->experts.cpu_pool);
     free(m->experts.slots);
     free(m->experts.slot_key);
@@ -512,7 +513,6 @@ static void q4_model_free(q4_model_t *m) {
     free(m->experts.key_to_slot);
     free(m->experts.key_freq);
     free(m->experts.key_hits);
-    for (int c = 0; c < m->experts.n_t2_chunks; c++) free(m->experts.t2_chunks[c]);
     if (!m->experts.npu_backed) free(m->experts.miss_buf);
     for (int b = 0; b < 8; b++) free(m->experts.direct_bounce[b]);
 
