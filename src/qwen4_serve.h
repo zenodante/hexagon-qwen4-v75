@@ -422,6 +422,8 @@ static int srv_state_load_file(q4_model_t *m, q4_mtp_t *mtp, const char *path) {
             mtp->has_seed    = hdr.mtp_has_seed;
             mtp->seed_tok    = hdr.mtp_seed_tok;
             mtp->seed_margin = hdr.mtp_seed_margin;
+            mtp->sam_pending = 0;
+            if (mtp->sam.enabled) q4_sam_reset_state(&mtp->sam);
         }
     }
     close(fd);
@@ -1662,78 +1664,128 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                 has_seed_q = 1;
             }
 
-            /* F1a Lossless Dynamic K=0 / K=1 / K=2 / K=3 Speculative Decoding (B=1..4; greedy & Leviathan rejection!) */
+            /* F1a Lossless Dynamic K=0 / K=1 / K=2 / K=3 Speculative Decoding (B=1..4; SAM + MTP; greedy & Leviathan rejection!) */
             while (!stop_gen && generated < max_tokens) {
                 if (atomic_load(&g_srv.abort_gen) || m->state.pos + 6 >= m->state.max_seq) break;
 
-                /* K=0 gate: skip verify when drafter margin is below effective threshold */
-                if (eff_margin > 0.0f && g_srv.mtp.seed_margin < eff_margin) {
-                    q4_forward_token_h(m, tok, g_srv.logits, g_srv.verify_H, 0);
-                    int32_t next_t = srv_sample_token_m(m, 0, g_srv.logits, temp, recent, n_recent);
-                    SRV_EMIT_TOKEN(next_t);
-                    tok = next_t;
-                    float x_seed[Q4_D];
-                    mtp_forward_tokens(m, &g_srv.mtp, &next_t, g_srv.verify_H, 1, x_seed, g_srv.mtp.seed_H);
-                    if (!stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)) {
-                        if (use_rej) {
-                            q4_top_ent_t dt0[Q4_LM_TOPK];
-                            mtp_draft_top48(m, &g_srv.mtp, x_seed, g_srv.logits, dt0);
-                            srv_build_dist_top48(dt0, temp, recent, n_recent, &seed_q);
-                            g_srv.mtp.seed_tok    = srv_dist_sample(&seed_q);
-                            g_srv.mtp.seed_margin = dt0[0].val - dt0[1].val;
-                            has_seed_q = 1;
-                        } else {
-                            mtp_draft_argmax(m, &g_srv.mtp, x_seed, g_srv.logits, &g_srv.mtp.seed_tok, &g_srv.mtp.seed_margin);
-                        }
-                        g_srv.mtp.has_seed = 1;
-                    }
-                    g_srv.mtp.skipped_rounds++;
-                    continue;
-                }
-
                 int32_t drafts[Q4_MTP_MAX_SNAPS];
                 srv_dist_t draft_q[Q4_MTP_MAX_SNAPS];
-                drafts[0] = g_srv.mtp.seed_tok;
-                if (use_rej && has_seed_q) draft_q[0] = seed_q;
-                int K = 1;
-                g_srv.mtp.round_appended = 0;
+                int K = 0;
+                int used_sam = 0;
 
-                int eff_max_k = max_k;
-                if (eff_max_k >= 2 && eff_k2_m1 > 0.0f && g_srv.mtp.seed_margin < eff_k2_m1) eff_max_k = 1;
-                else if (eff_max_k >= 3 && eff_k3_m1 > 0.0f && g_srv.mtp.seed_margin < eff_k3_m1) eff_max_k = 2;
+                if (g_srv.mtp.sam.enabled && g_srv.mtp.sam_pending > 0 && generated + 1 < max_tokens) {
+                    int use_k = g_srv.mtp.sam_pending;
+                    if (use_k > g_srv.mtp.snaps.n_snaps) use_k = g_srv.mtp.snaps.n_snaps;
+                    int rem_d = max_tokens - generated - 1;
+                    if (use_k > rem_d) use_k = rem_d;
+                    if (use_k > 0) {
+                        for (int i = 0; i < use_k; i++) {
+                            drafts[i] = g_srv.mtp.sam_drafts[i];
+                            if (use_rej) {
+                                draft_q[i].n = 1;
+                                draft_q[i].ids[0] = drafts[i];
+                                draft_q[i].probs[0] = 1.0f;
+                            }
+                        }
+                        K = use_k;
+                        used_sam = 1;
+                        g_srv.mtp.sam_pending = 0;
+                        g_srv.mtp.has_seed = 0;
+                        g_srv.mtp.round_appended = 0;
+                    }
+                }
 
-                float h_prev[Q4_CD];
-                memcpy(h_prev, g_srv.mtp.seed_H, sizeof(h_prev));
-                while (K < eff_max_k &&
-                       drafts[K - 1] != Q4_TOK_EOS && drafts[K - 1] != Q4_TOK_IM_END &&
-                       drafts[K - 1] != Q4_TOK_THINK_E && drafts[K - 1] != Q4_TOK_TOOL_CALL_E &&
-                       generated + K + 1 < max_tokens) {
-                    float x_dk[Q4_D], h_dk[Q4_CD];
-                    mtp_forward_tokens(m, &g_srv.mtp, &drafts[K - 1], h_prev, 1, x_dk, h_dk);
-                    g_srv.mtp.round_appended++;
-                    float mk = 0.0f;
-                    int32_t dk = 0;
-                    if (use_rej) {
-                        q4_top_ent_t dtk[Q4_LM_TOPK];
-                        mtp_draft_top48(m, &g_srv.mtp, x_dk, g_srv.logits, dtk);
-                        srv_build_dist_top48(dtk, temp, recent, n_recent, &draft_q[K]);
-                        dk = srv_dist_sample(&draft_q[K]);
-                        mk = dtk[0].val - dtk[1].val;
-                    } else {
-                        mtp_draft_argmax(m, &g_srv.mtp, x_dk, g_srv.logits, &dk, &mk);
+                if (!used_sam) {
+                    /* K=0 gate: skip verify when drafter margin is below effective threshold (or no seed) */
+                    if (!g_srv.mtp.has_seed || (eff_margin > 0.0f && g_srv.mtp.seed_margin < eff_margin)) {
+                        q4_forward_token_h(m, tok, g_srv.logits, g_srv.verify_H, 0);
+                        int32_t next_t = srv_sample_token_m(m, 0, g_srv.logits, temp, recent, n_recent);
+                        SRV_EMIT_TOKEN(next_t);
+                        tok = next_t;
+                        int n_next_sam = 0;
+                        if (g_srv.mtp.sam.enabled) {
+                            q4_sam_push(&g_srv.mtp.sam, next_t);
+                            if (g_srv.mtp.sam.streak >= 1 && !stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)) {
+                                n_next_sam = q4_sam_draft(&g_srv.mtp.sam, g_srv.mtp.sam_drafts, g_srv.mtp.snaps.n_snaps);
+                            }
+                        }
+                        if (n_next_sam > 0) {
+                            mtp_forward_tokens(m, &g_srv.mtp, &next_t, g_srv.verify_H, 1, NULL, NULL);
+                            g_srv.mtp.sam_pending = n_next_sam;
+                            g_srv.mtp.has_seed = 0;
+                            has_seed_q = 0;
+                        } else {
+                            float x_seed[Q4_D];
+                            mtp_forward_tokens(m, &g_srv.mtp, &next_t, g_srv.verify_H, 1, x_seed, g_srv.mtp.seed_H);
+                            g_srv.mtp.sam_pending = 0;
+                            if (!stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)) {
+                                if (use_rej) {
+                                    q4_top_ent_t dt0[Q4_LM_TOPK];
+                                    mtp_draft_top48(m, &g_srv.mtp, x_seed, g_srv.logits, dt0);
+                                    srv_build_dist_top48(dt0, temp, recent, n_recent, &seed_q);
+                                    g_srv.mtp.seed_tok    = srv_dist_sample(&seed_q);
+                                    g_srv.mtp.seed_margin = dt0[0].val - dt0[1].val;
+                                    has_seed_q = 1;
+                                } else {
+                                    mtp_draft_argmax(m, &g_srv.mtp, x_seed, g_srv.logits, &g_srv.mtp.seed_tok, &g_srv.mtp.seed_margin);
+                                }
+                                g_srv.mtp.has_seed = 1;
+                                if (g_srv.mtp.sam.enabled) {
+                                    int32_t cd[Q4_MTP_MAX_SNAPS];
+                                    int nc = q4_sam_draft(&g_srv.mtp.sam, cd, g_srv.mtp.snaps.n_snaps);
+                                    if (nc >= 2 && cd[0] == g_srv.mtp.seed_tok) {
+                                        for (int i = 0; i < nc; i++) g_srv.mtp.sam_drafts[i] = cd[i];
+                                        g_srv.mtp.sam_pending = nc;
+                                    }
+                                }
+                            }
+                        }
+                        g_srv.mtp.skipped_rounds++;
+                        continue;
                     }
-                    float gate = (K == 1) ? eff_k2_m2 : eff_k3_m3;
-                    if (gate > 0.0f && mk < gate) {
-                        g_srv.mtp.pos--;
-                        int rel_end = g_srv.mtp.pos - g_srv.mtp.kv_base;
-                        if (rel_end < 0) rel_end = 0;
-                        if (g_srv.mtp.kv_len < Q4_MTP_RING_CAP) g_srv.mtp.kv_len = rel_end;
-                        g_srv.mtp.round_appended--;
-                        break;
+
+                    drafts[0] = g_srv.mtp.seed_tok;
+                    if (use_rej && has_seed_q) draft_q[0] = seed_q;
+                    K = 1;
+                    g_srv.mtp.round_appended = 0;
+
+                    int eff_max_k = max_k;
+                    if (eff_max_k >= 2 && eff_k2_m1 > 0.0f && g_srv.mtp.seed_margin < eff_k2_m1) eff_max_k = 1;
+                    else if (eff_max_k >= 3 && eff_k3_m1 > 0.0f && g_srv.mtp.seed_margin < eff_k3_m1) eff_max_k = 2;
+
+                    float h_prev[Q4_CD];
+                    memcpy(h_prev, g_srv.mtp.seed_H, sizeof(h_prev));
+                    while (K < eff_max_k &&
+                           drafts[K - 1] != Q4_TOK_EOS && drafts[K - 1] != Q4_TOK_IM_END &&
+                           drafts[K - 1] != Q4_TOK_THINK_E && drafts[K - 1] != Q4_TOK_TOOL_CALL_E &&
+                           generated + K + 1 < max_tokens) {
+                        float x_dk[Q4_D], h_dk[Q4_CD];
+                        mtp_forward_tokens(m, &g_srv.mtp, &drafts[K - 1], h_prev, 1, x_dk, h_dk);
+                        g_srv.mtp.round_appended++;
+                        float mk = 0.0f;
+                        int32_t dk = 0;
+                        if (use_rej) {
+                            q4_top_ent_t dtk[Q4_LM_TOPK];
+                            mtp_draft_top48(m, &g_srv.mtp, x_dk, g_srv.logits, dtk);
+                            srv_build_dist_top48(dtk, temp, recent, n_recent, &draft_q[K]);
+                            dk = srv_dist_sample(&draft_q[K]);
+                            mk = dtk[0].val - dtk[1].val;
+                        } else {
+                            mtp_draft_argmax(m, &g_srv.mtp, x_dk, g_srv.logits, &dk, &mk);
+                        }
+                        float gate = (K == 1) ? eff_k2_m2 : eff_k3_m3;
+                        if (gate > 0.0f && mk < gate) {
+                            g_srv.mtp.pos--;
+                            int rel_end = g_srv.mtp.pos - g_srv.mtp.kv_base;
+                            if (rel_end < 0) rel_end = 0;
+                            if (g_srv.mtp.kv_len < Q4_MTP_RING_CAP) g_srv.mtp.kv_len = rel_end;
+                            g_srv.mtp.round_appended--;
+                            break;
+                        }
+                        drafts[K++] = dk;
+                        memcpy(h_prev, h_dk, sizeof(h_prev));
+                        if (K == 2 && eff_max_k >= 3 && eff_k3_m3 > 0.0f && mk < eff_k3_m3) break;
                     }
-                    drafts[K++] = dk;
-                    memcpy(h_prev, h_dk, sizeof(h_prev));
-                    if (K == 2 && eff_max_k >= 3 && eff_k3_m3 > 0.0f && mk < eff_k3_m3) break;
                 }
 
                 int32_t vtoks[Q4_MTP_MAX_SNAPS + 1];
@@ -1771,6 +1823,11 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                         if (stop_gen || generated >= max_tokens) {
                             /* Rollback main model to start_pos + k + 1 (before EOS/IM_END or past max_tokens) and align MTP */
                             q4_mtp_restore_snap(&m->state, m->layers, &m->pool, &g_srv.mtp.snaps, k, start_pos + k + 1);
+                            if (g_srv.mtp.sam.enabled) {
+                                if (used_sam) q4_sam_feedback(&g_srv.mtp.sam, K, accepted);
+                                q4_sam_push_batch(&g_srv.mtp.sam, drafts, k + 1);
+                                g_srv.mtp.sam_pending = 0;
+                            }
                             int keep_app = (k < g_srv.mtp.round_appended) ? k : g_srv.mtp.round_appended;
                             int trim = g_srv.mtp.round_appended - keep_app;
                             if (trim > 0) {
@@ -1811,7 +1868,17 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                 q4_loop_commit_batch_stats(&m->loop, accepted + 1);
                 tok = bonus_tok;
 
-                /* Sync MTP cache cleanly with accepted + bonus_tok and generate next round's seed_tok */
+                int n_next_sam = 0;
+                if (g_srv.mtp.sam.enabled) {
+                    if (used_sam) q4_sam_feedback(&g_srv.mtp.sam, K, accepted);
+                    if (accepted > 0) q4_sam_push_batch(&g_srv.mtp.sam, drafts, accepted);
+                    q4_sam_push(&g_srv.mtp.sam, bonus_tok);
+                    if (g_srv.mtp.sam.streak >= 1 && !stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)) {
+                        n_next_sam = q4_sam_draft(&g_srv.mtp.sam, g_srv.mtp.sam_drafts, g_srv.mtp.snaps.n_snaps);
+                    }
+                }
+
+                /* Sync MTP cache cleanly with accepted + bonus_tok and generate next round's seed_tok (or skip if hot SAM!) */
                 int keep_app = (accepted < g_srv.mtp.round_appended) ? accepted : g_srv.mtp.round_appended;
                 int trim = g_srv.mtp.round_appended - keep_app;
                 if (trim > 0) {
@@ -1832,21 +1899,38 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                 memcpy(sync_H + (size_t)n_sync * Q4_CD, g_srv.verify_H + (size_t)accepted * Q4_CD, Q4_CD * sizeof(float));
                 n_sync++;
 
-                float x_seed[Q4_D];
-                mtp_forward_tokens(m, &g_srv.mtp, sync_toks, sync_H, n_sync, x_seed, g_srv.mtp.seed_H);
-                g_srv.mtp.round_appended = 0;
-                if (!stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)) {
-                    if (use_rej) {
-                        q4_top_ent_t dt0[Q4_LM_TOPK];
-                        mtp_draft_top48(m, &g_srv.mtp, x_seed, g_srv.logits, dt0);
-                        srv_build_dist_top48(dt0, temp, recent, n_recent, &seed_q);
-                        g_srv.mtp.seed_tok    = srv_dist_sample(&seed_q);
-                        g_srv.mtp.seed_margin = dt0[0].val - dt0[1].val;
-                        has_seed_q = 1;
-                    } else {
-                        mtp_draft_argmax(m, &g_srv.mtp, x_seed, g_srv.logits, &g_srv.mtp.seed_tok, &g_srv.mtp.seed_margin);
+                if (n_next_sam > 0) {
+                    mtp_forward_tokens(m, &g_srv.mtp, sync_toks, sync_H, n_sync, NULL, NULL);
+                    g_srv.mtp.round_appended = 0;
+                    g_srv.mtp.sam_pending = n_next_sam;
+                    g_srv.mtp.has_seed = 0;
+                    has_seed_q = 0;
+                } else {
+                    float x_seed[Q4_D];
+                    mtp_forward_tokens(m, &g_srv.mtp, sync_toks, sync_H, n_sync, x_seed, g_srv.mtp.seed_H);
+                    g_srv.mtp.round_appended = 0;
+                    g_srv.mtp.sam_pending = 0;
+                    if (!stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)) {
+                        if (use_rej) {
+                            q4_top_ent_t dt0[Q4_LM_TOPK];
+                            mtp_draft_top48(m, &g_srv.mtp, x_seed, g_srv.logits, dt0);
+                            srv_build_dist_top48(dt0, temp, recent, n_recent, &seed_q);
+                            g_srv.mtp.seed_tok    = srv_dist_sample(&seed_q);
+                            g_srv.mtp.seed_margin = dt0[0].val - dt0[1].val;
+                            has_seed_q = 1;
+                        } else {
+                            mtp_draft_argmax(m, &g_srv.mtp, x_seed, g_srv.logits, &g_srv.mtp.seed_tok, &g_srv.mtp.seed_margin);
+                        }
+                        g_srv.mtp.has_seed = 1;
+                        if (g_srv.mtp.sam.enabled) {
+                            int32_t cd[Q4_MTP_MAX_SNAPS];
+                            int nc = q4_sam_draft(&g_srv.mtp.sam, cd, g_srv.mtp.snaps.n_snaps);
+                            if (nc >= 2 && cd[0] == g_srv.mtp.seed_tok) {
+                                for (int i = 0; i < nc; i++) g_srv.mtp.sam_drafts[i] = cd[i];
+                                g_srv.mtp.sam_pending = nc;
+                            }
+                        }
                     }
-                    g_srv.mtp.has_seed = 1;
                 }
                 g_srv.mtp.rounds++;
                 g_srv.mtp.total_drafts += (uint64_t)K;
