@@ -205,7 +205,9 @@ python3 scripts/pack_loop_sidecar.py /path/to/loop_adapter_dir -o "$QWEN4_PACKED
 
 ### 3.4 Launch HTTP/SSE Server with Interactive TUI Launcher (`./qwen4-serve`)
 
-`build_ventuno_v75.sh` bundles [`scripts/qwen4_launcher.py`](../scripts/qwen4_launcher.py) directly into `build-ventuno-v75/qwen4-serve` (and `./qwen4-serve` at the repo root). It requires only Python 3 stdlib (zero third-party packages), auto-detects binaries, `libqwen4_skel.so`, and packed weights, and provides 6 hardware-verified presets:
+`build_ventuno_v75.sh` bundles [`scripts/qwen4_launcher.py`](../scripts/qwen4_launcher.py) and its download helpers into `build-ventuno-v75/`. Run `./qwen4-serve` to open the menu. Use **0** for downloads and **d** to select an existing packed directory or a destination on your NVMe drive. The launcher remembers the directory and refreshes available presets after a download. Missing or incomplete weights disable their presets. **v**, **t**, and **n** select vision, MTP, and table combinations. The base model download uses about 72 GB during packing and releases the source shards once the pack is installed. The Loop download uses NumPy to pack the sidecar.
+
+The presets include Fast, Turbo, Stock, two Loop modes, Q8 Precision, Low-RAM Compact, and text-only modes with and without MTP. The table records a subset of the board benchmarks.
 
 | Preset Key | Description | Key Configuration | Measured VENTUNO Q Performance |
 | --- | --- | --- | --- |
@@ -238,7 +240,7 @@ curl -N http://127.0.0.1:8765/v1/chat \
 
 #### VENTUNO Q default scheduling and decode results
 
-The default launcher command is `./qwen4-serve --preset fast`. The engine selects the split automatically for Linux NPU runs with four compute threads, including when `--threads` is omitted. The TUI **a** key toggles affinity. To let the OS schedule workers, pass `--no-pin`. The engine also respects a restricted CPU set or an explicit alternate thread count.
+For scripted launches, use `./qwen4-serve --preset fast`. The engine selects the split automatically for Linux NPU runs with four compute threads, including when `--threads` is omitted. The menu's **a** key toggles affinity. To let the OS schedule workers from the command line, pass `--no-pin`. The engine also respects a restricted CPU set or an explicit alternate thread count.
 
 The following results use the production build with the Chinese/English shortlist on 2026-12-13. Each sample starts a fresh process with the same packed oQ4e weights, `--top-k 4 --eq4 --mtp 2 --spec-p 2`, and a 120-token generation limit. Decode excludes load and prefill. The mean gives each prompt equal weight. The comparison column uses two runs of commit `a2dd347` with its original draft vocabulary.
 

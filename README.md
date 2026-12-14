@@ -58,7 +58,7 @@ All results were measured on physical **Arduino VENTUNO Q** (`QCS8275`, `4×A78C
 - **Zero-Copy `spec_hit -> Tier-2` Swap, Tier-1 Admission Hysteresis & Cancellable Prefetch** ([`src/qwen4_engine.c`](src/qwen4_engine.c), [`src/qwen4_batch.h`](src/qwen4_batch.h)): Allocates Tier-2 Host-RAM slots individually (4 KB-aligned) for O(1) pointer swapping on `spec_hit -> Tier-2`, enforces Tier-1 admission hysteresis (`cf >= vf1 + 3`) and demotion filtering (`old_f >= 3`), and cancels unused `spec_io` chunks immediately on 0-miss warm layers. Cuts Phase-2 A55 `memcpy` volume by `~74%` (`xp_wait` `4.6–11.3 ms → 0.3–1.6 ms/tok`), lifting Fast cold-start to **`13.54 tok/s`** (`+6.8%`), Fast `--prewarm` to **`13.42 tok/s`** (`+10.4%`, up to `15.00 tok/s` C code), Turbo zh to **`13.58 tok/s`** (`+16.6%`), and Stock `k=8` to **`10.07–10.59 tok/s`** (`+12.0–13.7%`) while increasing cache hit rate with zero math approximation.
 - **Persistent Hot-Expert Tier-1 Pre-Warm & Cache-Aware Router Bias** ([`src/qwen4_engine.c`](src/qwen4_engine.c), [`src/qwen4_batch.h`](src/qwen4_batch.h)): Persists cross-session expert hit counts to `qwen4_hot_experts.bin` (`40 KB`, `--save-hot`) and pre-warms all Tier-1 NPU `rpcmem` slots (`1,208` slots / `2.04 GB`) in `0.2–1.4 s` via 4-thread LBA-sorted reads (`--prewarm`, boosting unseen Turn-1 decode **`+9.4% to +11.7%`** and prefill **`+7.6% to +31.4%`**). Optional `--router-bias 0.15|0.30` biases RAM-resident expert selection while keeping routing weights unbiased, cutting NVMe `moe_io` by **`45–70%`** (up to `96.3%` hit rate and **`13.39 tok/s`** JSON / **`11.56 tok/s`** zh).
 - **Standard OpenAI-Compatible API (`GET /v1/models`, `POST /v1/chat/completions`)** ([`src/qwen4_openai.h`](src/qwen4_openai.h), [`src/qwen4_serve.h`](src/qwen4_serve.h)): Drop-in compatibility with OpenAI Python SDK, Open WebUI, Cline, Roo Code, Continue.dev, and LangChain. Supports streaming SSE & non-streaming JSON, **automatic multi-turn KV prefix cache reuse** (`prompt_tokens_details.cached_tokens`), OpenAI `tools[]` → `tool_calls` (`finish_reason: "tool_calls"`, supporting both JSON and Qwen4 native XML `<function=...>` formats) with `--auto-think-tools` + `reasoning_content`, and full MTP K=2 + Leviathan lossless rejection sampling.
-- **Interactive CLI Server Launcher (`./qwen4-serve`)** ([`scripts/qwen4_launcher.py`](scripts/qwen4_launcher.py), [`src/qwen4_serve.h`](src/qwen4_serve.h)): Zero-dependency pure-ASCII Python 3 TUI menu with 7 hardware-verified VENTUNO Q presets (`fast`, `turbo`, `stock`, `loop-auto`, `loop-3x`, `precision`, `compact`), auto-detection of binaries/weights/BF16 tables/hot-expert table, live hotkey tuning (port, LAN bind, 64K/128K KV, Q8/Q4 ViT, BF16 Embed/Engram `[n]`, MTP K `[t]`, router-bias `[r]`, prewarm `[w]`, preload, idle-unload), and clean `SIGINT` shutdown with hot-expert auto-save.
+- **Interactive CLI Server Launcher (`./qwen4-serve`)** ([`scripts/qwen4_launcher.py`](scripts/qwen4_launcher.py), [`src/qwen4_serve.h`](src/qwen4_serve.h)): Launch without arguments to download weights, choose a ready-to-run combination, or tune vision, tables, MTP and server settings. The menu shows which files are needed for unavailable presets.
 - **Lossless `SAM + Prompt-Lookup`, Persistent `.q4pc` KV Cache, `DFlash-2` & `MFlashKV-Edge`** ([`src/qwen4_sam.h`](src/qwen4_sam.h), [`src/qwen4_kvcache.h`](src/qwen4_kvcache.h), [`src/qwen4_dflash2.h`](src/qwen4_dflash2.h), [`src/qwen4_mflash_kv.h`](src/qwen4_mflash_kv.h)): Adds an online zero-weight Suffix Automaton + 64 KiB 4-way 3-gram Prompt-Lookup drafter (`code_edit` **`21.27 tok/s`**, `+22.3%`, 0-byte diff PASS), atomic NVMe `.q4pc` multi-prefix KV persistence (**`11.54×`** cold-restart TTFT speedup), active/idle `cpu_pool_t` spin-grace (`0%` idle CPU), an opt-in clean-room MIT `DFlash-2` parallel block-diffusion drafter (`--dflash2`, **`18.15 tok/s`** JSON / **`19.98 tok/s`** SAM+DF2), and a default-on `160 MiB` `QSA + MFlashKV-Edge` scan-resistant LRU-K 4 KiB block pool with QD=4 parallel `pread` (**`12.70 tok/s`** @ 16K `88.4%` hit, 0-byte diff PASS, freeing `~640 MiB` RAM at 128K).
 - **Runtime `k=4 + Eq. 4` Rescaling & Zero-`numpy` Packing**: Adds `--top-k <1..8> --eq4` (EMNLP 2026 *"Watch Your Norms"*), zero-dependency C packers ([`src/pack_engram_fast.c`](src/pack_engram_fast.c), [`src/pack_vision_fast.c`](src/pack_vision_fast.c)), pure-Python MTP shortlist packing, Docker cross-build ([`scripts/build_ventuno_v75.sh`](scripts/build_ventuno_v75.sh)), and hardware verification harness ([`src/test_v75_verify.c`](src/test_v75_verify.c)).
 
@@ -68,22 +68,21 @@ All results were measured on physical **Arduino VENTUNO Q** (`QCS8275`, `4×A78C
 ./scripts/build_ventuno_v75.sh
 # Copy build-ventuno-v75/* to ~/hexagon-qwen4/ on the board.
 
-# 2. On the board, set the path to an existing packed model and build the EN/ZH MTP shortlist.
+# 2. On the board, open the launcher.
 cd ~/hexagon-qwen4
-export QWEN4_PACKED_DIR=/path/to/qwen4-packed
-python3 ventuno_zh_shortlist.py "$QWEN4_PACKED_DIR"
+./qwen4-serve
+```
 
-# Optional (recommended, 0 MB extra RAM): stream lossless BF16 Embed (1.02 GB) & BF16 Engram (40.96 GB)
-python3 download_embed_bf16.py "$QWEN4_PACKED_DIR"
-python3 download_engram_bf16.py "$QWEN4_PACKED_DIR"
+Use **0** to download and pack the base model, MTP and vision weights, or to download the optional BF16 tables and Loop sidecar. Use **d** to choose your NVMe folder or point to an existing packed model. The launcher remembers that folder. Enabled presets reflect the files on disk, and unavailable presets show the missing weights. Use the arrow keys or a shortcut to select a combination, then press **Enter** to start the server. The base install needs about 72 GB of free space while packing. If the destination already contains a partial pack of unknown origin, the launcher installs the new pack in a subfolder and selects it. Loop packing uses NumPy.
 
-# 3. Launch locally (auto-detects BF16 tables & hot-expert prewarm). Omit --preset fast for interactive TUI.
-./qwen4-serve --preset fast
+For scripted launches, the preset and override flags are still available.
 
+```bash
 # Optional: enable cache-aware router bias (-45% to -70% NVMe moe_io) or MTP K=3
 ./qwen4-serve --preset fast --router-bias 0.15
 
-# For a one-shot CLI run, stop the server first.
+# For a one-shot CLI run, stop the server first and set the packed weights directory.
+export QWEN4_PACKED_DIR=/path/to/qwen4-packed
 ADSP_LIBRARY_PATH="$PWD;/usr/lib/rfsa/adsp;/dsp/cdsp" \
 ./qwen4_ventuno \
   --dir "$QWEN4_PACKED_DIR" --dense qwen4_dense_q4.bin \
@@ -330,7 +329,7 @@ adb shell '
 | `src/qwen4_vision.h` | Dual-Chip NPU+CPU Q8 `g64` & Q4 `Q4VS` v2 27-layer Qwen4-VL ViT encoder |
 | `src/qwen4_serve.h` | Embedded HTTP/1.1 + SSE server, Leviathan lossless speculative rejection sampling (`temp > 0`), JNI bridge, atomic split checkpoints, `/v1/loop` + `loop_ephemeral`, `history_delta` KV handoff, tool-calling parser |
 | `src/qwen4_tok.h`, `src/requant_dense_q4.c`, `src/pack_*_fast.c` | Zero-dependency BPE tokenizer (unified Qwen4 chat templates), 4-bit dense requantizer, zero-`numpy` C packers for Engram & Vision |
-| `qwen4-serve`, `scripts/qwen4_launcher.py` | Interactive pure-ASCII CLI/TUI server launcher for VENTUNO Q (7 presets + live hotkey tuning) |
+| `qwen4-serve`, `scripts/qwen4_launcher.py` | Interactive VENTUNO Q server launcher with weight downloads and preset selection |
 | `scripts/` | Cross-build ([`build_ventuno_v75.sh`](scripts/build_ventuno_v75.sh)), BF16 NVMe downloaders ([`download_embed_bf16.py`](scripts/download_embed_bf16.py), [`download_engram_bf16.py`](scripts/download_engram_bf16.py)), bilingual shortlist ([`ventuno_zh_shortlist.py`](scripts/ventuno_zh_shortlist.py)), weight packers (`pack_*.py`) |
 | `tests/` | VENTUNO Q 4-task benchmark script ([`bench_ventuno.sh`](tests/bench_ventuno.sh)) and ARM kernel/I/O verification suite ([`ventuno_kernels.c`](tests/ventuno_kernels.c)) |
 | `docs/` | VENTUNO Q Hexagon v75 port guide & full benchmarks ([docs/VENTUNO_Q_V75.md](docs/VENTUNO_Q_V75.md)), model spec ([docs/qwen4-spec.md](docs/qwen4-spec.md)), and upstream Turkish engineering log ([docs/README.md](docs/README.md)) |

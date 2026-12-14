@@ -1298,6 +1298,14 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
         n_raw_imgs = 0; \
     } while (0)
 
+    if (n_raw_imgs > 0 && strcmp(g_srv.vision_name, "none") == 0) {
+        free(msg);
+        free(sys_prompt);
+        SRV_FREE_RAW_IMGS();
+        send_json_resp(cfd, 400, "{\"error\":\"Vision is disabled for this server\"}");
+        return;
+    }
+
     const char *sse_hdr =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream; charset=utf-8\r\n"
@@ -2277,7 +2285,7 @@ static void *client_thread(void *arg) {
         int standalone = g_srv.standalone_npu;
         char vpath[512], lpath[512];
         snprintf(vpath, sizeof(vpath), "%s/%s", g_srv.dir, g_srv.vision_name);
-        int vision_ready = (access(vpath, R_OK) == 0);
+        int vision_ready = (strcmp(g_srv.vision_name, "none") != 0 && access(vpath, R_OK) == 0);
         snprintf(lpath, sizeof(lpath), "%s/qwen4_loop.bin", g_srv.dir);
         int loop_available = loaded ? g_srv.model.loop.loaded : (access(lpath, R_OK) == 0);
         int loop_mode = loop_available ? g_srv.loop_mode : Q4_LOOP_OFF;

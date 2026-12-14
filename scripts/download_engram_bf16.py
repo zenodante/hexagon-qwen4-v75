@@ -158,6 +158,7 @@ def main() -> int:
             done_shards = set()
 
     if len(done_shards) == N_SHARDS:
+        ckpt_path.unlink(missing_ok=True)
         print(f"[engram-bf16] Already complete: {out_path} ({TOTAL_BYTES / 1e9:.3f} GB)")
         return 0
 
@@ -169,6 +170,10 @@ def main() -> int:
         flush=True,
     )
 
+    # The output is preallocated, so create the checkpoint before changing its size.
+    tmp_path = ckpt_path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(sorted(done_shards)))
+    tmp_path.replace(ckpt_path)
     fd = os.open(str(out_path), os.O_RDWR | os.O_CREAT, 0o644)
     os.ftruncate(fd, TOTAL_BYTES)
 

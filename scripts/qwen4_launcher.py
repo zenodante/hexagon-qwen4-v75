@@ -14,12 +14,12 @@ import dataclasses
 import json
 import os
 import shlex
-import shutil
 import signal
 import socket
 import subprocess
 import sys
 import termios
+import tempfile
 import threading
 import time
 import tty
@@ -27,6 +27,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+from qwen4_weights import (
+    DOWNLOAD_ERRORS, DOWNLOADS, EMBED, EMBED_BF16, ENGRAM, ENGRAM_BF16,
+    LOOP, MTP_DENSE_Q4, MTP_DENSE_Q8, MTP_EXPERTS, VISION_Q4, VISION_Q8,
+    download_destination, download_status, install_weights, weight_ready,
+)
 
 
 # ----------------------------- ANSI Helpers -----------------------------
@@ -230,7 +236,39 @@ PRESETS: List[Preset] = [
     ),
 ]
 
+VISION_OFF = "none"
+PRESETS.extend([
+    dataclasses.replace(
+        PRESETS[0], key="text", title="Fast Text", badge="Base weights",
+        summary="Q4 Dense + k=4 Eq. 4, text only, MTP off",
+        metrics="128K KV", mtp=0, vision_file=VISION_OFF, vit_split=0,
+    ),
+    dataclasses.replace(
+        PRESETS[0], key="text-mtp", title="Fast Text + MTP", badge="Text",
+        summary="Q4 Dense + k=4 Eq. 4 + MTP K=2, text only",
+        metrics="128K KV", vision_file=VISION_OFF, vit_split=0,
+    ),
+    dataclasses.replace(
+        PRESETS[5], key="precision-text", title="Precision Text (Q8 Dense)", badge="Text",
+        summary="Q8 Dense + stock k=8 routing, text only, MTP off",
+        metrics="128K KV", mtp=0, vision_file=VISION_OFF, vit_split=0,
+    ),
+    dataclasses.replace(
+        PRESETS[6], key="compact-text", title="Low-RAM Text (64K)", badge="Text",
+        summary="Q4 Dense + k=4 Eq. 4, 1 GB T1 + 1 GB T2, text only, MTP off",
+        metrics="64K KV", mtp=0, vision_file=VISION_OFF, vit_split=0,
+    ),
+])
+
 PRESET_BY_KEY: Dict[str, Preset] = {p.key: p for p in PRESETS}
+PRESET_KEYS = "123456789xy"
+TABLE_CHOICES = (
+    ("Auto (prefer BF16 where available)", None, None),
+    ("Q8 Embedding + Q4 Engram", EMBED, ENGRAM),
+    ("BF16 Embedding + Q4 Engram", EMBED_BF16, ENGRAM),
+    ("Q8 Embedding + BF16 Engram", EMBED, ENGRAM_BF16),
+    ("Dual BF16", EMBED_BF16, ENGRAM_BF16),
+)
 
 
 # ----------------------------- Runtime State -----------------------------
@@ -245,9 +283,11 @@ class LaunchConfig:
     max_seq: int = 131072
     vision_file: str = "qwen4_vision.bin"
     vit_split: int = 72
-    embed_file: str = "qwen4_embed.bin"
-    engram_file: str = "qwen4_engram.bin"
-    mtp_k: int = 3
+    embed_file: str = EMBED
+    engram_file: str = ENGRAM
+    auto_embed: bool = True
+    auto_engram: bool = True
+    mtp_k: int = 2
     router_bias: float = 0.0
     prewarm: bool = True
     preload: bool = True
@@ -257,29 +297,66 @@ class LaunchConfig:
     def preset(self) -> Preset:
         return PRESETS[self.preset_idx]
 
-    def apply_preset(self, idx: int) -> None:
-        self.preset_idx = idx % len(PRESETS)
+    def apply_preset(self, idx: int, *, vision_fallback: bool = False) -> None:
+        self.preset_idx = idx
         p = self.preset()
         self.max_seq = p.max_seq
         self.vision_file = p.vision_file
         self.vit_split = p.vit_split
         self.mtp_k = p.mtp
         self.router_bias = p.router_bias
-        # Graceful fallback if compact preset's Q4 vision file is not packed yet
-        if self.model_dir and not (Path(self.model_dir) / self.vision_file).is_file():
-            if (Path(self.model_dir) / "qwen4_vision.bin").is_file():
-                self.vision_file = "qwen4_vision.bin"
+        if vision_fallback and p.vision_file == VISION_Q4 and not weight_ready(Path(self.model_dir) / VISION_Q4):
+            if weight_ready(Path(self.model_dir) / VISION_Q8):
+                self.vision_file = VISION_Q8
                 self.vit_split = 72
+
+    def refresh_tables(self) -> None:
+        model = Path(self.model_dir)
+        if self.auto_embed:
+            self.embed_file = EMBED_BF16 if weight_ready(model / EMBED_BF16) else EMBED
+        if self.auto_engram:
+            self.engram_file = ENGRAM_BF16 if weight_ready(model / ENGRAM_BF16) else ENGRAM
 
 
 # ----------------------------- Auto-Detection -----------------------------
 
+def settings_path() -> Path:
+    config = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(config) / "qwen4-serve" / "paths.json"
+
+
+def load_paths() -> Dict[str, str]:
+    try:
+        paths = json.loads(settings_path().read_text())
+        if isinstance(paths, dict):
+            return {key: value for key, value in paths.items() if isinstance(value, str)}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def remember_path(key: str, value: str) -> str:
+    path = settings_path()
+    try:
+        paths = load_paths()
+        paths[key] = value
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+            pending = Path(stream.name)
+            json.dump(paths, stream)
+        pending.replace(path)
+    except OSError as error:
+        return f"Could not remember the directory: {error}"
+    return ""
+
+
 def detect_bin_dir(explicit: Optional[str]) -> str:
     script_dir = Path(__file__).resolve().parent
     repo_root = script_dir.parent
+    override = explicit or os.environ.get("QWEN4_BIN_DIR") or load_paths().get("bin_dir")
+    if override:
+        return str(Path(override).expanduser().resolve())
     candidates = [
-        explicit,
-        os.environ.get("QWEN4_BIN_DIR"),
         str(script_dir),
         str(repo_root / "build-ventuno-v75"),
         str(repo_root),
@@ -299,21 +376,26 @@ def detect_bin_dir(explicit: Optional[str]) -> str:
 def detect_model_dir(explicit: Optional[str]) -> str:
     script_dir = Path(__file__).resolve().parent
     repo_root = script_dir.parent
+    override = explicit or os.environ.get("QWEN4_PACKED_DIR") or load_paths().get("model_dir")
+    if override:
+        return str(Path(override).expanduser().resolve())
+    default = Path.home() / "ventuno-q-qwen4" / "models" / "qwen4-packed"
     candidates = [
-        explicit,
-        os.environ.get("QWEN4_PACKED_DIR"),
-        str(Path.home() / "ventuno-q-qwen4" / "models" / "qwen4-packed"),
-        str(Path.home() / "qwen4-packed"),
-        str(repo_root / "packed"),
-        str(Path.cwd() / "packed"),
+        script_dir / "packed",
+        repo_root / "packed",
+        repo_root.parent / "models" / "qwen4-packed",
+        Path.cwd() / "packed",
+        Path.cwd() / "models" / "qwen4-packed",
+        default,
+        Path.home() / "qwen4-packed",
     ]
-    for c in candidates:
-        if not c:
-            continue
-        p = Path(c).expanduser()
+    for p in dict.fromkeys(candidates):
         if (p / "qwen4_tok.bin").is_file() or (p / "qwen4_experts.bin").is_file():
             return str(p.resolve())
-    return str(Path.home() / "ventuno-q-qwen4" / "models" / "qwen4-packed")
+    for p in candidates:
+        if next(p.glob("qwen4_*.bin"), None) is not None or (p / ".qwen4-downloads").is_dir():
+            return str(p.resolve())
+    return str(default)
 
 
 def detect_binary_path(bin_dir: str) -> Path:
@@ -322,37 +404,6 @@ def detect_binary_path(bin_dir: str) -> Path:
         if (p / name).is_file():
             return p / name
     return p / "qwen4_ventuno"
-
-
-def embed_bf16_ready(model_dir: str) -> bool:
-    p = Path(model_dir) / "qwen4_embed_bf16.bin"
-    return p.is_file() and p.stat().st_size >= 1017118720
-
-
-def engram_bf16_ready(model_dir: str) -> bool:
-    p = Path(model_dir) / "qwen4_engram_bf16.bin"
-    ckpt = Path(model_dir) / "qwen4_engram_bf16.bin.done.json"
-    return p.is_file() and not ckpt.is_file() and p.stat().st_size >= 40960917504
-
-
-def probe_files(model_dir: str, bin_dir: str) -> Dict[str, bool]:
-    mp = Path(model_dir)
-    bp = Path(bin_dir)
-    return {
-        "bin":      detect_binary_path(bin_dir).is_file(),
-        "skel":     (bp / "libqwen4_skel.so").is_file(),
-        "tok":      (mp / "qwen4_tok.bin").is_file(),
-        "experts":  (mp / "qwen4_experts.bin").is_file(),
-        "dense_q4": (mp / "qwen4_dense_q4.bin").is_file(),
-        "dense_q8": (mp / "qwen4_dense.bin").is_file(),
-        "mtp":      (mp / "qwen4_mtp_dense_q4.bin").is_file() or (mp / "qwen4_mtp_dense.bin").is_file(),
-        "loop":     (mp / "qwen4_loop.bin").is_file(),
-        "vit_q8":   (mp / "qwen4_vision.bin").is_file(),
-        "vit_q4":   (mp / "qwen4_vision_q4.bin").is_file(),
-        "emb_bf16": embed_bf16_ready(model_dir),
-        "eng_bf16": engram_bf16_ready(model_dir),
-        "hot_exp":  (mp / "qwen4_hot_experts.bin").is_file(),
-    }
 
 
 def get_lan_ip() -> str:
@@ -444,21 +495,48 @@ def format_shell_cmd(cmd: List[str], env: Dict[str, str]) -> str:
     return f"ADSP_LIBRARY_PATH={shlex.quote(adsp)} \\\n  {quoted}"
 
 
-def validate_launch(cfg: LaunchConfig) -> List[str]:
+def missing_mtp(model: Path) -> List[str]:
+    # The engine opens readable Q4 first and only falls back if Q4 is absent/unreadable.
+    q4 = model / MTP_DENSE_Q4
+    dense = MTP_DENSE_Q4 if os.access(q4, os.R_OK) else MTP_DENSE_Q8
+    missing = [] if weight_ready(model / dense) else [
+        MTP_DENSE_Q4 if dense == MTP_DENSE_Q4 else f"{MTP_DENSE_Q4} or {MTP_DENSE_Q8}"
+    ]
+    if not weight_ready(model / MTP_EXPERTS):
+        missing.append(MTP_EXPERTS)
+    return missing
+
+
+def missing_weights(cfg: LaunchConfig, *, require_features: bool = True) -> List[str]:
     p = cfg.preset()
-    st = probe_files(cfg.model_dir, cfg.bin_dir)
-    errs: List[str] = []
-    if not st["bin"]:
-        errs.append(f"Engine binary not found: {detect_binary_path(cfg.bin_dir)}")
-    if p.use_npu and not st["skel"]:
-        errs.append(f"Hexagon v75 DSP library not found: {Path(cfg.bin_dir) / 'libqwen4_skel.so'}")
-    if not st["tok"] or not st["experts"]:
-        errs.append(f"Model dir missing qwen4_tok.bin or qwen4_experts.bin: {cfg.model_dir}")
-    dense_path = Path(cfg.model_dir) / p.dense
-    if not dense_path.is_file():
-        errs.append(f"Selected preset requires dense weights: {dense_path}")
-    if p.requires_loop and not st["loop"]:
-        errs.append(f"Selected loop preset requires sidecar: {Path(cfg.model_dir) / 'qwen4_loop.bin'}")
+    model = Path(cfg.model_dir)
+    files = ["qwen4_tok.bin", "qwen4_experts.bin", p.dense, cfg.embed_file, cfg.engram_file]
+    if p.requires_loop:
+        files.append(LOOP)
+    if require_features and cfg.vision_file not in ("", VISION_OFF):
+        files.append(cfg.vision_file)
+    missing = [name for name in files if not weight_ready(model / name)]
+    if require_features and cfg.mtp_k > 0:
+        missing.extend(missing_mtp(model))
+    return missing
+
+
+def runtime_errors(cfg: LaunchConfig) -> List[str]:
+    binary = detect_binary_path(cfg.bin_dir)
+    skel = Path(cfg.bin_dir) / "libqwen4_skel.so"
+    errs = []
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        errs.append(f"Engine unavailable: {binary}")
+    if cfg.preset().use_npu and not weight_ready(skel):
+        errs.append(f"Hexagon v75 DSP library unavailable: {skel}")
+    return errs
+
+
+def validate_launch(cfg: LaunchConfig, *, require_features: bool = True) -> List[str]:
+    errs = runtime_errors(cfg)
+    missing = missing_weights(cfg, require_features=require_features)
+    if missing:
+        errs.append(f"Missing or incomplete weights in {cfg.model_dir}: {', '.join(missing)}")
     return errs
 
 
@@ -508,199 +586,247 @@ def prompt_line(label: str, default: str) -> str:
     return val if val else default
 
 
-def badge_str(ok: bool, name: str) -> str:
-    if ok:
-        return clr(f"[OK] {name}", C.GREEN)
-    return clr(f"[--] {name}", C.DIM)
+def menu_choice(title: str, options: List[Tuple[str, str]]) -> Optional[int]:
+    if sys.stdout.isatty():
+        sys.stdout.write(C.CLEAR + C.SHOW_CU)
+    print(f"\n{title}")
+    for i, (label, unavailable) in enumerate(options, 1):
+        row = f"  {i}. {label}" + (f" [{unavailable}]" if unavailable else "")
+        print(clr(row, C.DIM) if unavailable else row)
+    try:
+        choice = input("Select a number or press Enter to go back: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if not choice.isdecimal() or len(choice) > 3 or not 1 <= int(choice) <= len(options):
+        return None
+    index = int(choice) - 1
+    if options[index][1]:
+        return None
+    return index
 
 
-def render_tui(cfg: LaunchConfig, notice: str = "") -> None:
-    st = probe_files(cfg.model_dir, cfg.bin_dir)
-    p = cfg.preset()
-    cols = shutil.get_terminal_size((96, 30)).columns
-    w = min(max(cols - 2, 76), 104)
-    line = "-" * (w - 2)
+def download_menu(cfg: LaunchConfig) -> str:
+    model, binary = Path(cfg.model_dir), Path(cfg.bin_dir)
+    options = [(job.label, download_status(job, model, binary)) for job in DOWNLOADS]
+    index = menu_choice(f"Download weights into {model}", options)
+    if index is None:
+        return ""
+    job = DOWNLOADS[index]
+    try:
+        destination = download_destination(job, model)
+        print(f"\nSource: {job.source}\nDestination: {destination}")
+        if input("Start downloading? [y/N] ").strip().lower() not in ("y", "yes"):
+            return "Download cancelled."
+        install_weights(job, destination, binary)
+    except (EOFError, KeyboardInterrupt):
+        return "Download cancelled. Select it again to retry."
+    except DOWNLOAD_ERRORS as error:
+        return f"Download failed: {error}"
+    notice = f"Installed: {job.label}"
+    if destination != model:
+        cfg.model_dir = str(destination)
+        settings_error = remember_path("model_dir", cfg.model_dir)
+        if settings_error:
+            notice += f" | {settings_error}"
+    return notice
 
-    out: List[str] = [C.CLEAR]
-    out.append(clr(f"+{line}+", C.CYAN))
-    title = " hexagon-qwen4-v75 | Arduino VENTUNO Q (QCS8275 / Hexagon v75) Server Launcher "
-    pad = max(0, (w - 2) - len(title))
-    out.append(clr("|", C.CYAN) + clr(title[:w - 2], C.BOLD, C.WHITE) + (" " * pad) + clr("|", C.CYAN))
-    out.append(clr(f"+{line}+", C.CYAN))
 
-    # Environment status bar
-    badges = "  ".join([
-        badge_str(st["bin"], "Engine"),
-        badge_str(st["skel"], "v75-DSP"),
-        badge_str(st["dense_q4"], "DenseQ4"),
-        badge_str(st["dense_q8"], "DenseQ8"),
-        badge_str(st["mtp"], "MTP"),
-        badge_str(st["loop"], "Loop72L"),
-        badge_str(st["vit_q8"], "ViT-Q8"),
-        badge_str(st["emb_bf16"], "Emb-BF16"),
-        badge_str(st["eng_bf16"], "Eng-BF16"),
-        badge_str(st["hot_exp"], "HotExp"),
-    ])
-    out.append(f"  {clr('Model Dir', C.DIM)} : {cfg.model_dir}")
-    out.append(f"  {clr('Bin Dir  ', C.DIM)} : {cfg.bin_dir}")
-    out.append(f"  {clr('Detected ', C.DIM)} : {badges}")
-    out.append("")
+def weight_options(cfg: LaunchConfig, key: str) -> None:
+    model = Path(cfg.model_dir)
+    if key == "v":
+        variants = ((VISION_OFF, 0), (VISION_Q4, 90), (VISION_Q8, 72))
+        options = [
+            ("Text only", ""),
+            ("Q4 vision", "" if weight_ready(model / VISION_Q4) else f"Missing {VISION_Q4}"),
+            ("Q8 vision", "" if weight_ready(model / VISION_Q8) else f"Missing {VISION_Q8}"),
+        ]
+        index = menu_choice("Vision", options)
+        if index is not None:
+            cfg.vision_file, cfg.vit_split = variants[index]
+    elif key == "t":
+        missing = ", ".join(missing_mtp(model))
+        disabled = f"Missing {missing}" if missing else ""
+        index = menu_choice("MTP draft depth", [("Off", ""), ("K=2", disabled), ("K=3", disabled)])
+        if index is not None:
+            cfg.mtp_k = (0, 2, 3)[index]
+    else:
+        options = []
+        for label, embed, engram in TABLE_CHOICES:
+            missing = [name for name in (embed, engram) if name and not weight_ready(model / name)]
+            options.append((label, "Missing " + ", ".join(missing) if missing else ""))
+        index = menu_choice("Embedding and Engram", options)
+        if index is not None:
+            _, embed, engram = TABLE_CHOICES[index]
+            cfg.auto_embed, cfg.auto_engram = embed is None, engram is None
+            cfg.embed_file, cfg.engram_file = embed or EMBED, engram or ENGRAM
+            cfg.refresh_tables()
 
-    # Preset list
-    out.append(clr("  [Configuration Presets]  Up/Down or 1-7 to select, Enter to launch", C.BOLD, C.YELLOW))
-    for i, item in enumerate(PRESETS):
-        sel = (i == cfg.preset_idx)
-        missing = (item.requires_loop and not st["loop"]) or not (Path(cfg.model_dir) / item.dense).is_file()
-        prefix = " > " if sel else "   "
-        tag = f"[{item.badge}]"
-        warn = " (missing weights)" if missing else ""
-        row = f"{prefix}{i + 1}. {item.title:<42} {tag}{warn}"
-        if sel:
+
+def preset_availability(cfg: LaunchConfig) -> List[List[str]]:
+    missing = []
+    for index in range(len(PRESETS)):
+        candidate = dataclasses.replace(cfg)
+        candidate.apply_preset(index)
+        missing.append(missing_weights(candidate))
+    return missing
+
+
+def select_first_available(cfg: LaunchConfig) -> None:
+    if missing_weights(cfg):
+        available = preset_availability(cfg)
+        for index, missing in enumerate(available):
+            if not missing:
+                cfg.apply_preset(index)
+                return
+
+
+def render_tui(cfg: LaunchConfig, missing: List[List[str]], runtime: List[str],
+               notice: str, tty_mode: bool) -> None:
+    if tty_mode:
+        sys.stdout.write(C.CLEAR)
+    out = [
+        clr("VENTUNO Q | Qwen4 Server", C.BOLD, C.CYAN),
+        f"Weights: {cfg.model_dir}",
+        f"Engine:  {cfg.bin_dir}",
+        "",
+        clr("  [0] Download weights", C.BOLD, C.CYAN) +
+        "   [d] Weights folder   [e] Engine folder   [q] Quit",
+    ]
+    for i, (item, unavailable) in enumerate(zip(PRESETS, missing)):
+        selected = i == cfg.preset_idx and not unavailable and not runtime
+        prefix = " > " if selected else "   "
+        row = f"{prefix}[{PRESET_KEYS[i]}] {item.title}"
+        if unavailable:
+            detail = unavailable[0]
+            if len(unavailable) > 1:
+                detail += f" +{len(unavailable) - 1}"
+            out.append(clr(f"{row}  [Missing {detail}]", C.DIM))
+        elif runtime:
+            out.append(clr(f"{row}  [Engine unavailable]", C.DIM))
+        elif selected:
             out.append(clr(row, C.BOLD, C.WHITE, C.BG_SEL))
-        elif missing:
-            out.append(clr(row, C.DIM))
         else:
-            out.append(row)
-
-    out.append("")
-    # Selected preset details
-    out.append(clr(f"  +-- Selected: {p.title} ", C.CYAN))
-    out.append(f"  | Summary  : {p.summary}")
-    out.append(f"  | Measured : {clr(p.metrics, C.GREEN)}")
-    out.append(
-        f"  | Params   : dense={p.dense} | top_k={p.top_k}{' + Eq.4' if p.eq4 else ''} "
-        f"| MTP={p.mtp} | Loop={p.loop_mode} | T1={p.cache_mb}MB / T2={p.t2_mb}MB"
-    )
-    out.append(clr("  +" + "-" * (w - 4), C.CYAN))
-    out.append("")
-
-    # Runtime options
-    bind_desc = "0.0.0.0 (LAN)" if cfg.bind == "0.0.0.0" else f"{cfg.bind} (localhost)"
-    ctx_desc = f"{cfg.max_seq // 1024}K ({cfg.max_seq})"
-    vit_desc = f"{cfg.vision_file} (NPU {cfg.vit_split}%)" if cfg.vit_split > 0 else f"{cfg.vision_file} (CPU)"
-    preload_desc = "On (eager load)" if cfg.preload else "Off (lazy load)"
-    idle_desc = "Disabled (resident)" if cfg.idle_unload == 0 else f"{cfg.idle_unload}s auto-unload"
-    pin_desc = "Compute 0-3 / I/O 4-7" if cfg.pin_workers else "Off"
-    eng_desc = (
-        ("BF16" if "bf16" in cfg.embed_file.lower() else "Q8") + " Emb / " +
-        ("BF16" if "bf16" in cfg.engram_file.lower() else "Q4") + " Eng"
-    )
-    bias_desc = f"K={cfg.mtp_k} | bias={cfg.router_bias:.2f} | prewarm={'On' if cfg.prewarm else 'Off'}"
-
-    out.append(clr("  [Runtime Options]  Press hotkey to toggle or edit", C.BOLD, C.YELLOW))
-    out.append(f"    {clr('[p]', C.CYAN)} Port        : {clr(f'{cfg.port:<20}', C.BOLD)} {clr('[b]', C.CYAN)} Bind        : {clr(bind_desc, C.BOLD)}")
-    out.append(f"    {clr('[m]', C.CYAN)} Max Context : {clr(f'{ctx_desc:<20}', C.BOLD)} {clr('[v]', C.CYAN)} Vision      : {clr(vit_desc, C.BOLD)}")
-    out.append(f"    {clr('[l]', C.CYAN)} Preload     : {clr(f'{preload_desc:<20}', C.BOLD)} {clr('[i]', C.CYAN)} Idle Unload : {clr(idle_desc, C.BOLD)}")
-    out.append(f"    {clr('[a]', C.CYAN)} CPU Pinning : {clr(f'{pin_desc:<20}', C.BOLD)} {clr('[n]', C.CYAN)} Tables      : {clr(eng_desc, C.BOLD)}")
-    out.append(f"    {clr('[r]', C.CYAN)} MTP/Router  : {clr(bias_desc, C.BOLD)}   {clr('[t]', C.CYAN)} MTP K  {clr('[w]', C.CYAN)} Prewarm")
-    out.append(f"    {clr('[d]', C.CYAN)} Model Dir    {clr('[e]', C.CYAN)} Bin Dir      {clr('[c]', C.CYAN)} Preview Cmd    {clr('[q]', C.CYAN)} Quit")
-
+            out.append(clr(row, C.GREEN))
+    vision = "Text only" if cfg.vision_file == VISION_OFF else f"{cfg.vision_file} / NPU {cfg.vit_split}%"
+    mtp = f"K={cfg.mtp_k}" if cfg.mtp_k else "Off"
+    if runtime and " | ".join(runtime) != notice:
+        out.extend(clr(f"  {error}", C.YELLOW) for error in runtime)
+    out += [
+        "",
+        f"  [v] Vision {vision}   [t] MTP {mtp}   [m] Context {cfg.max_seq // 1024}K",
+        f"  [n] Tables {cfg.embed_file} / {cfg.engram_file}",
+        f"  [?] Options  [c] Command   Server {cfg.bind}:{cfg.port}",
+    ]
     if notice:
-        out.append("")
-        out.append("  " + clr(f"! {notice}", C.YELLOW, C.BOLD))
-
-    sys.stdout.write("\n".join(out) + "\n")
-    sys.stdout.flush()
+        out.append(clr(f"  {notice}", C.YELLOW, C.BOLD))
+    print("\n".join(out), flush=True)
 
 
 def run_interactive_menu(cfg: LaunchConfig) -> bool:
-    if not sys.stdin.isatty():
-        print("=== hexagon-qwen4-v75 Server Launcher (non-TTY mode) ===")
-        for i, p in enumerate(PRESETS, 1):
-            print(f"  {i}. [{p.key}] {p.title} -- {p.metrics}")
-        ans = input("Select preset number [1]: ").strip()
-        if ans.isdigit() and 1 <= int(ans) <= len(PRESETS):
-            cfg.apply_preset(int(ans) - 1)
-        return True
-
+    tty_mode = sys.stdin.isatty() and sys.stdout.isatty()
     notice = ""
-    sys.stdout.write(C.HIDE_CU)
+    cfg.refresh_tables()
+    select_first_available(cfg)
     try:
         while True:
-            render_tui(cfg, notice)
+            cfg.refresh_tables()
+            missing = preset_availability(cfg)
+            runtime = runtime_errors(cfg)
+            enabled = [] if runtime else [i for i, absent in enumerate(missing) if not absent]
+            render_tui(cfg, missing, runtime, notice, tty_mode)
             notice = ""
-            key = read_key()
+            if tty_mode:
+                print("  Up/Down or a shortcut to select · Enter to launch", flush=True)
+                key = read_key()
+                if len(key) == 1:
+                    key = key.lower()
+            else:
+                key = input("Select a shortcut (Enter to launch, q to quit): ").strip().lower()
+                key = key or "ENTER"
 
-            if key in ("q", "Q", "ESC", "CTRL_C"):
+            if key in ("q", "ESC", "CTRL_C"):
                 return False
-            elif key in ("UP", "k", "K"):
-                cfg.apply_preset(cfg.preset_idx - 1)
-            elif key in ("DOWN", "j", "J"):
-                cfg.apply_preset(cfg.preset_idx + 1)
-            elif key in ("1", "2", "3", "4", "5", "6", "7"):
-                cfg.apply_preset(int(key) - 1)
-            elif key in ("b", "B"):
+            if key in ("UP", "k", "DOWN", "j") and enabled:
+                delta = -1 if key in ("UP", "k") else 1
+                if cfg.preset_idx in enabled:
+                    index = (enabled.index(cfg.preset_idx) + delta) % len(enabled)
+                else:
+                    index = 0 if delta > 0 else len(enabled) - 1
+                cfg.apply_preset(enabled[index])
+            elif len(key) == 1 and key in PRESET_KEYS:
+                index = PRESET_KEYS.index(key)
+                if missing[index]:
+                    notice = "Missing or incomplete: " + ", ".join(missing[index])
+                elif runtime:
+                    notice = " | ".join(runtime)
+                else:
+                    cfg.apply_preset(index)
+                    if not tty_mode:
+                        key = "ENTER"
+            elif key in ("0", "g"):
+                notice = download_menu(cfg)
+                cfg.refresh_tables()
+                select_first_available(cfg)
+            elif key in ("v", "t", "n"):
+                weight_options(cfg, key)
+            elif key == "?":
+                notice = (
+                    f"[p] Port   [b] Bind   [r] Router bias {cfg.router_bias:.2f}\n"
+                    f"  [l] Preload {'on' if cfg.preload else 'off'}   "
+                    f"[w] Prewarm {'on' if cfg.prewarm else 'off'}   "
+                    f"[a] CPU pinning {'on' if cfg.pin_workers else 'off'}   "
+                    f"[i] Idle {'off' if not cfg.idle_unload else str(cfg.idle_unload) + 's'}"
+                )
+            elif key == "b":
                 cfg.bind = "0.0.0.0" if cfg.bind == "127.0.0.1" else "127.0.0.1"
-            elif key in ("m", "M"):
+            elif key == "m":
                 cfg.max_seq = 65536 if cfg.max_seq >= 131072 else 131072
-            elif key in ("n", "N"):
-                if cfg.engram_file == "qwen4_engram.bin":
-                    if engram_bf16_ready(cfg.model_dir):
-                        cfg.engram_file = "qwen4_engram_bf16.bin"
-                        if embed_bf16_ready(cfg.model_dir):
-                            cfg.embed_file = "qwen4_embed_bf16.bin"
-                    else:
-                        notice = "qwen4_engram_bf16.bin not ready (run download_engram_bf16.py)"
-                else:
-                    cfg.engram_file = "qwen4_engram.bin"
-                    cfg.embed_file = "qwen4_embed.bin"
-            elif key in ("r", "R"):
+            elif key == "r":
                 cycle = [0.0, 0.15, 0.30]
-                idx_r = next((idx for idx, val in enumerate(cycle) if abs(val - cfg.router_bias) < 1e-3), 0)
-                cfg.router_bias = cycle[(idx_r + 1) % len(cycle)]
-            elif key in ("t", "T"):
-                cfg.mtp_k = 3 if cfg.mtp_k == 2 else (0 if cfg.mtp_k == 3 else 2)
-            elif key in ("w", "W"):
+                idx = next((i for i, val in enumerate(cycle) if abs(val - cfg.router_bias) < 1e-3), 0)
+                cfg.router_bias = cycle[(idx + 1) % len(cycle)]
+            elif key == "w":
                 cfg.prewarm = not cfg.prewarm
-            elif key in ("v", "V"):
-                if cfg.vision_file == "qwen4_vision.bin":
-                    cfg.vision_file = "qwen4_vision_q4.bin"
-                    cfg.vit_split = 75
-                else:
-                    cfg.vision_file = "qwen4_vision.bin"
-                    cfg.vit_split = 72
-            elif key in ("l", "L"):
+            elif key == "l":
                 cfg.preload = not cfg.preload
-            elif key in ("i", "I"):
+            elif key == "i":
                 cycle = [0, 300, 900]
-                nxt = (cycle.index(cfg.idle_unload) + 1) % len(cycle) if cfg.idle_unload in cycle else 0
-                cfg.idle_unload = cycle[nxt]
-            elif key in ("a", "A"):
+                cfg.idle_unload = cycle[(cycle.index(cfg.idle_unload) + 1) % len(cycle)] if cfg.idle_unload in cycle else 0
+            elif key == "a":
                 cfg.pin_workers = not cfg.pin_workers
-            elif key in ("p", "P"):
+            elif key == "p":
                 raw = prompt_line("Enter listen port (1-65535)", str(cfg.port))
-                sys.stdout.write(C.HIDE_CU)
-                if raw.isdigit() and 1 <= int(raw) <= 65535:
+                if raw.isascii() and raw.isdecimal() and 1 <= len(raw) <= 5 and 1 <= int(raw) <= 65535:
                     cfg.port = int(raw)
                 else:
                     notice = f"Invalid port: {raw}"
-            elif key in ("d", "D"):
-                raw = prompt_line("Enter packed model directory (--dir)", cfg.model_dir)
-                sys.stdout.write(C.HIDE_CU)
-                cfg.model_dir = str(Path(raw).expanduser())
-            elif key in ("e", "E"):
-                raw = prompt_line("Enter binary & libqwen4_skel.so directory", cfg.bin_dir)
-                sys.stdout.write(C.HIDE_CU)
-                cfg.bin_dir = str(Path(raw).expanduser())
-            elif key in ("c", "C"):
+            elif key == "d":
+                raw = prompt_line("Packed model directory", cfg.model_dir)
+                directory = str(Path(raw).expanduser().resolve())
+                if directory != cfg.model_dir:
+                    cfg.model_dir = directory
+                    notice = remember_path("model_dir", directory)
+                cfg.refresh_tables()
+                select_first_available(cfg)
+            elif key == "e":
+                raw = prompt_line("Engine and DSP library directory", cfg.bin_dir)
+                directory = str(Path(raw).expanduser().resolve())
+                if directory != cfg.bin_dir:
+                    cfg.bin_dir = directory
+                    notice = remember_path("bin_dir", directory)
+            elif key == "c":
                 cmd, env = build_command(cfg)
-                sys.stdout.write(C.CLEAR + C.SHOW_CU)
-                print(clr("=== Launch Command Preview ===", C.BOLD, C.CYAN))
-                print()
-                print(format_shell_cmd(cmd, env))
-                print()
-                print(clr("Press any key to return to menu...", C.DIM))
-                read_key()
-                sys.stdout.write(C.HIDE_CU)
-            elif key in ("ENTER", "s", "S"):
-                errs = validate_launch(cfg)
-                if errs:
-                    notice = " | ".join(errs)
-                else:
+                print(format_shell_cmd(cmd, env), flush=True)
+                if tty_mode:
+                    print("Press any key to return.")
+                    read_key()
+            if key in ("ENTER", "s"):
+                errors = validate_launch(cfg)
+                if not errors:
                     return True
-    finally:
-        sys.stdout.write(C.SHOW_CU)
-        sys.stdout.flush()
+                notice = " | ".join(errors)
+    except (EOFError, KeyboardInterrupt):
+        return False
 
 
 # ----------------------------- Server Runner -----------------------------
@@ -743,8 +869,8 @@ def wait_and_print_ready(cfg: LaunchConfig, stop_ev: threading.Event) -> None:
             time.sleep(0.4)
 
 
-def launch_server(cfg: LaunchConfig, dry_run: bool = False) -> int:
-    errs = validate_launch(cfg)
+def launch_server(cfg: LaunchConfig, dry_run: bool = False, *, require_features: bool = True) -> int:
+    errs = validate_launch(cfg, require_features=require_features)
     if errs and not dry_run:
         for e in errs:
             print(clr(f"[ERROR] {e}", C.RED, C.BOLD), file=sys.stderr)
@@ -761,7 +887,11 @@ def launch_server(cfg: LaunchConfig, dry_run: bool = False) -> int:
     print(format_shell_cmd(cmd, env))
     print("")
 
-    proc = subprocess.Popen(cmd, env=env)
+    try:
+        proc = subprocess.Popen(cmd, env=env)
+    except OSError as error:
+        print(clr(f"[ERROR] {error}", C.RED, C.BOLD), file=sys.stderr)
+        return 1
     stop_ev = threading.Event()
     probe = threading.Thread(target=wait_and_print_ready, args=(cfg, stop_ev), daemon=True)
     probe.start()
@@ -795,7 +925,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     ap.add_argument("--port", type=int, default=8765, help="HTTP/SSE server port (default: 8765)")
     ap.add_argument("--bind", default="127.0.0.1", help="Bind IP address (default: 127.0.0.1; use 0.0.0.0 for LAN)")
     ap.add_argument("--max-seq", type=int, help="Override max KV context length (e.g., 65536 or 131072)")
-    ap.add_argument("--vision", help="Override vision weights file (qwen4_vision.bin or qwen4_vision_q4.bin)")
+    ap.add_argument("--vision", help="Override vision weights file or use 'none' for text only")
     ap.add_argument("--vit-split", type=int, help="Override Dual-Chip ViT NPU percentage (default: 72; 0=CPU, 100=NPU)")
     ap.add_argument("--embed", help="Override input embedding file (qwen4_embed.bin Q8 or qwen4_embed_bf16.bin BF16)")
     ap.add_argument("--engram", help="Override Engram table file (qwen4_engram.bin Q4 or qwen4_engram_bf16.bin BF16)")
@@ -830,11 +960,8 @@ def main(argv: List[str]) -> int:
         pin_workers=not args.no_pin,
     )
 
-    if args.preset:
-        idx = next(i for i, p in enumerate(PRESETS) if p.key == args.preset)
-        cfg.apply_preset(idx)
-    else:
-        cfg.apply_preset(0)
+    idx = PRESETS.index(PRESET_BY_KEY[args.preset]) if args.preset else 0
+    cfg.apply_preset(idx, vision_fallback=bool(args.preset))
 
     if args.max_seq is not None:
         cfg.max_seq = args.max_seq
@@ -844,12 +971,11 @@ def main(argv: List[str]) -> int:
         cfg.vit_split = args.vit_split
     if args.embed is not None:
         cfg.embed_file = args.embed
-    elif embed_bf16_ready(cfg.model_dir):
-        cfg.embed_file = "qwen4_embed_bf16.bin"
+        cfg.auto_embed = False
     if args.engram is not None:
         cfg.engram_file = args.engram
-    elif engram_bf16_ready(cfg.model_dir):
-        cfg.engram_file = "qwen4_engram_bf16.bin"
+        cfg.auto_engram = False
+    cfg.refresh_tables()
     if args.mtp is not None:
         cfg.mtp_k = args.mtp
     if args.router_bias is not None:
@@ -861,7 +987,7 @@ def main(argv: List[str]) -> int:
             print("Launch cancelled.")
             return 0
 
-    return launch_server(cfg, dry_run=args.dry_run)
+    return launch_server(cfg, dry_run=args.dry_run, require_features=not args.preset)
 
 
 if __name__ == "__main__":
