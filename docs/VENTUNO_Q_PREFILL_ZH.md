@@ -232,7 +232,7 @@ bash bench_v75_prefill.sh . ~/ventuno-q-qwen4/models/qwen4-packed repeat-2k 2048
 
 ## Direct FP16 HMX 预填充
 
-Linux v75 构建可用 `Q4_PREFILL_HMX=fp16` 启用。Q4、Q8 和 BF16 投影共用单平面 FP16 HMX 内核，按 token 缩放激活，并在一个提交中处理最多 128 个 token。Macro-MoE 在首个预填块可合批提交最多四个专家切片，后续块使用单切片提交。DeltaNet 的两个 64-token WY 块共用 VTCM 中的状态，离开 DSP 路径前将状态写回。密集 FlashAttention 在连续的前 2,048 个 token 内使用 HMX 和 HVX，后续稀疏 QSA 使用现有 CPU 选择和注意力内核。FP16 舍入可能改变 logits 和专家路由。默认的 `Q4_PREFILL_HMX=on` 使用原有整数重建 HMX 路径。
+Linux v75 构建可用 `Q4_PREFILL_HMX=fp16` 启用。Q4、Q8 和 BF16 投影共用单平面 FP16 HMX 内核，按 token 缩放激活，并在一个提交中处理最多 128 个 token。Macro-MoE 在首个预填块可合批提交最多四个专家切片，后续块使用单切片提交。DeltaNet 的两个 64-token WY 块共用 VTCM 中的状态，离开 DSP 路径前将状态写回。密集 FlashAttention 在连续的前 2,048 个 token 内使用 HMX 和 HVX。稀疏 QSA 默认走 CPU，可用 `Q4_PF_QSA_HMX=1` 启用 DSP 稀疏注意力。FP16 舍入可能改变 logits 和专家路由。默认的 `Q4_PREFILL_HMX=on` 使用原有整数重建 HMX 路径。
 
 板端使用 Q4 dense、BF16 embedding 和 Engram、四个 A78C 计算线程、`--cache-mb 1792 --t2-mb 4096 --router-bias 0 --mtp 0`。下表的 2K 速度取自最终构建，每轮启动新进程，关闭诊断。
 
@@ -245,7 +245,18 @@ Fast 的 FlashAttention 阶段为 0.57 s，DeltaNet 状态更新为 1.39–1.40 
 
 `Q4_PF_HC_NPU` 控制 128-token 批次中由 DSP 处理的 HC token 数。交接构建上，104 和 112 的 Fast 2K 中位时间分别为 12.17 s 和 12.19 s，128 实测 12.77 s。默认值为 104。`Q4_PF_MOE_LIST=0` 可用于对照单切片提交。`Q4_PF_HMX_DMA=1` 对可容纳在双缓冲中的权重 tile 启用 User DMA。 同配置 2K Fast 对照中，L2 取权重为 12.42 s，User DMA 为 12.44 s，隐藏向量、DeltaNet 状态哈希和生成结果一致。默认使用 L2 取权重。
 
-4K Needle 使用 `--needle-bench 4096 --needle-pos 2048`。原主线用时 72.22 s（56.72 tok/s），本构建用时 33.23 s（123.27 tok/s）。两者都召回 `849271.`，八个生成 token 的 ID 相同。启用后续块合批时板端曾重启，关闭后通过这项回归。2K 默认 HMX 对照的隐藏状态哈希均为 `cf3add0ae8c77dc7`，首 token、logit 和生成 ID 一致。 服务端在 3,510-token 请求中取消预填后提交了已完成的 2,048-token 宏批，生成 0 个 token。后续请求继续生成 8 个 token，清空会话后也可正常生成。
+首版 Direct FP16 的 4K Needle 使用 `--needle-bench 4096 --needle-pos 2048`。原主线用时 72.22 s（56.72 tok/s），Direct FP16 用时 33.23 s（123.27 tok/s）。两者都召回 `849271.`，八个生成 token 的 ID 相同。启用后续块合批时板端曾重启，关闭后通过这项回归。2K 默认 HMX 对照的隐藏状态哈希均为 `cf3add0ae8c77dc7`，首 token、logit 和生成 ID 一致。服务端在 3,510-token 请求中取消预填后提交了已完成的 2,048-token 宏批，生成 0 个 token。后续请求继续生成 8 个 token，清空会话后也可正常生成。
+
+### 稀疏 QSA 的 HMX 加速
+
+CPU 继续为每个 query 选出 top-512 个块。DSP 按 64 个 key 读取 FP16 K/V，用 HMX 计算 QKᵀ 和 PV，并由 HVX 在 online softmax 中应用选块掩码和因果掩码。结果在 DSP 上直接进入 `fa_o`。该路径覆盖 4,096 个 token 以内符合批次条件的文本预填。
+
+| VENTUNO Q 用例 | CPU 稀疏注意力 | HMX 稀疏注意力 | 第二段 2K 的注意力 |
+| --- | ---: | ---: | ---: |
+| 4,096-token Fast Needle，两轮 A/B | 33.40–33.44 s / 122.48–122.65 tok/s | 26.17–26.24 s / 156.08–156.53 tok/s | 9.13–9.16 → 2.14–2.16 s |
+| 4,225-token Stock Needle | 39.41 s / 107.22 tok/s | 32.33 s / 130.69 tok/s | 9.14 → 2.16 s |
+
+所有配对测试均召回 `849271.`，每对的八个生成 token ID 均一致。Stock 用例超过 4K 的最后 129 个 token 走 CPU 注意力。板端 verifier 零失败，掩码算子相对 FP32 参考的峰值归一化最大误差为 0.152%。`Q4_PF_QSA_HMX=check` 对比了 4K 的 20 个采样批次，CPU 与 DSP 的相对 L2 误差为 0.283–0.458%。2,073-token 用例的 25-query 尾批覆盖 10 个全注意力层，误差为 0.300–0.483%，生成 ID 与 CPU 对照一致。启用 HMX 的稀疏段中，隐藏向量和 recurrent 状态哈希会随浮点舍入变化。[README 复测命令](../README.md#quick-start-ventuno-q--hexagon-v75-linux)
 
 ### 板载 NVMe 直读
 
