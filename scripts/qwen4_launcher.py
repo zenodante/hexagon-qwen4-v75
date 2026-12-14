@@ -718,8 +718,9 @@ def wait_and_print_ready(cfg: LaunchConfig, stop_ev: threading.Event) -> None:
                     print(clr("========================================================================", C.GREEN))
                     print(clr(f"  [READY] Qwen4-35B-A3B Server Active ({cfg.preset().title})", C.BOLD, C.GREEN))
                     print(f"    Local URL : http://127.0.0.1:{cfg.port}")
+                    print(f"    OpenAI API: http://127.0.0.1:{cfg.port}/v1 (model: qwen4-35b-a3b)")
                     if cfg.bind == "0.0.0.0" and lan_ip != "127.0.0.1":
-                        print(f"    LAN URL   : http://{lan_ip}:{cfg.port}")
+                        print(f"    LAN URL   : http://{lan_ip}:{cfg.port}/v1")
                     print(
                         f"    Status    : loaded={data.get('loaded')} npu={data.get('npu_ready')} "
                         f"mode={data.get('mode')} top_k={data.get('top_k')} eq4={data.get('eq4')} "
@@ -728,11 +729,11 @@ def wait_and_print_ready(cfg: LaunchConfig, stop_ev: threading.Event) -> None:
                         f"vision={data.get('vision_file')}({data.get('vit_split')}%)"
                     )
                     print(clr("  Quick Test Commands:", C.CYAN))
-                    print(f"    curl -s http://127.0.0.1:{cfg.port}/v1/status")
+                    print(f"    curl -s http://127.0.0.1:{cfg.port}/v1/models")
                     print(
-                        f"    curl -N http://127.0.0.1:{cfg.port}/v1/chat "
+                        f"    curl -s http://127.0.0.1:{cfg.port}/v1/chat/completions "
                         f"-H 'Content-Type: application/json' "
-                        f"-d '{{\"message\":\"Explain Hexagon HVX in 2 sentences.\",\"max_tokens\":64}}'"
+                        f"-d '{{\"model\":\"qwen4-35b-a3b\",\"messages\":[{{\"role\":\"user\",\"content\":\"Explain Hexagon HVX in 2 sentences.\"}}],\"max_tokens\":64}}'"
                     )
                     print(clr("  Press Ctrl+C to stop gracefully and release Hexagon NPU resources.", C.DIM))
                     print(clr("========================================================================", C.GREEN))

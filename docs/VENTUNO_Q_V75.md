@@ -411,11 +411,54 @@ ADSP_LIBRARY_PATH="$HOME/hexagon-qwen4;/usr/lib/rfsa/adsp;/dsp/cdsp" \
   --prompt "Write a concise C11 lock-free ring buffer (SPSC) using stdatomic.h."
 
 # Multimodal Vision (Dual-Chip lossless Q8 ViT: 3.83 s on 448x256, ~7.8 tok/s decode;
-# add `--vision qwen4_vision_q4.bin --vit-split 75` for 277 MB Q4 mode at 3.71 s)
+# add `--vision qwen4_vision_q4.bin` for 277 MB Q4 HMX mode at 2.37-2.46 s, auto --vit-split 90)
 ADSP_LIBRARY_PATH="$HOME/hexagon-qwen4;/usr/lib/rfsa/adsp;/dsp/cdsp" \
 "$HOME/hexagon-qwen4/qwen4_ventuno" \
   --dir "$QWEN4_PACKED_DIR" --dense qwen4_dense_q4.bin \
   --npu --threads 4 --cache-mb 2100 --t2-mb 4096 \
   --top-k 4 --eq4 --mtp 2 --spec-p 2 --image-rgb /tmp/image_448x256.rgb --chat --gen 256 \
   --prompt "Describe this image in detail."
+```
+
+---
+
+## 4. Long-Context Stability, `.kvswap` Stress & 17-Minute HMX Thermal Soak
+
+Measured back-to-back on physical VENTUNO Q (`af2c3f8`, Dual-BF16, `--npu --threads 4 --cache-mb 2100 --t2-mb 4096 --prewarm --top-k 4 --eq4 --mtp 2`, default `--lm-split 55`):
+
+| Workload | Context / Needle Pos | Prefill Speed | Decode Speed | Exact Recall | HMX Fallbacks |
+| --- | --- | ---: | ---: | :---: | ---: |
+| **4K Needle** | `4,096` tok (`pos=2,048`) | **`56.71 tok/s`** (`72.23 s`) | **`10.30 tok/s`** (`mtp=0`) | **`849271.`** (logit `20.94`) | `0` |
+| **16K Needle (QSA active)** | `16,384` tok (`pos=8,192`) | **`51.72 tok/s`** (`316.79 s`) | **`8.03 tok/s`** | **`849271.`** (logit `23.51`) | `0` (`68,992` calls) |
+| **32K Needle + `.kvswap` stress** | `32,768` tok (`pos=16,384`, `--kvswap-test 128`) | **`48.44 tok/s`** (`676.49 s`) | **`6.28 tok/s`** | **`849271.`** (logit `23.16`) | `0` (`~138K` calls) |
+
+- **17-Minute Continuous Thermal & Clock Telemetry (`1,024 s` uninterrupted HMX + A78C + NVMe load)**:
+  - **Hexagon CDSP / HMX (`nsp-0-0-1/0-1-1-thermal`)**: `35.1°C` idle → stabilized at **`40.3–42.5°C`** (peak `42.5°C`).
+  - **Cortex-A78C (`cpu-0-3-1-thermal`)**: `36.0°C` idle → stabilized at **`43.5–45.7°C`** (peak `45.7°C`).
+  - **LPDDR5 (`ddrss-1-thermal`)**: `35.4°C` idle → stabilized at **`40.3–42.1°C`**.
+  - **Zero Throttling**: A78C held **`2,112 MHz`** across all 34 samples; Chunk 1 (`16.51 s`) vs Chunk 16 at minute 16 (`16.53 s`) showed **`0.1%`** HMX time variance.
+  - **RAM Headroom**: `MemAvailable` stayed at **`5,356–5,573 MB`** throughout the entire 32K + `.kvswap` run.
+
+---
+
+## 5. Standard OpenAI-Compatible API (`GET /v1/models`, `POST /v1/chat/completions`)
+
+Implemented in [`src/qwen4_openai.h`](../src/qwen4_openai.h) and routed in [`src/qwen4_serve.h`](../src/qwen4_serve.h) alongside the legacy `/v1/chat` endpoint:
+
+- **`GET /v1/models`**: Returns OpenAI model list (`id: "qwen4-35b-a3b"`).
+- **`POST /v1/chat/completions`**:
+  - Supports `stream: true|false`, `messages[]` (`system`/`developer`/`user`/`assistant`/`tool`, including `content` string or text-part array), `temperature`, `max_tokens` / `max_completion_tokens`, `enable_thinking` / `think`, and `Authorization` CORS headers.
+  - **Automatic Prefix KV Cache Reuse**: Tracks exact committed token IDs in the live KV state (`g_srv.oai_ids[]`), skipping re-prefill on matching multi-turn prefixes and reporting `usage.prompt_tokens_details.cached_tokens`.
+  - **Tool Calling (`tools[]` → `tool_calls`)**: Formats OpenAI function schemas into Qwen4's `<tools>` system block using true `Q4_TOK_TOOL_CALL_S/E` control tokens, parses both JSON and Qwen4 native XML `<function=...><parameter=...>` tool calls, emits OpenAI `tool_calls` (streaming `delta.tool_calls` and non-streaming `message.tool_calls`) with `finish_reason: "tool_calls"`, separates thinking into `reasoning_content`, and supports multi-turn `role: "tool"` responses.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="local")
+resp = client.chat.completions.create(
+    model="qwen4-35b-a3b",
+    messages=[{"role": "user", "content": "Explain Hexagon HVX in 2 sentences."}],
+    temperature=0.6,
+)
+print(resp.choices[0].message.content)
 ```

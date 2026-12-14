@@ -56,6 +56,9 @@ typedef struct {
     q4_mtp_t   mtp;
     float *logits;   /* 4 * Q4_VOCAB floats (supports up to B=4 MTP verify) */
     float *verify_H; /* 4 * Q4_CD floats */
+    int32_t *oai_ids; /* Committed token IDs in live KV cache for OpenAI automatic prefix reuse */
+    int      oai_n_ids;
+    int      oai_cap;
     double last_tok_s;
     double last_active_s;
     _Atomic int abort_gen;
@@ -609,6 +612,7 @@ static void srv_unload_locked(void) {
     g_srv.verify_H = NULL;
     g_srv.loaded = 0;
     g_srv.active_state_id[0] = 0;
+    g_srv.oai_n_ids = 0;
     HEXA_LOG("[HEXA-SRV] Model unloaded (MemAvail=%ld MB)", get_mem_avail_mb());
 }
 
@@ -1317,6 +1321,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     }
     g_srv.busy = 1;
     g_srv.busy_kind = 1;
+    g_srv.oai_n_ids = 0;
     snprintf(g_srv.running_state_id, sizeof(g_srv.running_state_id), "%s", session_id);
     g_srv.discard_running_state = 0;
     atomic_store(&g_srv.abort_gen, 0);
@@ -1342,6 +1347,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
         q4_mtp_reset(&g_srv.mtp);
         g_srv.has_autosave = 0;
         g_srv.active_state_id[0] = 0;
+        g_srv.oai_n_ids = 0;
         srv_unlink_autosave();
         if (session_id[0]) {
             char sp[512], kvp[540], psp[540];
@@ -2096,6 +2102,8 @@ static void handle_title_req(int cfd, const char *body) {
     send_json_resp(cfd, 200, resp);
 }
 
+#include "qwen4_openai.h"
+
 #define Q4_HTTP_MAX_REQ (16 * 1024 * 1024 + 16384)
 
 static void *client_thread(void *arg) {
@@ -2159,9 +2167,11 @@ static void *client_thread(void *arg) {
             "HTTP/1.1 204 No Content\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: Content-Type\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
             "Connection: close\r\n\r\n";
         send_all(cfd, opt, strlen(opt));
+    } else if (strncmp(req, "GET /v1/models", 14) == 0) {
+        handle_oai_models(cfd);
     } else if (strncmp(req, "GET /v1/status", 14) == 0 || strncmp(req, "GET /health", 11) == 0) {
         pthread_mutex_lock(&g_srv.mu);
         int loaded = g_srv.loaded, loading = g_srv.loading, busy = g_srv.busy;
@@ -2247,6 +2257,7 @@ static void *client_thread(void *arg) {
         }
         g_srv.has_autosave = 0;
         g_srv.active_state_id[0] = 0;
+        g_srv.oai_n_ids = 0;
         srv_unlink_autosave();
         pthread_mutex_unlock(&g_srv.mu);
         send_json_resp(cfd, 200, "{\"reset\":true}");
@@ -2286,6 +2297,7 @@ static void *client_thread(void *arg) {
                     rc = srv_state_load_file(&g_srv.model, &g_srv.mtp, path);
                     if (rc == 0) {
                         g_srv.has_autosave = 0;
+                        g_srv.oai_n_ids = 0;
                         snprintf(g_srv.active_state_id, sizeof(g_srv.active_state_id), "%s", id);
                     }
                 }
@@ -2490,6 +2502,8 @@ static void *client_thread(void *arg) {
         char js[128];
         snprintf(js, sizeof(js), "{\"mode\":\"%s\"}", is_q4 ? "4bit" : "8bit");
         send_json_resp(cfd, 200, js);
+    } else if (strncmp(req, "POST /v1/chat/completions", 25) == 0) {
+        handle_oai_chat_completions(cfd, body, body_len);
     } else if (strncmp(req, "POST /v1/chat", 13) == 0) {
         handle_chat_sse(cfd, body, body_len);
     } else {
