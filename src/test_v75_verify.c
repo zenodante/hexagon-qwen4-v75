@@ -478,6 +478,42 @@ int main(void) {
                    b, resp.dsp_us, resp.reserved, resp.status);
             if (!resp.dsp_us || resp.status || resp.reserved == 0) g_failures++;
         }
+        /* Q4_OP_HC_COLLAPSE_LARGE HMX bit-exact check (8192->256 + silu + fused 256->8192 collapse) */
+        {
+            const uint32_t dw_off = 0u, ds_off = 256u * 4096u, db_off = ds_off + 256u * 128u * 2u;
+            const uint32_t uw_off = (db_off + 256u * 128u * 2u + 127u) & ~127u;
+            const uint32_t us_off = uw_off + 8192u * 128u, ub_off = us_off + 8192u * 4u * 2u;
+            uint16_t *ds = (uint16_t *)(wbuf + ds_off), *db = (uint16_t *)(wbuf + db_off);
+            uint16_t *us = (uint16_t *)(wbuf + us_off), *ub = (uint16_t *)(wbuf + ub_off);
+            for (uint32_t i = 0; i < 256u * 128u; i++) {
+                ds[i] = f32_to_bf16(0.0012f * (1 + i % 17));
+                db[i] = f32_to_bf16(-0.002f * (i % 19));
+            }
+            for (uint32_t i = 0; i < 8192u * 4u; i++) {
+                us[i] = f32_to_bf16(0.0025f * (1 + i % 13));
+                ub[i] = f32_to_bf16(-0.004f * (i % 23));
+            }
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.hdr.op = Q4_OP_NOP;
+            dq_call_bufs(q, &cmd, &flw, 1);
+            const int bs[] = {32, 48, 64};
+            for (int bi = 0; bi < 3; bi++) {
+                int b = bs[bi];
+                for (int i = 0; i < b * 8192; i++) x_all[i] = sinf(0.009f * i) * 0.5f;
+                uint32_t x_bytes = (uint32_t)b * 8192u * 4u;
+                uint32_t y_off   = (x_bytes + 127u) & ~127u;
+                memset(&cmd, 0, sizeof(cmd));
+                cmd.hc.op = Q4_OP_HC_COLLAPSE_LARGE;
+                cmd.hc.batch = (uint32_t)b;
+                cmd.hc.down_w_va = wva + dw_off; cmd.hc.down_s_va = wva + ds_off; cmd.hc.down_b_va = wva + db_off;
+                cmd.hc.up_w_va   = wva + uw_off; cmd.hc.up_s_va   = wva + us_off; cmd.hc.up_b_va   = wva + ub_off;
+                cmd.hc.x_off = 0u; cmd.hc.y_off = y_off;
+                resp = dq_call(q, &cmd, io_fd, 0, x_bytes);
+                printf("  [HMX HC_COLLAPSE] B=%d dsp_us=%u hmx_us=%u mismatches=%d\n",
+                       b, resp.dsp_us, resp.reserved, resp.status);
+                if (!resp.dsp_us || resp.status || resp.reserved == 0) g_failures++;
+            }
+        }
     }
 #endif
 

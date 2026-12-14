@@ -207,3 +207,25 @@ bash bench_v75_prefill.sh . ~/ventuno-q-qwen4/models/qwen4-packed repeat-2k 2048
 | + 方向 1（分担比再平衡） | `52.02 s` (`39.37 tok/s`) | `59.97 s` (`34.15 tok/s`) | — | — |
 | + 方向 2（4-Head `FA_SDOT`） | `49.78 s` (`41.14 tok/s`) | `57.87 s` (`35.39 tok/s`) | `108.45 s` (`37.77 tok/s`) | 精确召回 `849271.` |
 | **+ 方向 3（广义纯 HVX HMX + 三波/双波 + 暖块溢出修复，默认开启）** | **`39.58 s` (`51.75 tok/s`, `+42.8%`)** | **`45.22 s` (`45.29 tok/s`, `+48.7%`)** | **`83.25 s` (`49.20 tok/s`)** | **`6,664` 次调用 / `16.36 亿` FP32 零位差 (`b6be7772f99e4f60`)，`test_v75_verify` `failures=0`** |
+| **+ 第三阶段极限推进（混合 HMX `hc_up` + 3 波 FA Q8 + FP16 DeltaNet + 100% NPU 隐藏 `sh_exp` + NPU/并行 PLE）** | **`33.95 s` (`60.32 tok/s`, `+66.4%`)** | **`39.67 s` (`51.63 tok/s`, `+69.6%`)** | **`72.23 s` (`56.71 tok/s`)** | **`8,600` 次调用 / `19.32 亿` FP32 零位差，重复校验逐位一致，`849271.` 精确召回** |
+
+---
+
+## 第三阶段极限推进：突破 60 tok/s 预填充与 Q4 视觉编码器 HMX（51.75 → 60.32 tok/s）
+
+针对 `51.75 tok/s` 剖面中的剩余瓶颈逐项击破，最终在实体 VENTUNO Q 上实现 **2K Fast `60.32 tok/s` / 2K Stock `51.63 tok/s` / 4K Needle `56.71 tok/s` / Q4 ViT `2.37 s`（1.90×）**：
+
+1. **混合 HMX `Q4_OP_HC_COLLAPSE_LARGE`**（[`src/qwen4_hmx.h`](../src/qwen4_hmx.h), [`src/qwen4_skel.c`](../src/qwen4_skel.c)）：`hc_down (8192→256)` 仅 8 个输出 tile，保留在 HVX（`1.75 ms`）；`hc_up (256→8192)` + 融合 `sigmoid(mv) * Hn_all` 跨流归约（256 tiles × 4 groups）迁移至 HMX（`~0.84–2.06 ms`），`hc` 从 `6.34 s` 降至 **`5.89 s`**，与 HVX 逐位一致。
+2. **双波 `la_out / fa_o` 异构均衡（64 HMX + 16 HVX || 36 + 12 CPU）**：消除原 `64+32` 第二波 CPU 空等，`gemm` 等待从 `1.66 s` 降至 **`0.47 s`**。
+3. **3 波 `FA` Q8 卸载（0 额外 IOVA）**：`fa_k` 与 `fa_v` 本已在 DSP `rpcmem`（Q8 `g64`），直接复用 `Q4_OP_Q8_GEMM_LARGE` 组成三波均衡（Wave 1 `fa_q[0..63]` || CPU `quantize+fa_k[64..127]+fa_v[96..127]`；Wave 2 `fa_q[64..127]` || CPU `fa_v[64..95]+qsa_qk[0..79]`；Wave 3 DSP `Q8(fa_k+fa_v)[0..63]` || CPU `qsa_qk[80..127]`），`fa_p` 从 `4.95 s` 压至 **`2.84 s`**。
+4. **ARMv8.2-A 原生 FP16 NEON DeltaNet 状态更新（`Q4_PF_FP16=1`，默认开启）**：将 `dn_gemm_nt_128_f16` 与 `dn_state_rank_update_f16` 引入 Chunkwise WY DeltaNet（32 KB L1D 常驻 `S_h[128][128]` + 8 路 `vfmaq_f16`），`la_state` 从 `4.10 s` 降至 **`3.42 s`**，4K Needle `849271.` 召回稳定无损。
+5. **100% NPU `shared_expert` 异步双缓冲隐藏于 CPU `router` 背后**：提前完成 `quantize_x + deinterleave_qx`，在独立 `pthread` 上以双缓冲 ping-pong 调度 32 波 `B=64` HMX `shared_expert`（`1.58 s`）与 CPU `router`（4×4 FP16/FP32 寄存器分块）完全并发执行，将 `shexp` 暴露耗时从 `1.53 s` 压至 **`0.02 s`**。
+6. **PLE Engram NPU 卸载 + 去 `memmove` 并行化**：在 `run_ple_engram_batch` 中将批大小提升至 `cb=64`，`key_proj (8192×2048)` 卸载至 NPU 与 CPU `value_proj` 并行，用 9 帧前导滑动窗口彻底消除每 token `262 KB memmove` 并并行化 `rmsnorm + conv1d`，`ple` 从 `0.98 s` 降至 **`0.55 s`**。
+7. **Q4 视觉编码器（ViT）全形状 HMX 泛化**：将 `q4_hmx_shape` 扩展至 `K ∈ [256, 4608]`（256 对齐，`HMX_MAX_G=72`）及 `M % 16 == 0` 尾行处理（覆盖 `fc1 M=4304` 与 `K=1280/4352/4608` 全部 110 个 Q4 ViT 矩阵），自动将 Q4+HMX 默认 `--vit-split` 调至 `90%`。实体板 `arch-overview.png (448×256 → 112 visual tokens)` 实测：
+   - `HMX=off (--vit-split 72)`: **`4.50 s`**（TTFT `9.19 s`）
+   - `HMX=on (--vit-split 86 / 92)`: **`2.40 s` / `2.37 s`（1.90× 提速**，视觉预填充 `3.80 s`，TTFT 降至 `6.21 s`）
+   - `HMX=check (--vit-split 100)`: 全 110 个矩阵 **0 `[ViT-HMX] WARNING`、逐位 0 误差**。
+8. **解码端微调（`--lm-split 55` 默认、`--mtp 2` vs `3` 及 `Q4LP` 复测）**：
+   - 将 Linux v75 默认 `g_lm_split_pct` 调为 **`55`**（实测 `lm_head` 从 `7.9 → 7.1 ms/tok` 达到 NPU/CPU 最优均衡，同时保持 `1,225` Tier-1 槽位 / `2,067 MB`）。
+   - `--mtp 2` 仍是四任务均值最优（`12.87 tok/s`，JSON `14.45 tok/s`），`--mtp 3`（默认阈值 `2.6/1.5`）在 C/EN/ZH 上领先（`13.38 / 12.66 / 12.18 tok/s`）。
+   - `Q4LP` 在新引擎下复测：`loop-auto` **`10.56 tok/s`**（`T_avg=1.85`）、`loop-t2` **`11.00 tok/s`**、`loop-t3` **`8.76 tok/s`**。

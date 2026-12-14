@@ -442,7 +442,16 @@ static void *q4v_npu_tile_thread(void *arg) {
             n_txb = 2;
         }
         npu_dq_submit(npu, &cmd, txb, n_txb);
-        npu_dq_wait(npu);
+        q4_npu_resp_t r = npu_dq_wait(npu);
+#ifdef Q4_EXPERIMENTAL_HMX
+        if (c->bits == 4 && npu->hmx_mode && q4_hmx_batch((uint32_t)cb) && q4_hmx_shape((uint32_t)c->K, (uint32_t)c->cm)) {
+            if (r.status != 0) {
+                fprintf(stderr, "[ViT-HMX] WARNING M=%d K=%d B=%d mismatches=%d\n", c->cm, c->K, cb, r.status);
+            }
+        }
+#else
+        (void)r;
+#endif
 
         const float *y_src = (const float *)(npu->io_buf + y_off);
         const float *bias  = c->bias ? (c->bias + c->r0) : NULL;
@@ -485,10 +494,15 @@ static int q4v_gemm_q8_npu(cpu_pool_t *pool, const q4v_q8mat_t *m, const float *
     if (chunk_M < 4) return 0;
     if (chunk_M < M) chunk_M &= ~3;
 
-    /* Dual-Chip split when entire matrix fits in 1 miss_buf chunk and B >= 128! */
+    /* Dual-Chip split when entire matrix fits in 1 miss_buf chunk and B >= 128!
+     * With HMX enabled on Q4 ViT, NPU runs ~3x faster so boost default 72% -> 86%! */
     int B_npu = B;
-    if (chunk_M == M && B >= 128 && g_q4v_npu_pct > 0 && g_q4v_npu_pct < 100) {
-        B_npu = ((B * g_q4v_npu_pct) / 100) & ~3;
+    int eff_pct = g_q4v_npu_pct;
+#ifdef Q4_EXPERIMENTAL_HMX
+    if (bits == 4 && npu->hmx_mode && eff_pct == 72) eff_pct = 90;
+#endif
+    if (chunk_M == M && B >= 128 && eff_pct > 0 && eff_pct < 100) {
+        B_npu = ((B * eff_pct) / 100) & ~3;
         if (B_npu < 64) B_npu = 64;
         if (B_npu > B)  B_npu = B;
     }

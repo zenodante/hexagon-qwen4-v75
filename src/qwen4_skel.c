@@ -5142,9 +5142,17 @@ static void dsp_queue_loop(void *arg) {
             g_cur_gemv.batch  = (uint32_t)B;
             g_cur_gemv.x_off  = g_cur_hc.x_off;
             dispatch_hvx(JOB_QUANT_Q4_L);
+#ifdef Q4_EXPERIMENTAL_HMX
+            if (!hmx_hc_collapse(&resp)) {
+                dispatch_hvx(JOB_HC_L_DOWN);
+                dispatch_hvx(JOB_HC_L_SILU);
+                dispatch_hvx(JOB_HC_L_UP_COLL);
+            }
+#else
             dispatch_hvx(JOB_HC_L_DOWN);
             dispatch_hvx(JOB_HC_L_SILU);
             dispatch_hvx(JOB_HC_L_UP_COLL);
+#endif
             tx_bufs[0].fd      = g_io_fd;
             tx_bufs[0].offset  = g_cur_hc.y_off;
             tx_bufs[0].size    = (uint32_t)B * Q4_D * 4u;

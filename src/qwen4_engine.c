@@ -581,7 +581,7 @@ typedef struct {
 } dense_file_t;
 
 #if defined(Q4_LINUX_NPU)
-static int g_lm_split_pct = 40; /* % of lm_head rows on Hexagon v75 (40/60 balances 4xHVX vs 4xA78C Q6S & preserves T1=1208 slots) */
+static int g_lm_split_pct = 55; /* % of lm_head rows on Hexagon v75 (55/45 minimizes lm_head 7.1 ms/tok with T1=1225 slots) */
 #else
 static int g_lm_split_pct = 50; /* % of lm_head rows on Hexagon v79 (50% = 1 rpcmem chunk + 50% Oryon Q6S!) */
 #endif

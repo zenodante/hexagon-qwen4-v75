@@ -44,8 +44,8 @@ static inline int q4_hmx_batch(uint32_t b) {
     return b >= 20u && b <= Q4_GEMM_L_MAX_B;
 }
 static inline int q4_hmx_shape(uint32_t in_dim, uint32_t out_dim) {
-    return (in_dim == 512u || in_dim == 2048u || in_dim == 4096u) &&
-           out_dim >= 32u && (out_dim & 31u) == 0u;
+    return in_dim >= 256u && in_dim <= 4608u && (in_dim & 255u) == 0u &&
+           out_dim >= 32u && (out_dim & 15u) == 0u;
 }
 #endif
 

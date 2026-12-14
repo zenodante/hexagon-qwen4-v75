@@ -2,11 +2,12 @@
  * Multiply W[32,64] by X[64,32] transposed relative to the host view.
  * Every plane is integral and bounded by 64*8*3 = 1536, including partial
  * sums. The original g64 scaling and exact HVX FP32 reduction tree stay on HVX.
- * Supports K in {512, 2048, 4096}, M % 32 == 0, B in q4_hmx_batch(B), covering:
- *   - Q4_OP_Q4_GEMM_LARGE: la_qkv (2048->8192), fa_q (2048->8192), la_z (2048->4096),
- *                          la_out (4096->2048), fa_o (4096->2048)
- *   - Q4_OP_MOE_Q4_MACRO:  gate+up (2048->512 x 2, single X-pack) + down (512->2048) */
-enum { HMX_WORKERS = N_HVX_THREADS-1, HMX_SLOTS = 2*HMX_WORKERS, HMX_MAX_G = 64 };
+ * Supports K in {256, 512, 2048, 4096, 8192}, M % 32 == 0, B in q4_hmx_batch(B), covering:
+ *   - Q4_OP_Q4_GEMM_LARGE:     la_qkv (2048->8192), fa_q (2048->8192), la_z (2048->4096),
+ *                              la_out (4096->2048), fa_o (4096->2048)
+ *   - Q4_OP_MOE_Q4_MACRO:      gate+up (2048->512 x 2, single X-pack) + down (512->2048)
+ *   - Q4_OP_HC_COLLAPSE_LARGE: hc_down (8192->256, 1-bt x[128] reuse) + fused hc_up (256->8192) */
+enum { HMX_WORKERS = N_HVX_THREADS-1, HMX_SLOTS = 2*HMX_WORKERS, HMX_MAX_G = 72 };
 typedef struct {
     uint16_t w[32][2048];
     uint16_t y[2][32][3][1024];
@@ -19,6 +20,7 @@ typedef struct {
     int32_t correction[2][HMX_MAX_G][32];
     float scale[2][HMX_MAX_G][32], sum[2][HMX_MAX_G][32];
     HVX_Vector terms[HMX_WORKERS][2][32][32];
+    HVX_Vector hc_acc[HMX_WORKERS][2][32];
     uint16_t digits[256][3];
 } hmx_scratch_t;
 
@@ -27,13 +29,17 @@ typedef struct {
     const uint16_t *s_base;
     const uint16_t *z_base;
     float          *y_base;
-    int K, M, B;
-    int ntiles;   /* M / 32 */
-    int ng_tot;   /* K / 64 (8, 32, or 64) */
-    int ng_c;     /* groups per HMX chunk: 8 (K=512) or 32 (K=2048, 4096) */
-    int nchunks;  /* 1 (K=512, 2048) or 2 (K=4096) */
-    int row_vecs; /* K / 256 (2, 8, or 16) */
-    int nvecs_c;  /* ng_c / 4 (2 or 8) */
+    const float    *hc_hn;    /* non-NULL when hc_fuse == 1 */
+    int K, M, B;              /* B for this pass (<=32 when K==8192, else <=64) */
+    int b_off;                /* starting token offset in g_sc / y_base */
+    int x_stride_g;           /* 64 (for K<=4096, 2 bt) or 128 (for K==8192, 1 bt) */
+    int ntiles;               /* M / 32 (or 64 d_tiles when hc_fuse == 1) */
+    int ng_tot;               /* K / 64 (4, 8, 32, 64, or 128) */
+    int ng_c;                 /* groups per HMX chunk: 4, 8, or 32 */
+    int nchunks;              /* 1, 2, or 4 (or 4 streams when hc_fuse == 1) */
+    int row_vecs;             /* K / 256 (1, 2, 8, 16, or 32) */
+    int nvecs_c;              /* ng_c / 4 (1, 2, or 8) */
+    int hc_fuse;              /* 1 = fused hc_up (256->8192) + sigmoid*Hn collapse -> Y[B][2048] */
 } hmx_job_t;
 
 static hmx_scratch_t *g_hmx;
@@ -41,6 +47,19 @@ static hmx_job_t g_hmx_job;
 static uint32_t g_hmx_mode, g_hmx_io_size;
 static atomic_uint hmx_ready[HMX_SLOTS], hmx_done[HMX_SLOTS];
 static unsigned hmx_bad[HMX_WORKERS];
+
+static inline uint16_t *hmx_x_ptr(int bt, int g, int p) {
+    return g_hmx->x[0][0][0] + (((size_t)bt * (size_t)g_hmx_job.x_stride_g + (size_t)g) * 3u + (size_t)p) * 2048u;
+}
+static inline int32_t *hmx_corr_ptr(int bt, int g) {
+    return g_hmx->correction[0][0] + ((size_t)bt * (size_t)g_hmx_job.x_stride_g + (size_t)g) * 32u;
+}
+static inline float *hmx_scale_ptr(int bt, int g) {
+    return g_hmx->scale[0][0] + ((size_t)bt * (size_t)g_hmx_job.x_stride_g + (size_t)g) * 32u;
+}
+static inline float *hmx_sum_ptr(int bt, int g) {
+    return g_hmx->sum[0][0] + ((size_t)bt * (size_t)g_hmx_job.x_stride_g + (size_t)g) * 32u;
+}
 
 static int hmx_power(int up) {
     HAP_power_request_t p = {0};
@@ -125,6 +144,7 @@ static inline void hmx_transpose_16x32_to_x(HVX_Vector *f, HVX_Vector *tmp, HVX_
  * q1 = round(q0 * 4681 / 32768), d1 = q0 - 7*q1, d2 = q1 -> exact bit-for-bit balanced base-7! */
 static void hmx_pack_x(int tid) {
     const int B = g_hmx_job.B;
+    const int b_off = g_hmx_job.b_off;
     const int ng_tot = g_hmx_job.ng_tot;
     const HVX_Vector inv7  = Q6_V_vsplat_R(0x12491249); /* 4681 = round(32768 / 7) */
     const HVX_Vector sev   = Q6_V_vsplat_R(0x00070007);
@@ -150,8 +170,8 @@ static void hmx_pack_x(int tid) {
                     uint8_t *de = ev_b + k * 128 + q * 32;
                     uint8_t *do_ = od_b + k * 128 + q * 32;
                     if (b < B) {
-                        hmx_copy32(de,  g_sc->xev_l[b] + g32);
-                        hmx_copy32(do_, g_sc->xod_l[b] + g32);
+                        hmx_copy32(de,  g_sc->xev_l[b_off + b] + g32);
+                        hmx_copy32(do_, g_sc->xod_l[b_off + b] + g32);
                     } else {
                         hmx_zero32(de);
                         hmx_zero32(do_);
@@ -170,12 +190,14 @@ static void hmx_pack_x(int tid) {
             HVX_Vector vsum = hvx_pair_sum_w(hvx_pair_sum_w(t0, t1), hvx_pair_sum_w(t2, t3));
             HVX_VectorPair dl = Q6_W_vdeal_VVR(vsum, vsum, -4);
             HVX_Vector ord = Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_hi_W(dl), Q6_V_lo_W(dl), -64));
-            *(HVX_Vector *)g_hmx->correction[bt][g] = Q6_Vw_vasl_VwR(ord, 3);
+            *(HVX_Vector *)hmx_corr_ptr(bt, g) = Q6_Vw_vasl_VwR(ord, 3);
 
+            float *sc_dst = hmx_scale_ptr(bt, g);
+            float *sm_dst = hmx_sum_ptr(bt, g);
             for (int t = 0; t < 32; t++) {
                 int b = b0 + t;
-                g_hmx->scale[bt][g][t] = (b < B) ? g_sc->xsc_l[b][g] : 0.0f;
-                g_hmx->sum[bt][g][t]   = (b < B) ? g_sc->xsx_l[b][g] : 0.0f;
+                sc_dst[t] = (b < B) ? g_sc->xsc_l[b_off + b][g] : 0.0f;
+                sm_dst[t] = (b < B) ? g_sc->xsx_l[b_off + b][g] : 0.0f;
             }
 
             for (int h = 0; h < 2; h++) {
@@ -200,9 +222,9 @@ static void hmx_pack_x(int tid) {
                     f1[2 * k + 1] = Q6_Vhf_vcvt_Vh(d1b);
                     f2[2 * k + 1] = Q6_Vhf_vcvt_Vh(q1b);
                 }
-                hmx_transpose_16x32_to_x(f0, tmp, (HVX_Vector *)(g_hmx->x[bt][g][0] + 1024 * h));
-                hmx_transpose_16x32_to_x(f1, tmp, (HVX_Vector *)(g_hmx->x[bt][g][1] + 1024 * h));
-                hmx_transpose_16x32_to_x(f2, tmp, (HVX_Vector *)(g_hmx->x[bt][g][2] + 1024 * h));
+                hmx_transpose_16x32_to_x(f0, tmp, (HVX_Vector *)(hmx_x_ptr(bt, g, 0) + 1024 * h));
+                hmx_transpose_16x32_to_x(f1, tmp, (HVX_Vector *)(hmx_x_ptr(bt, g, 1) + 1024 * h));
+                hmx_transpose_16x32_to_x(f2, tmp, (HVX_Vector *)(hmx_x_ptr(bt, g, 2) + 1024 * h));
             }
         }
     }
@@ -216,15 +238,26 @@ static inline void hmx_store_w(uint16_t *dst, HVX_Vector v) {
     *(HVX_Vector *)(dst+1024) = Q6_Vhf_vcvt_Vh(Q6_Vh_vsub_VhVh(hi, center));
 }
 
+static inline int hmx_chunk_ng(int c) {
+    if (g_hmx_job.hc_fuse) return 4;
+    int rem = g_hmx_job.ng_tot - c * 32;
+    return (rem > 32) ? 32 : rem;
+}
+
 static void hmx_pack_w(int tile, int c, hmx_slot_t *slot) {
     const int row_vecs = g_hmx_job.row_vecs;
-    const int nvecs_c  = g_hmx_job.nvecs_c;
+    const int ng_here  = hmx_chunk_ng(c);
+    const int nvecs_c  = ng_here >> 2;
+    const int w_tile   = g_hmx_job.hc_fuse ? (c * 64 + tile) : tile;
+    const int c_off    = g_hmx_job.hc_fuse ? 0 : (c * 8);
+    int r_lim = g_hmx_job.hc_fuse ? 32 : (g_hmx_job.M - tile * 32);
+    if (r_lim > 32) r_lim = 32;
     const HVX_Vector *w = (const HVX_Vector *)g_hmx_job.w_base
-                        + (size_t)tile * 32u * (size_t)row_vecs + (size_t)c * 8u;
+                        + (size_t)w_tile * 32u * (size_t)row_vecs + (size_t)c_off;
     const uint32_t f_w = (uint32_t)nvecs_c * 128u;
     const uint32_t f_s = (uint32_t)row_vecs * 128u;
-    for (int r = 0; r < 32; r += 2) {
-        if (r+4 < 32) hex_l2fetch(w + (r+4)*row_vecs, f_w, f_s, 2);
+    for (int r = 0; r < r_lim; r += 2) {
+        if (r + 4 < r_lim) hex_l2fetch(w + (r + 4) * row_vecs, f_w, f_s, 2);
         for (int j = 0; j < nvecs_c; j++) {
             HVX_VectorPair v = Q6_W_vshuff_VVR(w[(r+1)*row_vecs+j], w[r*row_vecs+j], -1);
             HVX_VectorPair lo = Q6_Wuh_vunpack_Vub(Q6_V_lo_W(v));
@@ -233,6 +266,15 @@ static void hmx_pack_w(int tile, int c, hmx_slot_t *slot) {
             hmx_store_w(slot->w[4*j+1]+r*32, Q6_V_hi_W(lo));
             hmx_store_w(slot->w[4*j+2]+r*32, Q6_V_lo_W(hi));
             hmx_store_w(slot->w[4*j+3]+r*32, Q6_V_hi_W(hi));
+        }
+    }
+    if (r_lim < 32) {
+        HVX_Vector vz = Q6_V_vzero();
+        for (int g = 0; g < ng_here; g++) {
+            for (int r = r_lim; r < 32; r += 2) {
+                *(HVX_Vector *)(slot->w[g] + r * 32)        = vz;
+                *(HVX_Vector *)(slot->w[g] + r * 32 + 1024) = vz;
+            }
         }
     }
 }
@@ -250,32 +292,43 @@ static unsigned hmx_consume_chunk(int worker, int tile, int c, int idx, unsigned
         __asm__ volatile("pause(#8)" ::: "memory");
     const hmx_slot_t *slot = &g_hmx->slot[idx];
     const int ng_tot  = g_hmx_job.ng_tot;
-    const int ng_c    = g_hmx_job.ng_c;
+    const int ng_here = hmx_chunk_ng(c);
     const int nchunks = g_hmx_job.nchunks;
     const int ntiles  = g_hmx_job.ntiles;
+    const int M       = g_hmx_job.M;
     const int B       = g_hmx_job.B;
-    const int g0      = c * 32;
-    const uint16_t *s = g_hmx_job.s_base + (size_t)tile * 32u * (size_t)ng_tot + (size_t)g0;
-    const uint16_t *z = g_hmx_job.z_base + (size_t)tile * 32u * (size_t)ng_tot + (size_t)g0;
+    const int b_off   = g_hmx_job.b_off;
+    const int hc_fuse = g_hmx_job.hc_fuse;
+    const int g0      = hc_fuse ? 0 : (c * 32);
+    const int w_tile  = hc_fuse ? (c * 64 + tile) : tile;
+    int r_lim = hc_fuse ? 32 : (M - tile * 32);
+    if (r_lim > 32) r_lim = 32;
+    const uint16_t *s = g_hmx_job.s_base + (size_t)w_tile * 32u * (size_t)ng_tot + (size_t)g0;
+    const uint16_t *z = g_hmx_job.z_base + (size_t)w_tile * 32u * (size_t)ng_tot + (size_t)g0;
     HVX_Vector *y = (HVX_Vector *)g_hmx_job.y_base + tile;
     HVX_Vector errors = Q6_V_vzero();
-    if (nchunks == 1) {
-        uint32_t sb = (uint32_t)(32 * ng_tot * 2);
+    uint32_t bad_scalar = 0;
+    if (hc_fuse || nchunks == 1) {
+        uint32_t sb = (uint32_t)(r_lim * ng_tot * 2);
         hex_l2fetch(s, sb, sb, 1);
         hex_l2fetch(z, sb, sb, 1);
+        if (hc_fuse) {
+            hex_l2fetch(g_hmx_job.hc_hn + (size_t)c * Q4_D + (size_t)(tile << 5),
+                        128u, 32768u, (uint32_t)B);
+        }
     } else {
-        hex_l2fetch(s, (uint32_t)(ng_c * 2), (uint32_t)(ng_tot * 2), 32);
-        hex_l2fetch(z, (uint32_t)(ng_c * 2), (uint32_t)(ng_tot * 2), 32);
+        hex_l2fetch(s, (uint32_t)(ng_here * 2), (uint32_t)(ng_tot * 2), (uint32_t)r_lim);
+        hex_l2fetch(z, (uint32_t)(ng_here * 2), (uint32_t)(ng_tot * 2), (uint32_t)r_lim);
     }
 
     for (int bt = 0; bt*32 < B; bt++) {
         HVX_Vector (*a)[32] = g_hmx->terms[worker][bt];
-        if (nchunks == 1 && ng_c == 32) {
+        if (!hc_fuse && nchunks == 1 && ng_here == 32 && r_lim == 32) {
             /* Fast K=2048 path: fold g>=16 directly into a[g&15] (saves 16*32 VTCM stores). */
             for (int g = 0; g < 32; g++) {
-                HVX_Vector correction = *(HVX_Vector *)g_hmx->correction[bt][g];
-                HVX_Vector scale = *(HVX_Vector *)g_hmx->scale[bt][g];
-                HVX_Vector sum = *(HVX_Vector *)g_hmx->sum[bt][g];
+                HVX_Vector correction = *(HVX_Vector *)hmx_corr_ptr(bt, g);
+                HVX_Vector scale = *(HVX_Vector *)hmx_scale_ptr(bt, g);
+                HVX_Vector sum = *(HVX_Vector *)hmx_sum_ptr(bt, g);
                 HVX_Vector *dst = a[g&15];
                 for (int r = 0; r < 32; r += 2) {
                     const HVX_Vector *src = (const HVX_Vector *)slot->y[bt][g]+r/2;
@@ -294,12 +347,12 @@ static unsigned hmx_consume_chunk(int worker, int tile, int c, int idx, unsigned
                     for (int r = 0; r < 32; r++)
                         a[g][r] = Q6_Vsf_vadd_VsfVsf(a[g][r], a[g+step][r]);
         } else {
-            for (int g = 0; g < ng_c; g++) {
-                HVX_Vector correction = *(HVX_Vector *)g_hmx->correction[bt][g0+g];
-                HVX_Vector scale = *(HVX_Vector *)g_hmx->scale[bt][g0+g];
-                HVX_Vector sum = *(HVX_Vector *)g_hmx->sum[bt][g0+g];
+            for (int g = 0; g < ng_here; g++) {
+                HVX_Vector correction = *(HVX_Vector *)hmx_corr_ptr(bt, g0+g);
+                HVX_Vector scale = *(HVX_Vector *)hmx_scale_ptr(bt, g0+g);
+                HVX_Vector sum = *(HVX_Vector *)hmx_sum_ptr(bt, g0+g);
                 HVX_Vector *dst = a[g];
-                for (int r = 0; r < 32; r += 2) {
+                for (int r = 0; r < r_lim; r += 2) {
                     const HVX_Vector *src = (const HVX_Vector *)slot->y[bt][g]+r/2;
                     HVX_VectorPair v = Q6_Ww_vmpy_VhRh(Q6_Vh_vcvt_Vhf(src[0]), 0x00010001);
                     v = Q6_Ww_vmpyacc_WwVhRh(v, Q6_Vh_vcvt_Vhf(src[16]), 0x00070007);
@@ -307,21 +360,27 @@ static unsigned hmx_consume_chunk(int worker, int tile, int c, int idx, unsigned
                     int k = r*ng_tot+g;
                     HVX_Vector v0 = hmx_scale(Q6_V_lo_W(v), correction, scale, sum, s[k], z[k]);
                     HVX_Vector v1 = hmx_scale(Q6_V_hi_W(v), correction, scale, sum, s[k+ng_tot], z[k+ng_tot]);
-                    dst[r]   = c == 0 ? v0 : Q6_Vsf_vadd_VsfVsf(dst[r],   v0);
-                    dst[r+1] = c == 0 ? v1 : Q6_Vsf_vadd_VsfVsf(dst[r+1], v1);
+                    dst[r]   = (hc_fuse || c == 0) ? v0 : Q6_Vsf_vadd_VsfVsf(dst[r],   v0);
+                    dst[r+1] = (hc_fuse || c == 0) ? v1 : Q6_Vsf_vadd_VsfVsf(dst[r+1], v1);
                 }
+                for (int r = r_lim; r < 32; r++) dst[r] = Q6_V_vzero();
             }
-            if (c != nchunks - 1) continue;
-            if (ng_c == 32) {
-                /* Exact hvx_reduce_sf32 tree for K=4096 after summing chunks lane-wise. */
+            if (!hc_fuse && c != nchunks - 1) continue;
+            if (!hc_fuse && (nchunks > 1 || ng_here > 8)) {
+                if (nchunks == 1 && ng_here < 32) {
+                    for (int g = ng_here; g < 32; g++)
+                        for (int r = 0; r < 32; r++)
+                            a[g][r] = Q6_V_vzero();
+                }
+                /* Exact hvx_reduce_sf32 tree for K=1280/4096/4352/4608/8192 after summing chunks lane-wise. */
                 for (int step = 16; step; step >>= 1)
                     for (int g = 0; g < step; g++)
                         for (int r = 0; r < 32; r++)
                             a[g][r] = Q6_Vsf_vadd_VsfVsf(a[g][r], a[g+step][r]);
             } else {
-                /* Exact exec_q4_gemm_large_k512 pairwise adjacent reduction tree for K=512 (ng_c=8). */
-                for (int step = 1; step < ng_c; step <<= 1)
-                    for (int g = 0; g < ng_c; g += step * 2)
+                /* Exact pairwise adjacent reduction tree for K=256 (ng=4) and K=512 (ng=8). */
+                for (int step = 1; step < ng_here; step <<= 1)
+                    for (int g = 0; g < ng_here; g += step * 2)
                         for (int r = 0; r < 32; r++)
                             a[g][r] = Q6_Vsf_vadd_VsfVsf(a[g][r], a[g+step][r]);
             }
@@ -335,19 +394,75 @@ static unsigned hmx_consume_chunk(int worker, int tile, int c, int idx, unsigned
                 out[2*j+1] = Q6_V_hi_W(v);
             }
         }
-        for (int t = 0; t < 32 && bt*32+t < B; t++) {
-            HVX_Vector *dst = y + (size_t)(bt*32+t)*(size_t)ntiles;
-            if (g_hmx_mode == Q4_HMX_CHECK) {
-                HVX_VectorPred eq = Q6_Q_vcmp_eq_VwVw(*dst, a[1][t]);
-                errors = Q6_Vw_vadd_VwVw(errors, Q6_V_vmux_QVV(eq, Q6_V_vzero(), Q6_V_vsplat_R(1)));
-            } else *dst = a[1][t];
+        if (hc_fuse) {
+            /* Fused sigmoid(mv) * Hn_all stream collapse across s = c (0..3), bit-exact to exec_hc_l_up_coll! */
+            const size_t s_off = (size_t)c * Q4_D + (size_t)(tile << 5);
+            HVX_Vector *hacc = g_hmx->hc_acc[worker][bt];
+            if (c == 0) {
+                for (int t = 0; t < 32 && bt*32+t < B; t++) {
+                    HVX_Vector vsg = hvx_fast_sigmoid_sf(a[1][t]);
+                    HVX_Vector vhn = *(const HVX_Vector *)(g_hmx_job.hc_hn + (size_t)(bt*32+t)*8192u + s_off);
+                    hacc[t] = Q6_Vsf_vmpy_VsfVsf(vsg, vhn);
+                }
+            } else if (c < 3) {
+                for (int t = 0; t < 32 && bt*32+t < B; t++) {
+                    HVX_Vector vsg = hvx_fast_sigmoid_sf(a[1][t]);
+                    HVX_Vector vhn = *(const HVX_Vector *)(g_hmx_job.hc_hn + (size_t)(bt*32+t)*8192u + s_off);
+                    hacc[t] = Q6_Vsf_vadd_VsfVsf(hacc[t], Q6_Vsf_vmpy_VsfVsf(vsg, vhn));
+                }
+            } else {
+                const HVX_Vector vq = Q6_V_vsplat_R((int32_t)0x3e800000u); /* 0.25f */
+                for (int t = 0; t < 32 && bt*32+t < B; t++) {
+                    HVX_Vector vsg = hvx_fast_sigmoid_sf(a[1][t]);
+                    HVX_Vector vhn = *(const HVX_Vector *)(g_hmx_job.hc_hn + (size_t)(bt*32+t)*8192u + s_off);
+                    HVX_Vector sum = Q6_Vsf_vadd_VsfVsf(hacc[t], Q6_Vsf_vmpy_VsfVsf(vsg, vhn));
+                    HVX_Vector res = Q6_Vsf_vmpy_VsfVsf(sum, vq);
+                    HVX_Vector *dst = y + (size_t)(bt*32+t)*64u;
+                    if (g_hmx_mode == Q4_HMX_CHECK) {
+                        HVX_VectorPred eq = Q6_Q_vcmp_eq_VwVw(*dst, res);
+                        errors = Q6_Vw_vadd_VwVw(errors, Q6_V_vmux_QVV(eq, Q6_V_vzero(), Q6_V_vsplat_R(1)));
+                    } else *dst = res;
+                }
+            }
+        } else if ((M & 31) == 0) {
+            for (int t = 0; t < 32 && bt*32+t < B; t++) {
+                HVX_Vector *dst = y + (size_t)(b_off + bt*32+t)*(size_t)ntiles;
+                if (g_hmx_mode == Q4_HMX_CHECK) {
+                    HVX_VectorPred eq = Q6_Q_vcmp_eq_VwVw(*dst, a[1][t]);
+                    errors = Q6_Vw_vadd_VwVw(errors, Q6_V_vmux_QVV(eq, Q6_V_vzero(), Q6_V_vsplat_R(1)));
+                } else *dst = a[1][t];
+            }
+        } else {
+            /* Non-32-multiple M (e.g. ViT fc1 M=4304): token stride is 64B-aligned, use unaligned HVX store / tail copy. */
+            for (int t = 0; t < 32 && bt*32+t < B; t++) {
+                float *yd = g_hmx_job.y_base + (size_t)(b_off + bt*32+t) * (size_t)M + (size_t)(tile << 5);
+                if (r_lim == 32) {
+                    if (g_hmx_mode == Q4_HMX_CHECK) {
+                        HVX_Vector cur = *(const hvx_u32i *)yd;
+                        HVX_VectorPred eq = Q6_Q_vcmp_eq_VwVw(cur, a[1][t]);
+                        errors = Q6_Vw_vadd_VwVw(errors, Q6_V_vmux_QVV(eq, Q6_V_vzero(), Q6_V_vsplat_R(1)));
+                    } else {
+                        *(hvx_u32i *)yd = a[1][t];
+                    }
+                } else {
+                    float tmp32[32] __attribute__((aligned(128)));
+                    *(HVX_Vector *)tmp32 = a[1][t];
+                    if (g_hmx_mode == Q4_HMX_CHECK) {
+                        const uint32_t *u0 = (const uint32_t *)yd;
+                        const uint32_t *u1 = (const uint32_t *)tmp32;
+                        for (int r = 0; r < r_lim; r++) if (u0[r] != u1[r]) bad_scalar++;
+                    } else {
+                        for (int r = 0; r < r_lim; r++) yd[r] = tmp32[r];
+                    }
+                }
+            }
         }
     }
     if (g_hmx_mode != Q4_HMX_CHECK || c != nchunks - 1) return 0;
     for (int shift = 64; shift >= 4; shift >>= 1) {
         errors = Q6_Vw_vadd_VwVw(errors, Q6_V_vror_VR(errors, shift));
     }
-    return errors[0];
+    return (unsigned)errors[0] + bad_scalar;
 }
 
 /* Thread zero owns the HMX context. Each other thread alternates two
@@ -355,8 +470,8 @@ static unsigned hmx_consume_chunk(int worker, int tile, int c, int idx, unsigned
 static void hmx_pipeline(int tid) {
     const int ntiles  = g_hmx_job.ntiles;
     const int nchunks = g_hmx_job.nchunks;
-    const int ng_c    = g_hmx_job.ng_c;
     const int B       = g_hmx_job.B;
+    const int hc_fuse = g_hmx_job.hc_fuse;
     if (tid) {
         int w = tid - 1;
         unsigned bad = 0;
@@ -404,37 +519,23 @@ static void hmx_pipeline(int tid) {
             hmx_slot_t *slot = &g_hmx->slot[idx];
             while (atomic_load_explicit(&hmx_ready[idx], memory_order_acquire) != tag)
                 __asm__ volatile("pause(#8)" ::: "memory");
-            int g0 = c * 32;
+            int g0 = hc_fuse ? 0 : (c * 32);
+            int ng_here = hmx_chunk_ng(c);
             for (int bt = 0; bt*32 < B; bt++)
-                for (int g = 0; g < ng_c; g++)
+                for (int g = 0; g < ng_here; g++)
                     for (int p = 0; p < 3; p++)
                         __asm__ volatile(
                             "mxclracc.hf\n"
                             "{ activation.hf = mxmem(%0,%2):deep\n weight.hf = mxmem(%1,%2) }\n"
                             "mxmem(%3,%4):after.hf = acc\n"
-                            :: "r"(slot->w[g]), "r"(g_hmx->x[bt][g0+g][p]), "r"(4095),
+                            :: "r"(slot->w[g]), "r"(hmx_x_ptr(bt, g0+g, p)), "r"(4095),
                                "r"(slot->y[bt][g][p]), "r"(0) : "memory");
             atomic_store_explicit(&hmx_done[idx], tag, memory_order_release);
         }
     }
 }
 
-static unsigned hmx_run_mat(const uint8_t *w_base, const uint16_t *s_base,
-                            const uint16_t *z_base, float *y_base,
-                            int K, int M, int B, int pack_x) {
-    g_hmx_job.w_base   = w_base;
-    g_hmx_job.s_base   = s_base;
-    g_hmx_job.z_base   = z_base;
-    g_hmx_job.y_base   = y_base;
-    g_hmx_job.K        = K;
-    g_hmx_job.M        = M;
-    g_hmx_job.B        = B;
-    g_hmx_job.ntiles   = M >> 5;
-    g_hmx_job.ng_tot   = K >> 6;
-    g_hmx_job.nchunks  = (g_hmx_job.ng_tot + 31) >> 5;
-    g_hmx_job.ng_c     = (g_hmx_job.nchunks > 1) ? 32 : g_hmx_job.ng_tot;
-    g_hmx_job.row_vecs = K >> 8;
-    g_hmx_job.nvecs_c  = g_hmx_job.ng_c >> 2;
+static unsigned hmx_run_pass(int pack_x) {
     for (int i = 0; i < HMX_SLOTS; i++) {
         atomic_store_explicit(&hmx_ready[i], 0, memory_order_relaxed);
         atomic_store_explicit(&hmx_done[i], 0, memory_order_relaxed);
@@ -444,6 +545,63 @@ static unsigned hmx_run_mat(const uint8_t *w_base, const uint16_t *s_base,
     unsigned bad = 0;
     for (int i = 0; i < HMX_WORKERS; i++) bad += hmx_bad[i];
     return bad;
+}
+
+static unsigned hmx_run_mat(const uint8_t *w_base, const uint16_t *s_base,
+                            const uint16_t *z_base, float *y_base,
+                            int K, int M, int B, int pack_x) {
+    g_hmx_job.w_base     = w_base;
+    g_hmx_job.s_base     = s_base;
+    g_hmx_job.z_base     = z_base;
+    g_hmx_job.y_base     = y_base;
+    g_hmx_job.hc_hn      = 0;
+    g_hmx_job.K          = K;
+    g_hmx_job.M          = M;
+    g_hmx_job.ntiles     = (M + 31) >> 5;
+    g_hmx_job.ng_tot     = K >> 6;
+    g_hmx_job.nchunks    = (g_hmx_job.ng_tot + 31) >> 5;
+    g_hmx_job.ng_c       = (g_hmx_job.nchunks > 1) ? 32 : g_hmx_job.ng_tot;
+    g_hmx_job.row_vecs   = K >> 8;
+    g_hmx_job.nvecs_c    = g_hmx_job.ng_c >> 2;
+    g_hmx_job.hc_fuse    = 0;
+    if (g_hmx_job.ng_tot > HMX_MAX_G) {
+        /* K == 8192 (128 groups): reuse x[2][64] as x_1bt[128] in 1 or 2 passes of <=32 tokens! */
+        g_hmx_job.x_stride_g = g_hmx_job.ng_tot;
+        unsigned bad = 0;
+        for (int bo = 0; bo < B; bo += 32) {
+            g_hmx_job.b_off = bo;
+            g_hmx_job.B     = (B - bo > 32) ? 32 : (B - bo);
+            bad += hmx_run_pass(1);
+        }
+        return bad;
+    }
+    g_hmx_job.x_stride_g = HMX_MAX_G;
+    g_hmx_job.b_off      = 0;
+    g_hmx_job.B          = B;
+    return hmx_run_pass(pack_x);
+}
+
+static unsigned hmx_run_hc_up_fused(const uint8_t *w_base, const uint16_t *s_base,
+                                    const uint16_t *z_base, const float *hn_all,
+                                    float *y_base, int B) {
+    g_hmx_job.w_base     = w_base;
+    g_hmx_job.s_base     = s_base;
+    g_hmx_job.z_base     = z_base;
+    g_hmx_job.y_base     = y_base;
+    g_hmx_job.hc_hn      = hn_all;
+    g_hmx_job.K          = 256;
+    g_hmx_job.M          = 8192;
+    g_hmx_job.B          = B;
+    g_hmx_job.b_off      = 0;
+    g_hmx_job.x_stride_g = HMX_MAX_G;
+    g_hmx_job.ntiles     = 64; /* 64 d_tiles x 4 streams (c=0..3) */
+    g_hmx_job.ng_tot     = 4;
+    g_hmx_job.ng_c       = 4;
+    g_hmx_job.nchunks    = 4;  /* streams s = 0..3 */
+    g_hmx_job.row_vecs   = 1;
+    g_hmx_job.nvecs_c    = 1;
+    g_hmx_job.hc_fuse    = 1;
+    return hmx_run_pass(1);
 }
 
 static int hmx_gemm(q4_npu_resp_t *resp) {
@@ -504,6 +662,38 @@ static int hmx_moe_macro(q4_npu_resp_t *resp) {
     dispatch_hvx(JOB_MOE_L_SILU);
     if (g_hmx_mode == Q4_HMX_CHECK) dispatch_hvx(JOB_MOE_L_DOWN);
     bad += hmx_run_mat(wd, sd, bd, Y, Q4_MOE_INTER, Q4_D, (int)B, 1);
+    compute_resource_hmx_unlock(g_vtcm_rctx);
+    resp->reserved = (uint32_t)(((qurt_sysclock_get_hw_ticks()-start)*1000u)/19200u);
+    resp->status += (int32_t)bad;
+    return 1;
+}
+
+static int hmx_hc_collapse(q4_npu_resp_t *resp) {
+    const uint32_t B     = g_cur_hc.batch;
+    const uint32_t x_off = g_cur_hc.x_off;
+    const uint32_t y_off = g_cur_hc.y_off;
+    if (!g_hmx_mode || !q4_hmx_batch(B) ||
+        ((g_cur_hc.up_w_va | x_off | y_off) & 127) ||
+        x_off > g_hmx_io_size || B * 8192u * 4u > g_hmx_io_size - x_off ||
+        y_off > g_hmx_io_size || B * Q4_D * 4u > g_hmx_io_size - y_off) return 0;
+
+    const float *Hn_all = (const float *)(g_io_base + x_off);
+    float *Y            = (float *)(g_io_base + y_off);
+
+    /* Hybrid optimal split: hc_down (8192->256, only 8 tiles) runs faster on HVX (1.75 ms),
+     * while hc_up (256->8192, 256 tiles x 4 groups) + fused sigmoid*Hn collapse flies on HMX (~1.4 ms)! */
+    dispatch_hvx(JOB_HC_L_DOWN);
+    dispatch_hvx(JOB_HC_L_SILU);
+    if (g_hmx_mode == Q4_HMX_CHECK) dispatch_hvx(JOB_HC_L_UP_COLL);
+    uint64_t start = qurt_sysclock_get_hw_ticks();
+    if (compute_resource_hmx_lock(g_vtcm_rctx)) {
+        if (g_hmx_mode != Q4_HMX_CHECK) dispatch_hvx(JOB_HC_L_UP_COLL);
+        return 1;
+    }
+    unsigned bad = hmx_run_hc_up_fused((const uint8_t *)(uintptr_t)g_cur_hc.up_w_va,
+                                       (const uint16_t *)(uintptr_t)g_cur_hc.up_s_va,
+                                       (const uint16_t *)(uintptr_t)g_cur_hc.up_b_va,
+                                       Hn_all, Y, (int)B);
     compute_resource_hmx_unlock(g_vtcm_rctx);
     resp->reserved = (uint32_t)(((qurt_sysclock_get_hw_ticks()-start)*1000u)/19200u);
     resp->status += (int32_t)bad;
