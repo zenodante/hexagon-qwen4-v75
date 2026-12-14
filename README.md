@@ -6,6 +6,8 @@
 
 Full port details, hardware verification (`test_v75_verify`), and step-by-step reproduction guide: **[docs/VENTUNO_Q_V75.md](docs/VENTUNO_Q_V75.md)**
 
+[Faster decode on VENTUNO Q](docs/VENTUNO_Q_DECODE.md) compares the latency budgets for 15–20 tok/s and identifies where L2 prefetch, DSP user DMA, and HVX vector stores could help. These proposals await board validation.
+
 [中文优化路线图与性能上限分析](docs/VENTUNO_Q_OPTIMIZATION_ZH.md) covers measured bottlenecks, bandwidth estimates, and proposed experiments for the v75 port.
 
 | **13.54 tok/s** *(up to 15.14 Turbo)* | **10.07–10.59 tok/s** | **12.99 tok/s** (`temp=0.6`) | **60.32 tok/s** *(51.63 `k=8`)* | **2.37 s Q4 HMX ViT (`6.36×`)** | **100% 4K Recall** |

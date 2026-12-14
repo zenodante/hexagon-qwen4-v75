@@ -2,6 +2,8 @@
 
 See the [optimization roadmap in Chinese](VENTUNO_Q_OPTIMIZATION_ZH.md) for the latency analysis, hardware limits, and validation plan for future changes.
 
+The [decode optimization review](VENTUNO_Q_DECODE.md) traces the small-batch path through the draft head, HVX kernels, expert reads and attention. It separates results in this guide from proposed L2 and DMA experiments.
+
 > **Upstream Credit**: This port builds directly on [**afsozer/hexagon-qwen4**](https://github.com/afsozer/hexagon-qwen4) by [@afsozer](https://github.com/afsozer), originally engineered for Snapdragon 8 Elite (Hexagon v79, 6×HVX-128B, Android). All core bare-metal DSP kernels, Dual-Chip prefill, Asymmetric `g64` 128K KV, native 4-bit MTP, and zero-LoRA `Q4LP` recurrent depth originate from upstream.
 
 [Prefill-only update and HMX probe (中文)](VENTUNO_Q_PREFILL_ZH.md) documents the opt-out switch, matched comparisons and both the standalone FastRPC probe and the opt-in HMX model build.
