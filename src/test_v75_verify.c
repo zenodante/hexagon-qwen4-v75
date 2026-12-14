@@ -86,6 +86,15 @@ static void cpu_q4_exp(const uint8_t *base, int M, int K, const float *x, float 
     cpu_q4(base, (const uint16_t *)(base + 524288u), (const uint16_t *)(base + 524288u + 32768u), M, K, x, y);
 }
 
+static void cpu_bf16(const uint16_t *W, int M, int K, const float *x, float *y) {
+    for (int r = 0; r < M; r++) {
+        float acc = 0.0f;
+        const uint16_t *wr = W + (size_t)r * K;
+        for (int k = 0; k < K; k++) acc += bf16_to_f32(wr[k]) * x[k];
+        y[r] = acc;
+    }
+}
+
 static int g_failures = 0;
 
 static void check_rel(const char *name, const float *ref, const float *got, int n, float tol_pct) {
@@ -93,13 +102,17 @@ static void check_rel(const char *name, const float *ref, const float *got, int 
     for (int i = 0; i < n; i++) {
         double a = ref[i], b = got[i];
         double e = fabs(a - b);
+        if (!isfinite(a) || !isfinite(b)) {
+            max_e = INFINITY;
+            continue;
+        }
         if (e > max_e) max_e = e;
         if (fabs(a) > max_r) max_r = fabs(a);
         dot += a * b; na += a * a; nb += b * b;
     }
     double rel = (max_r > 1e-6) ? (100.0 * max_e / max_r) : 0.0;
     double cos_s = dot / (sqrt(na) * sqrt(nb) + 1e-12);
-    int pass = (rel <= tol_pct && cos_s > 0.995);
+    int pass = (isfinite(max_e) && rel <= tol_pct && cos_s > 0.995);
     if (!pass) g_failures++;
     printf("  [%s] %-22s max_err=%.5f max_ref=%.4f rel=%.3f%% cos=%.6f\n",
            pass ? "PASS" : "FAIL", name, max_e, max_r, rel, cos_s);
@@ -124,7 +137,10 @@ static q4_npu_resp_t dq_call_bufs(dspqueue_t q, const q4_npu_cmd_t *cmd, struct 
         }
     }
     if (rc != 0) rc = dq_read_fn(q, &rfl, 4, &rnb, rxb, sizeof(resp), &rml, (uint8_t *)&resp, Q4_DQ_TIMEOUT_NONE);
-    if (rc != 0) resp.status = -9999;
+    if (rc != 0) {
+        fprintf(stderr, "  [dq_call_bufs] op=%u dq_read rc=0x%x\n", cmd->hdr.op, (unsigned)rc);
+        resp.status = -9999;
+    }
     return resp;
 }
 
@@ -417,7 +433,9 @@ int main(void) {
         cmd.gemv.group_size = 64;
         cmd.gemv.n_mats = 1;
         cmd.gemv.mats[0] = (q4_mat_desc_t){wva, wva+scales, wva+biases, rows, yoff};
+        const int fast_only = (getenv("Q4_FAST_TEST") != NULL);
         for (int b = 19; b <= 64; b++) {
+            if (fast_only && b != 19 && b != 32 && b != 64) continue;
             cmd.gemv.batch = b;
             resp = dq_call(q, &cmd, io_fd, 0, b*cols*4);
             printf("  [HMX 2048x8192] B=%d dsp_us=%u hmx_us=%u mismatches=%d\n",
@@ -514,6 +532,594 @@ int main(void) {
                        b, resp.dsp_us, resp.reserved, resp.status);
                 if (!resp.dsp_us || resp.status || resp.reserved == 0) g_failures++;
             }
+        }
+
+        /* Direct FP16 HMX (Q4_OP_HMX_FP16_GEMM) accuracy & TFLOPS verification */
+        {
+            printf("\n=== Direct FP16 HMX (Q4_OP_HMX_FP16_GEMM) Accuracy & Throughput ===\n");
+            /* 1. Q4 g64 2048 -> 8192: B=64 FP32, B=128 FP16-X (l2fetch vs User DMA) */
+            const uint32_t K = 2048u, M = 8192u, ng = K / 64u;
+            const uint32_t s_off = M * (K / 2u), b_off = s_off + M * ng * 2u;
+            uint16_t *sp2 = (uint16_t *)(wbuf + s_off), *bp2 = (uint16_t *)(wbuf + b_off);
+            for (uint32_t i = 0; i < M * ng; i++) {
+                sp2[i] = f32_to_bf16(0.0012f * (float)(1 + (int)(i % 23u)));
+                bp2[i] = f32_to_bf16(-0.008f * (float)((int)(i % 19u) - 9));
+            }
+            memset(&cmd, 0, sizeof(cmd)); cmd.hdr.op = Q4_OP_NOP;
+            dq_call_bufs(q, &cmd, &flw, 1);
+
+            float *x_f32 = (float *)malloc(128u * 8192u * sizeof(float));
+            float *ref_y = (float *)malloc(128u * 8192u * sizeof(float));
+            for (uint32_t b = 0; b < 128u; b++) {
+                float scale_tok = (b == 0) ? 0.0f : (b == 1) ? 0.01f : (b == 2) ? 25.0f : 1.0f;
+                for (uint32_t k = 0; k < 8192u; k++)
+                    x_f32[b * 8192u + k] = scale_tok * sinf(0.017f * (float)(b * 97u + k));
+            }
+            /* Compute CPU reference for 8 sample tokens (0,1,2,31,32,63,64,127) */
+            const int sample_b[8] = { 0, 1, 2, 31, 32, 63, 64, 127 };
+            for (int si = 0; si < 8; si++) {
+                int b = sample_b[si];
+                cpu_q4(wbuf, sp2, bp2, (int)M, (int)K, x_f32 + (size_t)b * K, ref_y + (size_t)si * M);
+            }
+
+            /* 1a. Q4 2048->8192 B=64 FP32 X, FP32 Y */
+            memcpy(io_buf, x_f32, 64u * K * 4u);
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.gemv.op = Q4_OP_HMX_FP16_GEMM; cmd.gemv.in_dim = K;
+            cmd.gemv.group_size = Q4_HMX_GS_PACK(64, 4, 0);
+            cmd.gemv.n_mats = 1; cmd.gemv.batch = 64; cmd.gemv.x_off = 0;
+            uint32_t y64_off = 64u * K * 4u;
+            cmd.gemv.mats[0] = (q4_mat_desc_t){ wva, wva + s_off, wva + b_off, M, y64_off };
+            resp = dq_call(q, &cmd, io_fd, 0, 64u * K * 4u);
+            double tf = (2.0 * 64.0 * M * K) / ((double)resp.dsp_us * 1e6);
+            printf("  [FP16-HMX Q4 2048x8192 B=64  l2f] status=%d dsp_us=%u hmx_us=%u (%.2f TFLOPS)\n",
+                   resp.status, resp.dsp_us, resp.reserved, tf);
+            if (resp.status != 0) g_failures++;
+            float *got_sample = (float *)malloc(8u * M * sizeof(float));
+            const float *y_got = (const float *)(io_buf + y64_off);
+            for (int si = 0; si < 6; si++) memcpy(got_sample + (size_t)si * M, y_got + (size_t)sample_b[si] * M, M * 4u);
+            check_rel("HMX-FP16 Q4 B=64", ref_y, got_sample, 6 * (int)M, 1.0f);
+
+            /* 1b. Q4 2048->8192 B=128 FP16 X, FP32 Y (l2fetch vs User DMA!) */
+            __fp16 *x_h = (__fp16 *)io_buf;
+            for (uint32_t i = 0; i < 128u * K; i++) x_h[i] = (__fp16)x_f32[i];
+            uint32_t y128_off = 128u * K * 2u; /* 512 KB, leaving 4.0 MB for Y! */
+            for (int use_dma = 0; use_dma <= 1; use_dma++) {
+                memset(&cmd, 0, sizeof(cmd));
+                cmd.gemv.op = Q4_OP_HMX_FP16_GEMM; cmd.gemv.in_dim = K;
+                cmd.gemv.group_size = Q4_HMX_GS_PACK(64, 4, Q4_HMX_F_X_FP16 | (use_dma ? Q4_HMX_F_USE_DMA : 0));
+                cmd.gemv.n_mats = 1; cmd.gemv.batch = 128; cmd.gemv.x_off = 0;
+                cmd.gemv.mats[0] = (q4_mat_desc_t){ wva, wva + s_off, wva + b_off, M, y128_off };
+                /* Warmup + timed */
+                resp = dq_call(q, &cmd, io_fd, 0, y128_off);
+                double t0_f = now_us();
+                uint64_t sum_dsp = 0, sum_hmx = 0;
+                for (int it = 0; it < 5; it++) {
+                    resp = dq_call(q, &cmd, io_fd, 0, y128_off);
+                    sum_dsp += resp.dsp_us; sum_hmx += resp.reserved;
+                }
+                double wall_us = (now_us() - t0_f) / 5.0;
+                double dsp_avg = (double)sum_dsp / 5.0;
+                double tf128 = (2.0 * 128.0 * M * K) / (dsp_avg * 1e6);
+                printf("  [FP16-HMX Q4 2048x8192 B=128 %s] status=%d wall=%.0fus dsp=%.0fus hmx=%.0fus (%.2f TFLOPS)\n",
+                       use_dma ? "DMA" : "l2f", resp.status, wall_us, dsp_avg, (double)sum_hmx / 5.0, tf128);
+                if (resp.status != 0) g_failures++;
+                y_got = (const float *)(io_buf + y128_off);
+                for (int si = 0; si < 8; si++) memcpy(got_sample + (size_t)si * M, y_got + (size_t)sample_b[si] * M, M * 4u);
+                check_rel(use_dma ? "HMX-FP16 Q4 B=128 DMA" : "HMX-FP16 Q4 B=128 l2f", ref_y, got_sample, 8 * (int)M, 1.0f);
+            }
+
+            /* 2. Q4 g64 multi-chunk K=4096 -> M=2048 B=128 (la_out / fa_o!) */
+            {
+                const uint32_t K4 = 4096u, M4 = 2048u, ng4 = K4 / 64u;
+                const uint32_t s4_off = M4 * (K4 / 2u), b4_off = s4_off + M4 * ng4 * 2u;
+                uint16_t *s4 = (uint16_t *)(wbuf + s4_off), *b4 = (uint16_t *)(wbuf + b4_off);
+                for (uint32_t i = 0; i < M4 * ng4; i++) {
+                    s4[i] = f32_to_bf16(0.0011f * (float)(1 + (int)(i % 17u)));
+                    b4[i] = f32_to_bf16(-0.006f * (float)((int)(i % 15u) - 7));
+                }
+                memset(&cmd, 0, sizeof(cmd)); cmd.hdr.op = Q4_OP_NOP;
+                dq_call_bufs(q, &cmd, &flw, 1);
+                for (int si = 0; si < 8; si++) {
+                    int b = sample_b[si];
+                    cpu_q4(wbuf, s4, b4, (int)M4, (int)K4, x_f32 + (size_t)b * K4, ref_y + (size_t)si * M4);
+                }
+                for (uint32_t i = 0; i < 128u * K4; i++) x_h[i] = (__fp16)x_f32[i];
+                uint32_t y4_off = 128u * K4 * 2u; /* 1.0 MB */
+                memset(&cmd, 0, sizeof(cmd));
+                cmd.gemv.op = Q4_OP_HMX_FP16_GEMM; cmd.gemv.in_dim = K4;
+                cmd.gemv.group_size = Q4_HMX_GS_PACK(64, 4, Q4_HMX_F_X_FP16);
+                cmd.gemv.n_mats = 1; cmd.gemv.batch = 128; cmd.gemv.x_off = 0;
+                cmd.gemv.mats[0] = (q4_mat_desc_t){ wva, wva + s4_off, wva + b4_off, M4, y4_off };
+                resp = dq_call(q, &cmd, io_fd, 0, y4_off);
+                double tf4 = (2.0 * 128.0 * M4 * K4) / ((double)resp.dsp_us * 1e6);
+                printf("  [FP16-HMX Q4 4096x2048 B=128 l2f] status=%d dsp_us=%u hmx_us=%u (%.2f TFLOPS)\n",
+                       resp.status, resp.dsp_us, resp.reserved, tf4);
+                if (resp.status != 0) g_failures++;
+                y_got = (const float *)(io_buf + y4_off);
+                for (int si = 0; si < 8; si++) memcpy(got_sample + (size_t)si * M4, y_got + (size_t)sample_b[si] * M4, M4 * 4u);
+                check_rel("HMX-FP16 Q4 4096x2048", ref_y, got_sample, 8 * (int)M4, 1.0f);
+            }
+
+            /* 3. Q8 g64 2048 -> 512 B=128 (fa_k / fa_v) */
+            {
+                const uint32_t K8 = 2048u, M8 = 512u, ng8 = K8 / 64u;
+                const uint32_t s8_off = M8 * K8, b8_off = s8_off + M8 * ng8 * 2u;
+                uint16_t *s8 = (uint16_t *)(wbuf + s8_off), *b8 = (uint16_t *)(wbuf + b8_off);
+                for (uint32_t i = 0; i < M8 * ng8; i++) {
+                    s8[i] = f32_to_bf16(0.0002f * (float)(1 + (int)(i % 19u)));
+                    b8[i] = f32_to_bf16(-0.025f * (float)(1 + (int)(i % 7u)));
+                }
+                memset(&cmd, 0, sizeof(cmd)); cmd.hdr.op = Q4_OP_NOP;
+                dq_call_bufs(q, &cmd, &flw, 1);
+                for (int si = 0; si < 8; si++) {
+                    int b = sample_b[si];
+                    cpu_q8(wbuf, s8, b8, (int)M8, (int)K8, 64, x_f32 + (size_t)b * K8, ref_y + (size_t)si * M8);
+                }
+                for (uint32_t i = 0; i < 128u * K8; i++) x_h[i] = (__fp16)x_f32[i];
+                uint32_t y8_off = 128u * K8 * 2u;
+                memset(&cmd, 0, sizeof(cmd));
+                cmd.gemv.op = Q4_OP_HMX_FP16_GEMM; cmd.gemv.in_dim = K8;
+                cmd.gemv.group_size = Q4_HMX_GS_PACK(64, 8, Q4_HMX_F_X_FP16 | Q4_HMX_F_USE_DMA);
+                cmd.gemv.n_mats = 1; cmd.gemv.batch = 128; cmd.gemv.x_off = 0;
+                cmd.gemv.mats[0] = (q4_mat_desc_t){ wva, wva + s8_off, wva + b8_off, M8, y8_off };
+                resp = dq_call(q, &cmd, io_fd, 0, y8_off);
+                printf("  [FP16-HMX Q8 2048x512  B=128 DMA] status=%d dsp_us=%u hmx_us=%u\n",
+                       resp.status, resp.dsp_us, resp.reserved);
+                if (resp.status != 0) g_failures++;
+                y_got = (const float *)(io_buf + y8_off);
+                for (int si = 0; si < 8; si++) memcpy(got_sample + (size_t)si * M8, y_got + (size_t)sample_b[si] * M8, M8 * 4u);
+                check_rel("HMX-FP16 Q8 2048x512", ref_y, got_sample, 8 * (int)M8, 1.0f);
+            }
+
+            /* 4. BF16 2048 -> 256 B=128 (MoE router!) + Y_FP16 check */
+            {
+                const uint32_t Kb = 2048u, Mb = 256u;
+                uint16_t *wb = (uint16_t *)wbuf;
+                for (uint32_t i = 0; i < Mb * Kb; i++) wb[i] = f32_to_bf16(0.04f * sinf(0.031f * (float)i));
+                memset(&cmd, 0, sizeof(cmd)); cmd.hdr.op = Q4_OP_NOP;
+                dq_call_bufs(q, &cmd, &flw, 1);
+                for (int si = 0; si < 8; si++) {
+                    int b = sample_b[si];
+                    cpu_bf16(wb, (int)Mb, (int)Kb, x_f32 + (size_t)b * Kb, ref_y + (size_t)si * Mb);
+                }
+                for (uint32_t i = 0; i < 128u * Kb; i++) x_h[i] = (__fp16)x_f32[i];
+                uint32_t yb_off = 128u * Kb * 2u;
+                memset(&cmd, 0, sizeof(cmd));
+                cmd.gemv.op = Q4_OP_HMX_FP16_GEMM; cmd.gemv.in_dim = Kb;
+                cmd.gemv.group_size = Q4_HMX_GS_PACK(0, 16, Q4_HMX_F_X_FP16 | Q4_HMX_F_Y_FP16 | Q4_HMX_F_USE_DMA);
+                cmd.gemv.n_mats = 1; cmd.gemv.batch = 128; cmd.gemv.x_off = 0;
+                cmd.gemv.mats[0] = (q4_mat_desc_t){ wva, 0, 0, Mb, yb_off };
+                resp = dq_call(q, &cmd, io_fd, 0, yb_off);
+                printf("  [FP16-HMX BF16 2048x256 B=128 DMA] status=%d dsp_us=%u hmx_us=%u\n",
+                       resp.status, resp.dsp_us, resp.reserved);
+                if (resp.status != 0) g_failures++;
+                const __fp16 *yh_got = (const __fp16 *)(io_buf + yb_off);
+                for (int si = 0; si < 8; si++) {
+                    for (uint32_t r = 0; r < Mb; r++) got_sample[(size_t)si * Mb + r] = (float)yh_got[(size_t)sample_b[si] * Mb + r];
+                }
+                check_rel("HMX-FP16 BF16 2048x256", ref_y, got_sample, 8 * (int)Mb, 1.0f);
+            }
+
+            /* 5. Fused Direct FP16 HMX mHC Collapse (B=128, FP16 Hn, down+inj+silu+up+collapse) */
+            {
+                const uint32_t dw_off = 0u, ds_off = 256u * 4096u, db_off = ds_off + 256u * 128u * 2u;
+                const uint32_t uw_off = (db_off + 256u * 128u * 2u + 127u) & ~127u;
+                const uint32_t us_off = uw_off + 8192u * 128u, ub_off = us_off + 8192u * 4u * 2u;
+                const uint32_t iw_off = (ub_off + 8192u * 4u * 2u + 127u) & ~127u;
+                const uint32_t is_off = iw_off + 4u * 8192u, ib_off = is_off + 4u * 128u * 2u;
+                uint16_t *ds = (uint16_t *)(wbuf + ds_off), *db = (uint16_t *)(wbuf + db_off);
+                uint16_t *us = (uint16_t *)(wbuf + us_off), *ub = (uint16_t *)(wbuf + ub_off);
+                uint16_t *is_ = (uint16_t *)(wbuf + is_off), *ib_ = (uint16_t *)(wbuf + ib_off);
+                for (uint32_t i = 0; i < 256u * 128u; i++) {
+                    ds[i] = f32_to_bf16(0.0012f * (float)(1 + (int)(i % 17u)));
+                    db[i] = f32_to_bf16(-0.002f * (float)((int)(i % 19u) - 9));
+                }
+                for (uint32_t i = 0; i < 8192u * 4u; i++) {
+                    us[i] = f32_to_bf16(0.0025f * (float)(1 + (int)(i % 13u)));
+                    ub[i] = f32_to_bf16(-0.004f * (float)((int)(i % 23u) - 11));
+                }
+                for (uint32_t i = 0; i < 4u * 128u; i++) {
+                    is_[i] = f32_to_bf16(0.00015f * (float)(1 + (int)(i % 11u)));
+                    ib_[i] = f32_to_bf16(-0.015f * (float)(1 + (int)(i % 5u)));
+                }
+                memset(&cmd, 0, sizeof(cmd)); cmd.hdr.op = Q4_OP_NOP;
+                dq_call_bufs(q, &cmd, &flw, 1);
+
+                /* Pack 128 x 8192 FP16 Hn */
+                for (uint32_t i = 0; i < 128u * 8192u; i++) x_h[i] = (__fp16)(0.3f * sinf(0.009f * (float)i));
+                float ref_inj[8 * 4];
+                float z_tmp[256], mv_tmp[8192], hn_tmp[8192];
+                for (int si = 0; si < 8; si++) {
+                    int b = sample_b[si];
+                    for (int k = 0; k < 8192; k++) hn_tmp[k] = (float)x_h[(size_t)b * 8192u + k];
+                    cpu_q4(wbuf + dw_off, ds, db, 256, 8192, hn_tmp, z_tmp);
+                    for (int i = 0; i < 256; i++) z_tmp[i] = silu_f(0.25f * z_tmp[i]);
+                    cpu_q4(wbuf + uw_off, us, ub, 8192, 256, z_tmp, mv_tmp);
+                    float *yo = ref_y + (size_t)si * 2048u;
+                    for (int d = 0; d < 2048; d++) {
+                        float acc = 0.0f;
+                        for (int s = 0; s < 4; s++) acc += sigmoid_f(mv_tmp[s * 2048 + d]) * hn_tmp[s * 2048 + d];
+                        yo[d] = 0.25f * acc;
+                    }
+                    float ri[4];
+                    cpu_q8(wbuf + iw_off, is_, ib_, 4, 8192, 64, hn_tmp, ri);
+                    for (int s = 0; s < 4; s++) ref_inj[si * 4 + s] = 2.0f * sigmoid_f(0.25f * ri[s]);
+                }
+
+                uint32_t x_bytes = 128u * 8192u * 2u; /* 2.0 MB */
+                uint32_t y_off   = x_bytes;
+                memset(&cmd, 0, sizeof(cmd));
+                cmd.hc.op        = Q4_OP_HMX_FP16_HC;
+                cmd.hc.batch     = 128;
+                cmd.hc.down_w_va = wva + dw_off; cmd.hc.down_s_va = wva + ds_off; cmd.hc.down_b_va = wva + db_off;
+                cmd.hc.up_w_va   = wva + uw_off; cmd.hc.up_s_va   = wva + us_off; cmd.hc.up_b_va   = wva + ub_off;
+                cmd.hc.inj_w_va  = wva + iw_off; cmd.hc.inj_s_va  = wva + is_off; cmd.hc.inj_b_va  = wva + ib_off;
+                cmd.hc.x_off     = 0u; cmd.hc.y_off = y_off;
+                cmd.hc.sh_exp_va = Q4_HMX_F_X_FP16 | 0x80u;
+                resp = dq_call(q, &cmd, io_fd, 0, x_bytes);
+                const uint32_t *hcp = (const uint32_t *)(io_buf + y_off + 128u * 2048u * 4u + 128u * 16u);
+                printf("  [FP16-HMX Fused HC B=128] status=%d dsp_us=%u hmx_us=%u (pre=%u down=%u dma=%u silu=%u up=%u store=%u)\n",
+                       resp.status, resp.dsp_us, resp.reserved, hcp[0], hcp[1], hcp[2], hcp[3], hcp[4], hcp[5]);
+                if (resp.status != 0) g_failures++;
+                y_got = (const float *)(io_buf + y_off);
+                for (int si = 0; si < 8; si++) memcpy(got_sample + (size_t)si * 2048u, y_got + (size_t)sample_b[si] * 2048u, 2048u * 4u);
+                check_rel("HMX-FP16 HC x_in B=128", ref_y, got_sample, 8 * 2048, 1.0f);
+                const float *inj_got = (const float *)(io_buf + y_off + 128u * 2048u * 4u);
+                float got_inj[8 * 4];
+                for (int si = 0; si < 8; si++) memcpy(got_inj + si * 4, inj_got + sample_b[si] * 4, 16u);
+                check_rel("HMX-FP16 HC inj  B=128", ref_inj, got_inj, 8 * 4, 0.5f);
+            }
+
+            /* (f) Q4_OP_HMX_FP16_MOE B=128 (indirect x_idx into 256-row FP16 table) */
+            {
+                const uint32_t exp_one = 589824u; /* Q4_EXPERT_ONE: 524288 W + 32768 S + 32768 B */
+                const uint32_t exp_off = 0u;
+                uint8_t *ebase = wbuf + exp_off;
+                for (int p = 0; p < 3; p++) {
+                    uint8_t *pb = ebase + (size_t)p * exp_one;
+                    int rows = (p < 2) ? 512 : 2048;
+                    int cols = (p < 2) ? 2048 : 512;
+                    size_t w_bytes = (size_t)rows * (size_t)(cols / 2);
+                    size_t n_sb    = (size_t)rows * (size_t)(cols / 64);
+                    for (size_t i = 0; i < w_bytes; i++) pb[i] = (uint8_t)((i * 29u + (size_t)p * 73u + 11u) & 0xffu);
+                    uint16_t *sp = (uint16_t *)(pb + 524288u);
+                    uint16_t *bp = (uint16_t *)(pb + 524288u + 32768u);
+                    for (size_t i = 0; i < n_sb; i++) {
+                        sp[i] = f32_to_bf16(0.01f * (float)((int)((i + (size_t)p * 3u) % 7u) + 1));
+                        bp[i] = f32_to_bf16(-0.075f * (float)((int)((i + (size_t)p * 5u) % 5u) + 1));
+                    }
+                }
+                /* Put FP16 x_table[256][2048] (1 MiB) in wbuf at offset 2 MiB (acts as miss_va + Q4_MISS_QX_OFF!) */
+                const uint32_t qx_off = 2u * 1024u * 1024u;
+                uint16_t *xt_f16 = (uint16_t *)(wbuf + qx_off);
+                float *xt_f32 = (float *)malloc(256u * 2048u * sizeof(float));
+                for (size_t i = 0; i < 256u * 2048u; i++) {
+                    float v = ((float)((int)(i % 37u) - 18)) * 0.08f;
+                    if ((i / 2048u) % 5u == 0u) v *= 3.0f;
+                    __fp16 h = (__fp16)v;
+                    memcpy(&xt_f16[i], &h, 2);
+                    xt_f32[i] = (float)h;
+                }
+                struct q4_dq_buffer flw2 = { (uint32_t)wfd, 3u * 1024u * 1024u, 0,
+                                             Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+                memset(&cmd, 0, sizeof(cmd));
+                cmd.hdr.op = Q4_OP_NOP;
+                dq_call_bufs(q, &cmd, &flw2, 1);
+
+                const uint32_t idx_off = 2097152u;
+                uint16_t *idxs = (uint16_t *)(io_buf + idx_off);
+                for (int b = 0; b < 128; b++) idxs[b] = (uint16_t)((b * 2 + 1) & 255);
+
+                const int sample_b[8] = { 0, 1, 31, 32, 63, 64, 95, 127 };
+                float fg[512], fu[512];
+                for (int si = 0; si < 8; si++) {
+                    const float *xb = xt_f32 + (size_t)idxs[sample_b[si]] * 2048u;
+                    cpu_q4(ebase, (const uint16_t *)(ebase + 524288u), (const uint16_t *)(ebase + 524288u + 32768u), 512, 2048, xb, fg);
+                    const uint8_t *eu = ebase + exp_one;
+                    cpu_q4(eu,    (const uint16_t *)(eu    + 524288u), (const uint16_t *)(eu    + 524288u + 32768u), 512, 2048, xb, fu);
+                    for (int i = 0; i < 512; i++) fg[i] = (fg[i] / (1.0f + expf(-fg[i]))) * fu[i];
+                    const uint8_t *ed = ebase + 2u * exp_one;
+                    cpu_q4(ed,    (const uint16_t *)(ed    + 524288u), (const uint16_t *)(ed    + 524288u + 32768u), 2048, 512, fg, ref_y + (size_t)si * 2048u);
+                }
+
+                memset(&cmd, 0, sizeof(cmd));
+                cmd.moe_macro.op     = Q4_OP_HMX_FP16_MOE;
+                cmd.moe_macro.exp_va = wva + exp_off;
+                cmd.moe_macro.batch  = 128;
+                cmd.moe_macro.x_off  = idx_off;
+                cmd.moe_macro.y_off  = 0u;
+                cmd.moe_macro.qx_va  = wva + qx_off;
+                resp = dq_call(q, &cmd, io_fd, idx_off, 256u);
+                printf("  [FP16-HMX Macro-MoE B=128] status=%d dsp_us=%u hmx_us=%u\n",
+                       resp.status, resp.dsp_us, resp.reserved);
+                if (resp.status != 0) g_failures++;
+                y_got = (const float *)io_buf;
+                for (int si = 0; si < 8; si++) memcpy(got_sample + (size_t)si * 2048u, y_got + (size_t)sample_b[si] * 2048u, 2048u * 4u);
+                check_rel("HMX-FP16 Macro-MoE B=128", ref_y, got_sample, 8 * 2048, 1.5f);
+
+                // Compare packed list output with the single-expert command at tile boundaries.
+                const uint32_t batches[] = {8, 31, 33, 128};
+                const uint32_t list_idx_off = 4u * 1024u * 1024u;
+                float *expected = malloc(200u * 2048u * sizeof(float));
+                if (!expected) exit(1);
+                q4_npu_cmd_t list = {0};
+                list.moe_list.op = Q4_OP_MOE_MACRO_LIST;
+                list.moe_list.qx_va = wva + qx_off;
+                list.moe_list.qx_rows = 256;
+                list.moe_list.x_off = list_idx_off;
+                list.moe_list.count = Q4_MOE_LIST_MAX;
+                uint32_t total = 0;
+                for (uint32_t i = 0; i < Q4_MOE_LIST_MAX; i++) {
+                    list.moe_list.items[i].exp_va = wva + exp_off;
+                    list.moe_list.items[i].batch = batches[i];
+                    cmd.moe_macro.batch = batches[i];
+                    for (uint32_t b = 0; b < batches[i]; b++) idxs[b] = (uint16_t)((b * 2u + i) & 255u);
+                    memcpy(io_buf + list_idx_off + i * Q4_MOE_LIST_INDEX_STRIDE, idxs,
+                           batches[i] * sizeof(*idxs));
+                    resp = dq_call(q, &cmd, io_fd, idx_off, Q4_MOE_LIST_INDEX_STRIDE);
+                    if (resp.status || !resp.reserved) g_failures++;
+                    memcpy(expected + (size_t)total * 2048u, io_buf, batches[i] * 2048u * sizeof(float));
+                    total += batches[i];
+                }
+                resp = dq_call(q, &list, io_fd, list_idx_off, Q4_MOE_LIST_MAX * Q4_MOE_LIST_INDEX_STRIDE);
+                int match = !resp.status && resp.reserved &&
+                            !memcmp(expected, io_buf, total * 2048u * sizeof(float));
+                printf("  [%s] HMX-FP16 Macro-MoE list B=8/31/33/128 vs. individual submissions\n",
+                       match ? "PASS" : "FAIL");
+                if (!match) g_failures++;
+
+                *(uint16_t *)(io_buf + list_idx_off) = 256u;
+                resp = dq_call(q, &list, io_fd, list_idx_off, Q4_MOE_LIST_MAX * Q4_MOE_LIST_INDEX_STRIDE);
+                if (resp.status != -3) g_failures++;
+                free(expected);
+                free(xt_f32);
+            }
+
+            /* (g) Q4_OP_HMX_DELTANET B=128, 32 heads (2 WY chunks of C=64) vs exact token-by-token FP32 recurrence! */
+            {
+                const int B_dn = 128;
+                const uint32_t q_off    = 0u;
+                const uint32_t k_off    = 524288u;
+                const uint32_t v_off    = 1048576u;
+                const uint32_t z_off    = 2097152u;
+                const uint32_t s_off    = 3145728u;
+                const uint32_t meta_off = 4194304u;
+                const uint32_t tot_fl   = 4194304u + 36864u;
+
+                __fp16 *Q_h = (__fp16 *)(wbuf + q_off);
+                __fp16 *K_h = (__fp16 *)(wbuf + k_off);
+                __fp16 *V_h = (__fp16 *)(wbuf + v_off);
+                __fp16 *Z_h = (__fp16 *)(wbuf + z_off);
+                __fp16 *S_h = (__fp16 *)(wbuf + s_off);
+                float *g_step = (float *)(wbuf + meta_off);
+                float *beta_m = (float *)(wbuf + meta_off + 128u * 32u * 4u);
+                float *lnorm  = (float *)(wbuf + meta_off + 2u * 128u * 32u * 4u);
+
+                /* Normalized Q (norm = 1/sqrt(128)) and K (norm = 1.0) matching real model distributions */
+                const float q_scale = 1.0f / sqrtf(128.0f);
+                for (int t = 0; t < B_dn; t++) {
+                    for (int hk = 0; hk < 16; hk++) {
+                        float qs = 0.0f, ks = 0.0f;
+                        float qt[128], kt[128];
+                        for (int d = 0; d < 128; d++) {
+                            qt[d] = ((float)(((t * 31 + hk * 17 + d * 13) % 41) - 20)) * 0.05f;
+                            kt[d] = ((float)(((t * 23 + hk * 29 + d * 7)  % 41) - 20)) * 0.05f;
+                            qs += qt[d] * qt[d]; ks += kt[d] * kt[d];
+                        }
+                        float qi = q_scale / sqrtf(qs + 1e-6f);
+                        float ki = 1.0f / sqrtf(ks + 1e-6f);
+                        for (int d = 0; d < 128; d++) {
+                            Q_h[((size_t)hk * (size_t)B_dn + (size_t)t) * 128u + (size_t)d] = (__fp16)(qt[d] * qi);
+                            K_h[((size_t)hk * (size_t)B_dn + (size_t)t) * 128u + (size_t)d] = (__fp16)(kt[d] * ki);
+                        }
+                    }
+                    for (int hv = 0; hv < 32; hv++) {
+                        for (int d = 0; d < 128; d++) {
+                            V_h[((size_t)hv * (size_t)B_dn + (size_t)t) * 128u + (size_t)d] = (__fp16)(((float)(((t * 19 + hv * 11 + d * 5) % 37) - 18)) * 0.08f);
+                            Z_h[((size_t)hv * (size_t)B_dn + (size_t)t) * 128u + (size_t)d] = (__fp16)(((float)(((t * 13 + hv * 23 + d * 3) % 31) - 15)) * 0.12f);
+                        }
+                        g_step[t * 32 + hv] = -0.02f * (float)(((t + hv * 3) % 9) + 1);
+                        beta_m[t * 32 + hv] = 0.05f + 0.06f * (float)((t * 5 + hv) % 10);
+                    }
+                }
+                for (int d = 0; d < 128; d++) lnorm[d] = 0.8f + 0.05f * (float)(d % 9);
+                for (size_t i = 0; i < 32u * 128u * 128u; i++) {
+                    S_h[i] = (__fp16)(((float)((int)(i % 29u) - 14)) * 0.04f);
+                }
+
+                /* Exact token-by-token FP32 reference for 4 sample heads (0, 7, 18, 31) */
+                const int shv[4] = { 0, 7, 18, 31 };
+                float *dn_ref_y = (float *)malloc((size_t)4 * (size_t)B_dn * 128u * sizeof(float));
+                float *dn_ref_s = (float *)malloc((size_t)4 * 128u * 128u * sizeof(float));
+                for (int si = 0; si < 4; si++) {
+                    int hv = shv[si], hk = hv >> 1;
+                    float *Sr = dn_ref_s + (size_t)si * 16384u;
+                    for (int i = 0; i < 16384; i++) Sr[i] = (float)S_h[(size_t)hv * 16384u + (size_t)i];
+                    for (int t = 0; t < B_dn; t++) {
+                        float dec = expf(g_step[t * 32 + hv]);
+                        float bet = beta_m[t * 32 + hv];
+                        float qf[128], kf[128], vf[128], zf[128], yf[128];
+                        for (int d = 0; d < 128; d++) {
+                            qf[d] = (float)Q_h[((size_t)hk * (size_t)B_dn + (size_t)t) * 128u + (size_t)d];
+                            kf[d] = (float)K_h[((size_t)hk * (size_t)B_dn + (size_t)t) * 128u + (size_t)d];
+                            vf[d] = (float)V_h[((size_t)hv * (size_t)B_dn + (size_t)t) * 128u + (size_t)d];
+                            zf[d] = (float)Z_h[((size_t)hv * (size_t)B_dn + (size_t)t) * 128u + (size_t)d];
+                        }
+                        float ss = 0.0f;
+                        for (int dv = 0; dv < 128; dv++) {
+                            float *row = Sr + dv * 128;
+                            float kv_mem = 0.0f;
+                            for (int dk = 0; dk < 128; dk++) { row[dk] *= dec; kv_mem += row[dk] * kf[dk]; }
+                            float delta = (vf[dv] - kv_mem) * bet;
+                            float yv = 0.0f;
+                            for (int dk = 0; dk < 128; dk++) { row[dk] += delta * kf[dk]; yv += row[dk] * qf[dk]; }
+                            yf[dv] = yv; ss += yv * yv;
+                        }
+                        float inv_rms = 1.0f / sqrtf(ss / 128.0f + 1e-6f);
+                        float *yo = dn_ref_y + ((size_t)si * (size_t)B_dn + (size_t)t) * 128u;
+                        for (int dv = 0; dv < 128; dv++) yo[dv] = (yf[dv] * inv_rms * lnorm[dv]) * sigmoid_f(zf[dv]);
+                    }
+                }
+
+                struct q4_dq_buffer fldn = { (uint32_t)wfd, tot_fl, 0,
+                                             Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+                memset(&cmd, 0, sizeof(cmd));
+                cmd.dn.op           = Q4_OP_HMX_DELTANET;
+                cmd.dn.batch        = (uint32_t)B_dn;
+                cmd.dn.base_va      = wva;
+                cmd.dn.q_off        = q_off;
+                cmd.dn.k_off        = k_off;
+                cmd.dn.v_off        = v_off;
+                cmd.dn.z_off        = z_off;
+                cmd.dn.s_off        = s_off;
+                cmd.dn.meta_off     = meta_off;
+                cmd.dn.y_off        = 0u;
+                cmd.dn.s_out_io_off = 2097152u;
+                cmd.dn.flags        = Q4_DN_F_EXPORT_S; /* FP32 Y + export FP16 S */
+                cmd.dn.head_range   = 0u;
+                resp = dq_call_bufs(q, &cmd, &fldn, 1);
+                printf("  [FP16-HMX DeltaNet B=128 32H] status=%d dsp_us=%u hmx_us=%u\n",
+                       resp.status, resp.dsp_us, resp.reserved);
+                {
+                    const uint32_t *pr = (const uint32_t *)(io_buf + 2097152u + 1048576u);
+                    printf("    [DN prof us] s1=%u hmx1=%u s3=%u hmx2=%u s5=%u hmx3=%u s7=%u\n",
+                           pr[0], pr[1], pr[2], pr[3], pr[4], pr[5], pr[6]);
+                }
+                if (resp.status != 0) g_failures++;
+
+                float *dn_got_y = (float *)malloc((size_t)4 * (size_t)B_dn * 128u * sizeof(float));
+                float *dn_got_s = (float *)malloc((size_t)4 * 128u * 128u * sizeof(float));
+                const float *yg = (const float *)io_buf;
+                const __fp16 *sg = (const __fp16 *)(io_buf + 2097152u);
+                for (int si = 0; si < 4; si++) {
+                    int hv = shv[si];
+                    for (int t = 0; t < B_dn; t++) {
+                        memcpy(dn_got_y + ((size_t)si * (size_t)B_dn + (size_t)t) * 128u,
+                               yg + (size_t)t * 4096u + (size_t)hv * 128u, 128u * sizeof(float));
+                    }
+                    for (int i = 0; i < 16384; i++) {
+                        dn_got_s[(size_t)si * 16384u + (size_t)i] = (float)sg[(size_t)hv * 16384u + (size_t)i];
+                    }
+                }
+                check_rel("HMX-FP16 DeltaNet Y B=128", dn_ref_y, dn_got_y, 4 * B_dn * 128, 1.5f);
+                for (int si = 0; si < 4; si++) {
+                    float mxe = 0.0f; int mt = -1, md = -1;
+                    for (int t = 0; t < B_dn; t++) {
+                        for (int d = 0; d < 128; d++) {
+                            float r = dn_ref_y[((size_t)si * B_dn + t) * 128 + d];
+                            float g = dn_got_y[((size_t)si * B_dn + t) * 128 + d];
+                            float e = fabsf(r - g);
+                            if (e > mxe) { mxe = e; mt = t; md = d; }
+                        }
+                    }
+                    printf("    [DN head=%2d] worst t=%3d d=%3d ref=%.5f got=%.5f err=%.5f\n",
+                           shv[si], mt, md,
+                           dn_ref_y[((size_t)si * B_dn + mt) * 128 + md],
+                           dn_got_y[((size_t)si * B_dn + mt) * 128 + md], mxe);
+                }
+                check_rel("HMX-FP16 DeltaNet S B=128", dn_ref_s, dn_got_s, 4 * 16384, 1.5f);
+                free(dn_ref_y); free(dn_ref_s); free(dn_got_y); free(dn_got_s);
+            }
+
+            /* (h) Q4_OP_HMX_FA B=128, base_pos=896, kv_len=1024 (16 KV blocks, causal + sigmoid gate!) */
+            {
+                const int B_fa = 128, base_p = 896, kv_len = 1024;
+                const uint32_t q_off    = 0u;
+                const uint32_t gate_off = 1048576u;
+                const uint32_t k_off    = 2097152u;
+                const uint32_t v_off    = 4194304u;
+                const uint32_t tot_fl   = 6291456u;
+                __fp16 *Q_h = (__fp16 *)(wbuf + q_off);
+                __fp16 *G_h = (__fp16 *)(wbuf + gate_off);
+                __fp16 *K_h = (__fp16 *)(wbuf + k_off);
+                __fp16 *V_h = (__fp16 *)(wbuf + v_off);
+
+                for (int h = 0; h < 16; h++) {
+                    for (int t = 0; t < B_fa; t++) {
+                        for (int d = 0; d < 256; d++) {
+                            Q_h[((size_t)h * B_fa + t) * 256u + d] = (__fp16)(((float)(((h * 29 + t * 17 + d * 13) % 41) - 20)) * 0.06f);
+                            G_h[((size_t)h * B_fa + t) * 256u + d] = (__fp16)(((float)(((h * 19 + t * 23 + d * 7)  % 37) - 18)) * 0.10f);
+                        }
+                    }
+                }
+                for (int k = 0; k < kv_len; k++) {
+                    int blk = k >> 6, lk = k & 63;
+                    for (int kv = 0; kv < 2; kv++) {
+                        __fp16 *kp = K_h + (((size_t)blk * 2u + (size_t)kv) * 64u + (size_t)lk) * 256u;
+                        __fp16 *vp = V_h + (((size_t)blk * 2u + (size_t)kv) * 64u + (size_t)lk) * 256u;
+                        for (int d = 0; d < 256; d++) {
+                            kp[d] = (__fp16)(((float)(((k * 31 + kv * 11 + d * 5) % 41) - 20)) * 0.06f);
+                            vp[d] = (__fp16)(((float)(((k * 13 + kv * 23 + d * 9) % 37) - 18)) * 0.08f);
+                        }
+                    }
+                }
+
+                /* Exact FP32 causal FlashAttention reference for 4 sample (h, t) pairs across both kv heads & diagonal block */
+                const int sh[4] = { 0, 5, 8, 15 };
+                const int st[4] = { 0, 31, 64, 127 };
+                float *fa_ref = (float *)malloc(16u * 256u * sizeof(float));
+                float *fa_got = (float *)malloc(16u * 256u * sizeof(float));
+                for (int hi = 0; hi < 4; hi++) {
+                    int h = sh[hi], kv = h >> 3;
+                    for (int ti = 0; ti < 4; ti++) {
+                        int t = st[ti], qpos = base_p + t;
+                        float qf[256], sc[1024], mx = -1e30f;
+                        for (int d = 0; d < 256; d++) qf[d] = (float)Q_h[((size_t)h * B_fa + t) * 256u + d] * 0.0625f;
+                        for (int k = 0; k <= qpos; k++) {
+                            int blk = k >> 6, lk = k & 63;
+                            const __fp16 *kp = K_h + (((size_t)blk * 2u + (size_t)kv) * 64u + (size_t)lk) * 256u;
+                            float s = 0.0f;
+                            for (int d = 0; d < 256; d++) s += qf[d] * (float)kp[d];
+                            sc[k] = s; if (s > mx) mx = s;
+                        }
+                        float lsum = 0.0f, acc[256] = {0};
+                        for (int k = 0; k <= qpos; k++) {
+                            float p = expf(sc[k] - mx);
+                            lsum += p;
+                            int blk = k >> 6, lk = k & 63;
+                            const __fp16 *vp = V_h + (((size_t)blk * 2u + (size_t)kv) * 64u + (size_t)lk) * 256u;
+                            for (int d = 0; d < 256; d++) acc[d] += p * (float)vp[d];
+                        }
+                        float *ro = fa_ref + ((size_t)hi * 4u + (size_t)ti) * 256u;
+                        for (int d = 0; d < 256; d++) {
+                            float g = (float)G_h[((size_t)h * B_fa + t) * 256u + d];
+                            ro[d] = (acc[d] / lsum) * sigmoid_f(g);
+                        }
+                    }
+                }
+
+                struct q4_dq_buffer flfa = { (uint32_t)wfd, tot_fl, 0,
+                                             Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+                memset(&cmd, 0, sizeof(cmd));
+                cmd.fa.op       = Q4_OP_HMX_FA;
+                cmd.fa.batch    = (uint32_t)B_fa;
+                cmd.fa.base_pos = (uint32_t)base_p;
+                cmd.fa.kv_len   = (uint32_t)kv_len;
+                cmd.fa.base_va  = wva;
+                cmd.fa.q_off    = q_off;
+                cmd.fa.gate_off = gate_off;
+                cmd.fa.k_off    = k_off;
+                cmd.fa.v_off    = v_off;
+                cmd.fa.o_off    = 0u;
+                cmd.fa.flags    = 0u; /* FP32 output */
+                resp = dq_call_bufs(q, &cmd, &flfa, 1);
+                printf("  [FP16-HMX FlashAttn B=128 kv=1024] status=%d dsp_us=%u hmx_us=%u\n",
+                       resp.status, resp.dsp_us, resp.reserved);
+                if (resp.status != 0) g_failures++;
+
+                const float *og = (const float *)io_buf;
+                for (int hi = 0; hi < 4; hi++) {
+                    for (int ti = 0; ti < 4; ti++) {
+                        memcpy(fa_got + ((size_t)hi * 4u + (size_t)ti) * 256u,
+                               og + (size_t)st[ti] * 4096u + (size_t)sh[hi] * 256u, 256u * sizeof(float));
+                    }
+                }
+                check_rel("HMX-FP16 FlashAttn B=128 kv=1024", fa_ref, fa_got, 16 * 256, 1.5f);
+                free(fa_ref); free(fa_got);
+            }
+
+            free(got_sample); free(x_f32); free(ref_y);
         }
     }
 #endif

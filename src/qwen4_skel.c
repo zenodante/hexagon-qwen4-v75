@@ -457,6 +457,11 @@ enum {
     JOB_DMA_PROBE    = 39,
 #ifdef Q4_EXPERIMENTAL_HMX
     JOB_HMX_PACK, JOB_HMX_PIPE,
+    JOB_HMX_F16_XSCALE, JOB_HMX_F16_PACKX, JOB_HMX_F16_PIPE,
+    JOB_HMX_F16_HC_INJW, JOB_HMX_F16_HC_PRE, JOB_HMX_F16_HC_PACKX,
+    JOB_HMX_F16_HC_SILU, JOB_HMX_F16_HC_STORE, JOB_HMX_F16_MOE_SILU,
+    JOB_HMX_DN_CONV, JOB_HMX_DN_STEP1, JOB_HMX_DN_STEP3, JOB_HMX_DN_STEP5, JOB_HMX_DN_STEP7,
+    JOB_HMX_FA_INIT, JOB_HMX_FA_PACK_KV, JOB_HMX_FA_SOFTMAX, JOB_HMX_FA_FINISH,
 #endif
 };
 
@@ -502,6 +507,10 @@ static inline uint32_t dma_wait_desc(hvx_dma_desc0_t *desc) {
 }
 
 static q4_cmd_moe_macro_t g_cur_moe_macro;
+#ifdef Q4_EXPERIMENTAL_HMX
+static q4_cmd_hmx_dn_t    g_cur_dn;
+static q4_cmd_hmx_fa_t    g_cur_fa;
+#endif
 
 static q4_cmd_out_hc_t g_cur_out_hc;
 static float          *g_q4_gemm_y_override = 0;
@@ -5030,6 +5039,8 @@ static void exec_res_rms_hc_batch(int tid) {
 #ifdef Q4_EXPERIMENTAL_HMX
 static void dispatch_hvx(int job_type);
 #include "qwen4_hmx.h"
+#include "qwen4_hmx_fp16.h"
+#include "qwen4_hmx_dn_fa.h"
 #endif
 
 static uint8_t *vtcm_dma_scratch(size_t *out_sz) {
@@ -5342,8 +5353,26 @@ static void run_job_slice(int tid) {
         case JOB_HC_L_UP_COLL: exec_hc_l_up_coll(tid);     break;
         case JOB_QUANT_Q8_L:   exec_quant_q8_large(tid);   break;
 #ifdef Q4_EXPERIMENTAL_HMX
-        case JOB_HMX_PACK:     hmx_pack_x(tid);            break;
-        case JOB_HMX_PIPE:     hmx_pipeline(tid);          break;
+        case JOB_HMX_PACK:        hmx_pack_x(tid);            break;
+        case JOB_HMX_PIPE:        hmx_pipeline(tid);          break;
+        case JOB_HMX_F16_XSCALE:  hmx_f16_xscale(tid);        break;
+        case JOB_HMX_F16_PACKX:   hmx_f16_pack_x(tid);        break;
+        case JOB_HMX_F16_PIPE:    hmx_f16_pipeline(tid);      break;
+        case JOB_HMX_F16_HC_INJW:  hmx_f16_hc_deq_inj(tid);    break;
+        case JOB_HMX_F16_HC_PRE:   hmx_f16_hc_pre_bt(tid);     break;
+        case JOB_HMX_F16_HC_PACKX: hmx_f16_hc_packx_bt(tid);   break;
+        case JOB_HMX_F16_HC_SILU:  hmx_f16_hc_silu_inj(tid);   break;
+        case JOB_HMX_F16_HC_STORE: hmx_f16_hc_store(tid);      break;
+        case JOB_HMX_F16_MOE_SILU: hmx_f16_moe_silu(tid);      break;
+        case JOB_HMX_DN_CONV:      hmx_dn_conv_hvx(tid);       break;
+        case JOB_HMX_DN_STEP1:     hmx_dn_step1_hvx(tid);      break;
+        case JOB_HMX_DN_STEP3:     hmx_dn_step3_hvx(tid);      break;
+        case JOB_HMX_DN_STEP5:     hmx_dn_step5_hvx(tid);      break;
+        case JOB_HMX_DN_STEP7:     hmx_dn_step7_hvx(tid);      break;
+        case JOB_HMX_FA_INIT:      hmx_fa_init_hvx(tid);       break;
+        case JOB_HMX_FA_PACK_KV:   hmx_fa_pack_kv_hvx(tid);    break;
+        case JOB_HMX_FA_SOFTMAX:   hmx_fa_softmax_hvx(tid);    break;
+        case JOB_HMX_FA_FINISH:    hmx_fa_finish_hvx(tid);     break;
 #endif
         case JOB_Q8_GEMM_L:    exec_q8_gemm_large(tid);    break;
         case JOB_DMA_PROBE:    exec_dma_probe(tid);        break;
@@ -5832,6 +5861,132 @@ static void dsp_queue_loop(void *arg) {
             tx_bufs[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
             tx_bufs[0].address = 0;
             n_tx_bufs = 1;
+        } else if (cmd.hdr.op == Q4_OP_HMX_FP16_GEMM && g_io_base) {
+#ifdef Q4_EXPERIMENTAL_HMX
+            g_cur_gemv = cmd.gemv;
+            if (hmx_f16_gemm_cmd(&resp)) {
+                uint32_t fl = g_cur_gemv.group_size >> 16;
+                if (!(fl & Q4_HMX_F_NO_Y_FLUSH)) {
+                    uint32_t B       = g_cur_gemv.batch;
+                    uint32_t y_elem  = (fl & Q4_HMX_F_Y_FP16) ? 2u : 4u;
+                    uint32_t y_start = g_cur_gemv.mats[0].y_off;
+                    uint32_t last_m  = g_cur_gemv.n_mats - 1u;
+                    uint32_t y_end   = g_cur_gemv.mats[last_m].y_off + g_cur_gemv.mats[last_m].out_dim * B * y_elem;
+                    tx_bufs[0].fd      = g_io_fd;
+                    tx_bufs[0].offset  = y_start;
+                    tx_bufs[0].size    = (y_end > y_start) ? ((y_end - y_start + 63u) & ~63u) : 64u;
+                    tx_bufs[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                    tx_bufs[0].address = 0;
+                    n_tx_bufs = 1;
+                }
+            }
+#else
+            resp.status = -1;
+#endif
+        } else if (cmd.hdr.op == Q4_OP_HMX_FP16_HC && g_io_base) {
+#ifdef Q4_EXPERIMENTAL_HMX
+            g_cur_hc = cmd.hc;
+            if (hmx_f16_hc_collapse_cmd(&resp)) {
+                uint32_t B      = g_cur_hc.batch;
+                uint32_t fl     = g_cur_hc.sh_exp_va;
+                uint32_t y_elem = (fl & Q4_HMX_F_Y_FP16) ? 2u : 4u;
+                uint32_t y_sz   = B * Q4_D * y_elem;
+                uint32_t inj_sz = g_cur_hc.inj_w_va ? ((B * 16u + 63u) & ~63u) : 0u;
+                uint32_t prof_sz = (fl & 0x80u) ? 64u : 0u;
+                if (!(fl & Q4_HMX_F_NO_Y_FLUSH)) {
+                    tx_bufs[0].fd      = g_io_fd;
+                    tx_bufs[0].offset  = g_cur_hc.y_off;
+                    tx_bufs[0].size    = y_sz + inj_sz + prof_sz;
+                    tx_bufs[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                    tx_bufs[0].address = 0;
+                    n_tx_bufs = 1;
+                } else if (inj_sz) {
+                    tx_bufs[0].fd      = g_io_fd;
+                    tx_bufs[0].offset  = g_cur_hc.y_off + y_sz;
+                    tx_bufs[0].size    = inj_sz;
+                    tx_bufs[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                    tx_bufs[0].address = 0;
+                    n_tx_bufs = 1;
+                }
+            }
+#else
+            resp.status = -1;
+#endif
+        } else if (cmd.hdr.op == Q4_OP_HMX_FP16_MOE && g_io_base) {
+#ifdef Q4_EXPERIMENTAL_HMX
+            g_cur_moe_macro = cmd.moe_macro;
+            if (hmx_f16_moe_macro_cmd(&resp)) {
+                tx_bufs[0].fd      = g_io_fd;
+                tx_bufs[0].offset  = g_cur_moe_macro.y_off;
+                tx_bufs[0].size    = g_cur_moe_macro.batch * Q4_D * 4u;
+                tx_bufs[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                tx_bufs[0].address = 0;
+                n_tx_bufs = 1;
+            }
+#else
+            resp.status = -1;
+#endif
+        } else if (cmd.hdr.op == Q4_OP_MOE_MACRO_LIST && g_io_base) {
+#ifdef Q4_EXPERIMENTAL_HMX
+            uint32_t y_size = hmx_f16_moe_list(&cmd.moe_list, &resp);
+            if (y_size) {
+                tx_bufs[0] = (struct q4_dq_buffer){g_io_fd, y_size, cmd.moe_list.y_off,
+                    Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0}};
+                n_tx_bufs = 1;
+            }
+#else
+            resp.status = -1;
+#endif
+        } else if (cmd.hdr.op == Q4_OP_HMX_DELTANET && g_io_base) {
+#ifdef Q4_EXPERIMENTAL_HMX
+            g_cur_dn = cmd.dn;
+            if (hmx_dn_cmd(&resp)) {
+                if (!(g_cur_dn.flags & Q4_DN_F_NO_Y_FLUSH)) {
+                    uint32_t y_elem = (g_cur_dn.flags & Q4_DN_F_Y_FP16) ? 2u : 4u;
+                    tx_bufs[n_tx_bufs].fd      = g_io_fd;
+                    tx_bufs[n_tx_bufs].offset  = g_cur_dn.y_off;
+                    tx_bufs[n_tx_bufs].size    = g_cur_dn.batch * 4096u * y_elem;
+                    tx_bufs[n_tx_bufs].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                    tx_bufs[n_tx_bufs].address = 0;
+                    n_tx_bufs++;
+                }
+                if (g_cur_dn.flags & Q4_DN_F_EXPORT_S) {
+                    tx_bufs[n_tx_bufs].fd      = g_io_fd;
+                    tx_bufs[n_tx_bufs].offset  = g_cur_dn.s_out_io_off;
+                    tx_bufs[n_tx_bufs].size    = 32u * 128u * 128u * 2u + 64u;
+                    tx_bufs[n_tx_bufs].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                    tx_bufs[n_tx_bufs].address = 0;
+                    n_tx_bufs++;
+                    if (g_cur_dn.flags & Q4_DN_F_DSP_CONV) {
+                        tx_bufs[n_tx_bufs].fd      = g_io_fd;
+                        tx_bufs[n_tx_bufs].offset  = g_cur_dn.conv_out_off;
+                        tx_bufs[n_tx_bufs].size    = 3u * 8192u * 4u;
+                        tx_bufs[n_tx_bufs].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                        tx_bufs[n_tx_bufs].address = 0;
+                        n_tx_bufs++;
+                    }
+                }
+            }
+#else
+            resp.status = -1;
+#endif
+        } else if (cmd.hdr.op == Q4_OP_HMX_FA && g_io_base) {
+#ifdef Q4_EXPERIMENTAL_HMX
+            g_cur_fa = cmd.fa;
+            if (hmx_fa_cmd(&resp)) {
+                if (!(g_cur_fa.flags & Q4_FA_F_NO_O_FLUSH)) {
+                    uint32_t o_elem = (g_cur_fa.flags & Q4_FA_F_O_FP16) ? 2u : 4u;
+                    tx_bufs[n_tx_bufs].fd      = g_io_fd;
+                    tx_bufs[n_tx_bufs].offset  = g_cur_fa.o_off;
+                    tx_bufs[n_tx_bufs].size    = g_cur_fa.batch * 4096u * o_elem;
+                    tx_bufs[n_tx_bufs].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                    tx_bufs[n_tx_bufs].address = 0;
+                    n_tx_bufs++;
+                }
+            }
+#else
+            resp.status = -1;
+#endif
         } else if (cmd.hdr.op == Q4_OP_DMA_PROBE && g_io_base) {
             g_cur_dma_probe = cmd.dma_probe;
             dispatch_hvx(JOB_DMA_PROBE);

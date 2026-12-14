@@ -78,7 +78,7 @@ static void hmx_shutdown(void) {
 }
 
 static void hmx_request(void *attr, uint32_t mode) {
-    if ((mode == Q4_HMX_RUN || mode == Q4_HMX_CHECK) && HAP_power_set &&
+    if ((mode == Q4_HMX_RUN || mode == Q4_HMX_CHECK || mode == Q4_HMX_FP16) && HAP_power_set &&
         compute_resource_attr_set_hmx_param && compute_resource_hmx_lock &&
         compute_resource_hmx_unlock && qurt_sysclock_get_hw_ticks && !hmx_power(1)) {
         g_hmx_mode = mode;

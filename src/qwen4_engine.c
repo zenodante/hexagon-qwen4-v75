@@ -381,7 +381,15 @@ static void npu_dq_submit(npu_ctx_t *npu, q4_npu_cmd_t *cmd,
                           struct q4_dq_buffer *txb, uint32_t n_txb) {
     cmd->hdr.seq = ++npu->seq;
     uint32_t fl = Q4_DQ_PKT_MESSAGE | (n_txb ? Q4_DQ_PKT_BUFFERS : 0u);
-    npu->dq_write(npu->dq, fl, n_txb, n_txb ? txb : NULL, sizeof(*cmd), cmd->raw, Q4_DQ_TIMEOUT_NONE);
+    int rc = npu->dq_write(npu->dq, fl, n_txb, n_txb ? txb : NULL, sizeof(*cmd), cmd->raw, Q4_DQ_TIMEOUT_NONE);
+#ifdef Q4_EXPERIMENTAL_HMX
+    if (rc != 0 && npu->hmx_mode == Q4_HMX_FP16) {
+        fprintf(stderr, "[HMX] FastRPC send failed (op=%u, rc=%d)\n", cmd->hdr.op, rc);
+        exit(EXIT_FAILURE);
+    }
+#else
+    (void)rc;
+#endif
 }
 
 static q4_npu_resp_t npu_dq_wait(npu_ctx_t *npu) {
@@ -397,8 +405,15 @@ static q4_npu_resp_t npu_dq_wait(npu_ctx_t *npu) {
         }
     }
     if (rc != 0) {
-        npu->dq_read(npu->dq, &rfl, 4, &rnb, rxb, sizeof(resp), &rml, (uint8_t *)&resp, Q4_DQ_TIMEOUT_NONE);
+        rc = npu->dq_read(npu->dq, &rfl, 4, &rnb, rxb, sizeof(resp), &rml, (uint8_t *)&resp, Q4_DQ_TIMEOUT_NONE);
     }
+#ifdef Q4_EXPERIMENTAL_HMX
+    if (npu->hmx_mode == Q4_HMX_FP16 && (rc != 0 || rml != sizeof(resp) || resp.seq != npu->seq)) {
+        fprintf(stderr, "[HMX] FastRPC response failed (rc=%d, bytes=%u, seq=%u, expected=%u)\n",
+                rc, rml, resp.seq, npu->seq);
+        exit(EXIT_FAILURE);
+    }
+#endif
     return resp;
 }
 
@@ -494,7 +509,8 @@ static int npu_init(npu_ctx_t *npu, const char *skel_dir) {
     const char *hmx = getenv("Q4_PREFILL_HMX");
     if (hmx && (!strcmp(hmx, "off") || !strcmp(hmx, "0"))) npu->hmx_mode = 0;
     else if (hmx && !strcmp(hmx, "check")) npu->hmx_mode = Q4_HMX_CHECK;
-    else if (hmx && (!strcmp(hmx, "on") || !strcmp(hmx, "1"))) npu->hmx_mode = Q4_HMX_RUN;
+    else if (hmx && !strcmp(hmx, "fp16"))  npu->hmx_mode = Q4_HMX_FP16;
+    else if (hmx && (!strcmp(hmx, "exact") || !strcmp(hmx, "on") || !strcmp(hmx, "1"))) npu->hmx_mode = Q4_HMX_RUN;
     npu->ctrl_in[4] = npu->hmx_mode;
 #endif
     remote_arg pa[2] = { {.buf = {npu->ctrl_in, 32}}, {.buf = {npu->ctrl_out, 32}} };
@@ -882,9 +898,8 @@ static void lm_scatter_repack_worker(int tid, int nt, void *vctx) {
     }
 }
 
-static int is_npu_dense_tensor(const char *name) {
-    /* All large 8-bit dense projections accelerated by Hexagon v79 Q8 HVX */
-    if (strstr(name, "index_qk_proj")) return 0; /* unused in text decode */
+static int is_npu_dense_tensor(const char *name, int direct_fp16) {
+    if (strstr(name, "index_qk_proj.") || strstr(name, "mlp.gate.weight")) return direct_fp16;
     if (strstr(name, "lm_head.")) return 0;      /* handled separately as 2-half planar 6-bit */
     if (strstr(name, "in_proj_qkv.") || strstr(name, "in_proj_z.") ||
         strstr(name, "in_proj_a.")   || strstr(name, "in_proj_b.") ||
@@ -902,11 +917,16 @@ static int is_npu_dense_tensor(const char *name) {
 static int dense_load_npu(dense_file_t *df, const char *dir, const char *path, npu_ctx_t *npu, cpu_pool_t *pool, int reserve_mb) {
     if (dense_parse_header(df, path) != 0) return -1;
 
+    int direct_fp16 = 0;
+#ifdef Q4_EXPERIMENTAL_HMX
+    direct_fp16 = npu->hmx_mode == Q4_HMX_FP16;
+#endif
+
     /* 1. Load small CPU tensors (norms, conv1d, A_log, router BF16, QSA indexers, PLE metadata = ~57 MB) into malloc */
     size_t cpu_total = 0;
     for (int i = 0; i < df->n_ents; i++) {
         const char *nm = df->ents[i].name;
-        if (strstr(nm, "lm_head.") || is_npu_dense_tensor(nm)) continue;
+        if (strstr(nm, "lm_head.") || is_npu_dense_tensor(nm, direct_fp16)) continue;
         cpu_total += (df->ents[i].size + 127ULL) & ~127ULL;
     }
     df->cpu_arena = (uint8_t *)aligned_alloc(128, cpu_total + 256);
@@ -914,7 +934,7 @@ static int dense_load_npu(dense_file_t *df, const char *dir, const char *path, n
     size_t cpu_pos = 0;
     for (int i = 0; i < df->n_ents; i++) {
         dense_ent_t *e = &df->ents[i];
-        if (strstr(e->name, "lm_head.") || is_npu_dense_tensor(e->name)) continue;
+        if (strstr(e->name, "lm_head.") || is_npu_dense_tensor(e->name, direct_fp16)) continue;
         pread_full(df->fd, df->cpu_arena + cpu_pos, e->size, (off_t)e->offset);
         e->host_ptr = df->cpu_arena + cpu_pos;
         e->dsp_va = 0;
@@ -1057,39 +1077,55 @@ static int dense_load_npu(dense_file_t *df, const char *dir, const char *path, n
     }
 
     const size_t CHUNK_SZ = 256ULL * 1024 * 1024;
-    const size_t CHUNK_USABLE = CHUNK_SZ - 256ULL; /* 256B safety tail for 128B HVX unaligned BF16 loads! */
+    size_t total_need = pack_sh_exp ? ((size_t)Q4_LAYERS * Q4_EXPERT_STRIDE) : 0ULL;
+    for (int i = 0; i < df->n_ents; i++) {
+        dense_ent_t *e = &df->ents[i];
+        if (!is_npu_dense_tensor(e->name, direct_fp16)) continue;
+        if (pack_sh_exp && strstr(e->name, ".mlp.shared_expert.")) continue;
+        total_need += (e->size + 127ULL) & ~127ULL;
+    }
+    size_t rem_need = total_need;
     npu_chunk_t cur = {0};
-    size_t cur_pos = 0;
+    size_t cur_pos = 0, cur_usable = 0;
     int has_cur = 0, npu_tensors = 0, cpu_fallback_tensors = 0;
     size_t npu_bytes = 0;
 
     for (int i = 0; i < df->n_ents; i++) {
         dense_ent_t *e = &df->ents[i];
-        if (!is_npu_dense_tensor(e->name)) continue;
+        if (!is_npu_dense_tensor(e->name, direct_fp16)) continue;
         if (pack_sh_exp && strstr(e->name, ".mlp.shared_expert.")) continue;
         size_t need = (e->size + 127ULL) & ~127ULL;
-        if (!has_cur || cur_pos + need > CHUNK_USABLE) {
+        if (!has_cur || cur_pos + need > cur_usable) {
             if (has_cur) {
                 npu_flush_chunk_to_dsp(npu, &cur);
                 posix_fadvise(df->fd, 0, 0, POSIX_FADV_DONTNEED);
             }
-            if (get_mem_avail_mb() < (long)(reserve_mb + 280)) {
+            size_t want_sz = CHUNK_SZ;
+            if (direct_fp16 && rem_need + 4ULL * 1024 * 1024 < CHUNK_SZ) {
+                want_sz = ((rem_need + 4ULL * 1024 * 1024) + 0xfffffull) & ~0xfffffull;
+                if (want_sz < need + 4096ULL) want_sz = ((need + 4096ULL) + 0xfffffull) & ~0xfffffull;
+            }
+            if (get_mem_avail_mb() < (long)(reserve_mb + (int)(want_sz >> 20) + 24)) {
                 has_cur = 0;
                 cpu_fallback_tensors++;
+                rem_need = (rem_need > need) ? (rem_need - need) : 0ULL;
                 continue;
             }
-            if (npu_map_chunk(npu, CHUNK_SZ, &cur) != 0) {
+            if (npu_map_chunk(npu, want_sz, &cur) != 0) {
                 has_cur = 0;
                 cpu_fallback_tensors++;
+                rem_need = (rem_need > need) ? (rem_need - need) : 0ULL;
                 continue;
             }
-            cur_pos = 0;
-            has_cur = 1;
+            cur_pos    = 0;
+            cur_usable = want_sz - 256ULL;
+            has_cur    = 1;
         }
         pread_full(df->fd, cur.host + cur_pos, e->size, (off_t)e->offset);
         e->host_ptr = cur.host + cur_pos;
         e->dsp_va   = cur.dsp_va + (uint32_t)cur_pos;
         cur_pos    += need;
+        rem_need    = (rem_need > need) ? (rem_need - need) : 0ULL;
         npu_tensors++;
         npu_bytes  += e->size;
     }
@@ -1097,18 +1133,25 @@ static int dense_load_npu(dense_file_t *df, const char *dir, const char *path, n
         int sh_packed_layers = 0;
         for (int l = 0; l < Q4_LAYERS; l++) {
             size_t need = Q4_EXPERT_STRIDE;
-            if (!has_cur || cur_pos + need > CHUNK_USABLE) {
+            if (!has_cur || cur_pos + need > cur_usable) {
                 if (has_cur) {
                     npu_flush_chunk_to_dsp(npu, &cur);
                     posix_fadvise(df->fd, 0, 0, POSIX_FADV_DONTNEED);
                 }
-                if (get_mem_avail_mb() < (long)(reserve_mb + 280) || npu_map_chunk(npu, CHUNK_SZ, &cur) != 0) {
+                size_t want_sz = CHUNK_SZ;
+                if (direct_fp16 && rem_need + 4ULL * 1024 * 1024 < CHUNK_SZ) {
+                    want_sz = ((rem_need + 4ULL * 1024 * 1024) + 0xfffffull) & ~0xfffffull;
+                    if (want_sz < need + 4096ULL) want_sz = ((need + 4096ULL) + 0xfffffull) & ~0xfffffull;
+                }
+                if (get_mem_avail_mb() < (long)(reserve_mb + (int)(want_sz >> 20) + 24) || npu_map_chunk(npu, want_sz, &cur) != 0) {
                     has_cur = 0;
                     cpu_fallback_tensors += 9;
+                    rem_need = (rem_need > need) ? (rem_need - need) : 0ULL;
                     continue;
                 }
-                cur_pos = 0;
-                has_cur = 1;
+                cur_pos    = 0;
+                cur_usable = want_sz - 256ULL;
+                has_cur    = 1;
             }
             for (int k = 0; k < 9; k++) {
                 dense_ent_t *e = &df->ents[sh_idx[l][k]];
@@ -1119,6 +1162,7 @@ static int dense_load_npu(dense_file_t *df, const char *dir, const char *path, n
                 npu_bytes += e->size;
             }
             cur_pos += need;
+            rem_need = (rem_need > need) ? (rem_need - need) : 0ULL;
             sh_packed_layers++;
         }
         HEXA_LOG("[NPU-SH-EXP] Packed %d/%d 4-bit g64 shared_expert layers contiguously (%.1f MiB, 0 extra rpcmem)",
@@ -1238,6 +1282,7 @@ typedef struct {
     const uint16_t *qsa_q_norm, *qsa_k_norm;
     int fa_idx;
     const uint16_t *mlp_gate;
+    uint32_t mlp_gate_va; /* 32-bit DSP VA of BF16 router (256x2048) for Direct FP16 HMX prefill */
     qmat_t sh_gate, sh_up, sh_down, sh_exp_gate;
     uint32_t sh_exp_va; /* F2a-1: contiguous Q4_EXPERT_STRIDE DSP VA if 4-bit g64 packed */
 } layer_weights_t;
@@ -2900,7 +2945,12 @@ static int q4_model_load(q4_model_t *m, const char *dir, const char *dense_name,
             }
         }
 
-        snprintf(q, sizeof(q), "%s.mlp.gate.weight", p); lw->mlp_gate = dense_find(&m->dense, q);
+        snprintf(q, sizeof(q), "%s.mlp.gate.weight", p);
+        {
+            int ig = dense_find_idx(&m->dense, q);
+            lw->mlp_gate    = (const uint16_t *)m->dense.ents[ig].host_ptr;
+            lw->mlp_gate_va = m->dense.ents[ig].dsp_va;
+        }
         snprintf(q, sizeof(q), "%s.mlp.shared_expert.gate_proj", p); lw->sh_gate = dense_qmat(&m->dense, q, 512, 2048, 8, 128);
         snprintf(q, sizeof(q), "%s.mlp.shared_expert.up_proj", p);   lw->sh_up   = dense_qmat(&m->dense, q, 512, 2048, 8, 128);
         snprintf(q, sizeof(q), "%s.mlp.shared_expert.down_proj", p); lw->sh_down = dense_qmat(&m->dense, q, 2048, 512, 8, 128);
