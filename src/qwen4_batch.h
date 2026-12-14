@@ -8050,6 +8050,7 @@ static void q4_forward_batch_ex(q4_model_t *m, const int32_t *toks, int B,
 #endif
             }
         }
+        q4_df2_record_tap(m, l, H_all, NULL, NULL, 0, B);
 
         /* 0-ULP Bit-Exact commit_p1 Core Extra Passes for MTP verify (B=2..4) at L27 exit! */
         if (use_loop_b && l == m->loop.core_end - 1) {
@@ -10293,7 +10294,11 @@ static void q4_prefill_chunked_vis_multi_ex(q4_model_t *m, const int32_t *ids, i
                 if (abort_flag && atomic_load(abort_flag)) break;
                 float *h_dst = (tail_H_out && i >= tail_start) ? (tail_H_out + (size_t)(i - tail_start) * Q4_CD) : NULL;
                 float *lg_dst = (i == n_ids - 1) ? last_logits : NULL;
+                int p_before = m->state.pos;
                 q4_forward_token_h(m, ids[i], lg_dst, h_dst, 0);
+                if (m->df2_n_taps > 0 && m->df2_on_taps && m->df2_tap_buf) {
+                    m->df2_on_taps(m->df2_cb_ud, m->df2_tap_buf, 1, p_before);
+                }
             }
             if (progress_cb && !(abort_flag && atomic_load(abort_flag))) {
                 progress_cb(n_ids, n_ids, progress_ud);
@@ -10311,6 +10316,14 @@ static void q4_prefill_chunked_vis_multi_ex(q4_model_t *m, const int32_t *ids, i
     }
 
     if (n_ids <= Q4_MAX_BATCH) {
+        int pos_before = m->state.pos;
+        float *saved_df2_buf = m->df2_tap_buf;
+        int saved_df2_cap = m->df2_tap_cap;
+        float *pf_df2_buf = NULL;
+        if (m->df2_n_taps > 0 && m->df2_on_taps) {
+            pf_df2_buf = (float *)malloc((size_t)n_ids * (size_t)m->df2_n_taps * Q4_D * sizeof(float));
+            if (pf_df2_buf) { m->df2_tap_buf = pf_df2_buf; m->df2_tap_cap = n_ids; }
+        }
         if (n_tail == 0) {
             q4_forward_batch_ex(m, ids, n_ids, vis_arr, n_vis, pos3d, last_logits, 0, NULL, NULL);
         } else if (n_tail == n_ids) {
@@ -10322,6 +10335,12 @@ static void q4_prefill_chunked_vis_multi_ex(q4_model_t *m, const int32_t *ids, i
                 memcpy(tail_H_out, tmp_H + (size_t)tail_start * Q4_CD, (size_t)n_tail * Q4_CD * sizeof(float));
                 free(tmp_H);
             }
+        }
+        if (pf_df2_buf) {
+            m->df2_on_taps(m->df2_cb_ud, pf_df2_buf, n_ids, pos_before);
+            free(pf_df2_buf);
+            m->df2_tap_buf = saved_df2_buf;
+            m->df2_tap_cap = saved_df2_cap;
         }
         if (pos3d) { m->state.rope_delta += delta_add; free(pos3d); }
         if (progress_cb) progress_cb(n_ids, n_ids, progress_ud);
@@ -10400,6 +10419,14 @@ static void q4_prefill_chunked_vis_multi_ex(q4_model_t *m, const int32_t *ids, i
 #if defined(Q4_HAS_HEXAGON_NPU) && defined(Q4_EXPERIMENTAL_HMX)
         fuse_moe_residual = m->npu.hmx_mode == Q4_HMX_FP16;
 #endif
+        int pos_before_macro = m->state.pos;
+        float *saved_df2_buf = m->df2_tap_buf;
+        int saved_df2_cap = m->df2_tap_cap;
+        float *macro_df2_buf = NULL;
+        if (m->df2_n_taps > 0 && m->df2_on_taps && (off + M) > (n_ids - 2048)) {
+            macro_df2_buf = (float *)malloc((size_t)M * (size_t)m->df2_n_taps * Q4_D * sizeof(float));
+            if (macro_df2_buf) { m->df2_tap_buf = macro_df2_buf; m->df2_tap_cap = M; }
+        }
         int moe_res_pending = 0;
         for (int l = 0; l < Q4_LAYERS; l++) {
             // FP16 text prefill commits whole macro batches so a canceled request leaves a usable prefix.
@@ -10494,6 +10521,9 @@ static void q4_prefill_chunked_vis_multi_ex(q4_model_t *m, const int32_t *ids, i
             } else {
                 moe_res_pending = 1;
             }
+            if (macro_df2_buf) {
+                q4_df2_record_tap(m, l, H_all, y_all, inj_all, moe_res_pending, M);
+            }
 
             if (progress_cb && ((l & 3) == 3 || l == Q4_LAYERS - 1)) {
                 progress_cb(off + (M * (l + 1)) / Q4_LAYERS, n_ids, progress_ud);
@@ -10565,6 +10595,14 @@ static void q4_prefill_chunked_vis_multi_ex(q4_model_t *m, const int32_t *ids, i
         }
 #endif
         m->state.pos += M;
+        if (macro_df2_buf) {
+            if (!(abort_flag && atomic_load(abort_flag))) {
+                m->df2_on_taps(m->df2_cb_ud, macro_df2_buf, M, pos_before_macro);
+            }
+            free(macro_df2_buf);
+            m->df2_tap_buf = saved_df2_buf;
+            m->df2_tap_cap = saved_df2_cap;
+        }
         if (n_tail > 0 && off + M > tail_start) {
             int c0  = (off < tail_start) ? (tail_start - off) : 0;
             int d0  = (off + c0) - tail_start;

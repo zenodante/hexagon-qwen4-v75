@@ -2547,6 +2547,13 @@ typedef struct {
     char kvswap_dir[256];
     int has_top48;
     q4_top_ent_t last_top48[4][Q4_LM_TOPK];
+    /* DFlash-2 target-model hidden tap capture (active only when df2_n_taps > 0) */
+    int df2_n_taps;
+    int8_t df2_tap_slot[Q4_LAYERS];
+    float *df2_tap_buf;
+    int df2_tap_cap;
+    void (*df2_on_taps)(void *ud, const float *taps, int n_rows, int pos0);
+    void *df2_cb_ud;
     double ple_io_s, moe_compute_s, dense_compute_s, lm_head_s;
     double p_hc_s, p_la_proj_s, p_la_state_s, p_fa_proj_s, p_fa_attn_s;
     double p_router_s, p_sh_exp_s, p_moe_npu_s, p_ple_comp_s;
@@ -2558,6 +2565,37 @@ typedef struct {
     npu_ctx_t npu;
 #endif
 } q4_model_t;
+
+/* Record 4-stream mean hidden state 0.25*(H0+H1+H2+H3) for DFlash-2 tapped layers (no-op when disabled) */
+static inline void q4_df2_record_tap(q4_model_t *m, int l, const float *H_all,
+                                     const float *y_all, const float *inj_all,
+                                     int moe_res_pending, int B) {
+    if (__builtin_expect(m->df2_n_taps <= 0, 1)) return;
+    int slot = m->df2_tap_slot[l];
+    if (slot < 0 || !m->df2_tap_buf || B <= 0) return;
+    int n_cap = (B <= m->df2_tap_cap) ? B : m->df2_tap_cap;
+    const int n_taps = m->df2_n_taps;
+    for (int b = 0; b < n_cap; b++) {
+        const float *Hb = H_all + (size_t)b * Q4_CD;
+        const float *h0 = Hb + 0 * Q4_D;
+        const float *h1 = Hb + 1 * Q4_D;
+        const float *h2 = Hb + 2 * Q4_D;
+        const float *h3 = Hb + 3 * Q4_D;
+        float *dst = m->df2_tap_buf + ((size_t)b * n_taps + (size_t)slot) * Q4_D;
+        if (moe_res_pending && y_all && inj_all) {
+            const float *yb = y_all + (size_t)b * Q4_D;
+            const float *ib = inj_all + (size_t)b * Q4_C;
+            float isum = 0.25f * (ib[0] + ib[1] + ib[2] + ib[3]);
+            for (int d = 0; d < Q4_D; d++) {
+                dst[d] = 0.25f * (h0[d] + h1[d] + h2[d] + h3[d]) + isum * yb[d];
+            }
+        } else {
+            for (int d = 0; d < Q4_D; d++) {
+                dst[d] = 0.25f * (h0[d] + h1[d] + h2[d] + h3[d]);
+            }
+        }
+    }
+}
 
 /* ---------------- Unified Auto-Dispatched Batched GEMV (NPU v2.3 Q4/Q8 OR Oryon CPU) ---------------- */
 #ifdef Q4_HAS_HEXAGON_NPU
@@ -4507,6 +4545,87 @@ static void run_lm_head_top48_npu(q4_model_t *m, const float *x_all, int B) {
     }
     m->has_top48 = B;
 }
+
+/* Zero-copy 65K bilingual Dual-Chip Shortlist Top-48 (reuses lm_head_lo prefix on NPU + lm_head_cpu prefix on CPU) */
+static void run_shortlist_batch_top48(q4_model_t *m, const float *x_all, int B,
+                                      q4_top_ent_t top_out[][Q4_LM_TOPK]) {
+    const int sl_npu = (m->dense.lm_shortlist_npu > 0) ? m->dense.lm_shortlist_npu : m->dense.lm_head_lo.out_dim;
+    const int sl_cpu = (m->dense.lm_shortlist_n > 0 && m->dense.lm_shortlist_cpu >= 0)
+                           ? m->dense.lm_shortlist_cpu : m->dense.lm_head_cpu.out_dim;
+    const int use_sl = (m->npu.enabled && m->dense.lm_head_npu_split &&
+                        m->dense.lm_shortlist_n > 0 && m->dense.lm_perm != NULL);
+
+    for (int b0 = 0; b0 < B; b0 += 4) {
+        int cb = B - b0;
+        if (cb > 4) cb = 4;
+        const float *xb = x_all + (size_t)b0 * Q4_D;
+        if (!use_sl) {
+            run_lm_head_top48_npu(m, xb, cb);
+            for (int b = 0; b < cb; b++) {
+                memcpy(top_out[b0 + b], m->last_top48[b], Q4_LM_TOPK * sizeof(q4_top_ent_t));
+            }
+            continue;
+        }
+        const size_t x_bytes = (size_t)cb * Q4_D * sizeof(float);
+        memcpy(m->npu.io_buf + Q4_NPU_IO_X_OFF, xb, x_bytes);
+        struct q4_dq_buffer txb = { (uint32_t)m->npu.io_fd, (uint32_t)x_bytes, Q4_NPU_IO_X_OFF,
+                                    Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+        q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+        cmd.gemv.op         = Q4_OP_Q6_TOP48;
+        cmd.gemv.in_dim     = Q4_D;
+        cmd.gemv.group_size = 64;
+        cmd.gemv.x_off      = Q4_NPU_IO_X_OFF;
+        cmd.gemv.batch      = (uint32_t)cb;
+        cmd.gemv.n_mats     = 1;
+        cmd.gemv.mats[0]    = (q4_mat_desc_t){ m->dense.lm_head_lo.w_va, m->dense.lm_head_lo.s_va,
+                                               m->dense.lm_head_lo.b_va, (uint32_t)sl_npu, Q4_NPU_IO_Y_OFF };
+        npu_dq_submit(&m->npu, &cmd, &txb, 1);
+
+        lm_cpu_q6s_ctx_t cctx;
+        int run_cpu = (sl_cpu > 0 && m->dense.lm_head_cpu.w != NULL);
+        if (run_cpu) {
+            xq_cpu_t xqs[4];
+#if defined(Q4_HAS_ARM_DOT)
+            for (int b = 0; b < cb; b++) quantize_x_cpu(xb + (size_t)b * Q4_D, Q4_D, 64, &xqs[b]);
+#endif
+            cctx.w        = (const uint8_t *)m->dense.lm_head_cpu.w;
+            cctx.s        = m->dense.lm_head_cpu.s;
+            cctx.b        = m->dense.lm_head_cpu.b;
+            cctx.M        = sl_cpu;
+            cctx.row_base = m->dense.lm_cpu_row_base;
+            cctx.B        = cb;
+            cctx.x_all    = xb;
+            cctx.xqs      = xqs;
+            cpu_pool_run(&m->pool, lm_cpu_q6s_top48_worker, &cctx);
+        }
+
+        npu_dq_wait(&m->npu);
+        const q4_top_ent_t *npu_top = (const q4_top_ent_t *)(m->npu.io_buf + Q4_NPU_IO_Y_OFF);
+        const int32_t *perm = m->dense.lm_perm;
+        for (int b = 0; b < cb; b++) {
+            q4_top_ent_t *dst = top_out[b0 + b];
+            float th = 1e30f;
+            int   mi = 0;
+            for (int k = 0; k < Q4_LM_TOPK; k++) {
+                dst[k] = npu_top[(size_t)b * Q4_LM_TOPK + k];
+                if (dst[k].val < th) { th = dst[k].val; mi = k; }
+            }
+            if (run_cpu) {
+                for (int t = 0; t < m->pool.nt; t++) {
+                    for (int k = 0; k < Q4_LM_TOPK; k++) {
+                        float v = cctx.top[t][b][k].val;
+                        if (v > th) cpu_top48_insert(dst, &th, &mi, cctx.top[t][b][k].id, v);
+                    }
+                }
+            }
+            cpu_top48_sort_desc(dst, Q4_LM_TOPK);
+            for (int k = 0; k < Q4_LM_TOPK; k++) {
+                int32_t r = dst[k].id;
+                if (r >= 0 && r < Q4_VOCAB) dst[k].id = perm[r];
+            }
+        }
+    }
+}
 #endif
 
 static void run_lm_head(q4_model_t *m, const float *x_final, float *logits_out) {
@@ -4665,6 +4784,7 @@ static void q4_forward_token_h(q4_model_t *m, int32_t tok, float *logits_out, fl
         for (int l = 0; l < Q4_LAYERS; l++) {
             if (l == 1) run_ple_engram(m, tok, H);
             q4_run_layer_tok_ex(m, l, H, Hn, x_in, y_sub, inj, 0, NULL, NULL);
+            q4_df2_record_tap(m, l, H, NULL, NULL, 0, 1);
             if (debug_trace && (l == 0 || l == 1 || l == 3 || l == 39)) {
                 fprintf(stderr, "  [trace L%02d] H[0..3]=%.4f %.4f %.4f %.4f\n",
                         l, H[0], H[1], H[2], H[3]);
@@ -4788,7 +4908,177 @@ static int32_t argmax_f(const float *v, int n, float *best_val) {
 #include "qwen4_batch.h"
 #include "qwen4_vision.h"
 #include "qwen4_mtp.h"
+#include "qwen4_dflash2.h"
 #include "qwen4_serve.h"
+
+/* ---------------- DFlash-2 Host Integration ---------------- */
+typedef struct {
+    q4_df2_t   *df;
+    cpu_pool_t *pool;
+} q4_df2_cb_ctx_t;
+
+static void q4_df2_on_taps_cb(void *ud, const float *taps, int n_rows, int pos0) {
+    q4_df2_cb_ctx_t *c = (q4_df2_cb_ctx_t *)ud;
+    if (!c || !c->df || !c->df->enabled) return;
+    double t0 = now_s();
+    q4_df2_update_context(c->df, c->pool, taps, n_rows, pos0);
+    c->df->ctx_s += now_s() - t0;
+}
+
+static void q4_df2_attach_model(q4_model_t *m, q4_df2_t *df, q4_df2_cb_ctx_t *cb_ctx) {
+    for (int l = 0; l < Q4_LAYERS; l++) m->df2_tap_slot[l] = -1;
+    if (!df || !df->enabled) {
+        m->df2_n_taps = 0;
+        m->df2_on_taps = NULL;
+        m->df2_cb_ud = NULL;
+        return;
+    }
+    m->df2_n_taps = df->n_taps;
+    for (int i = 0; i < df->n_taps; i++) {
+        int l = df->taps[i];
+        if (l >= 0 && l < Q4_LAYERS) m->df2_tap_slot[l] = (int8_t)i;
+    }
+    m->df2_tap_cap = Q4_DF2_MAX_BLOCK;
+    m->df2_tap_buf = (float *)calloc((size_t)m->df2_tap_cap * df->n_taps * Q4_D, sizeof(float));
+    cb_ctx->df = df;
+    cb_ctx->pool = &m->pool;
+    m->df2_on_taps = q4_df2_on_taps_cb;
+    m->df2_cb_ud   = cb_ctx;
+}
+
+static void q4_df2_detach_model(q4_model_t *m) {
+    free(m->df2_tap_buf);
+    m->df2_tap_buf = NULL;
+    m->df2_tap_cap = 0;
+    m->df2_n_taps  = 0;
+    m->df2_on_taps = NULL;
+    m->df2_cb_ud   = NULL;
+}
+
+static int df2_speculative_step_greedy(q4_model_t *m, q4_df2_t *df, q4_mtp_snaps_t *snaps,
+                                       q4_sam_t *sam, int *sam_pending, int32_t *sam_drafts,
+                                       int32_t *cur_tok, int32_t *out_toks, float *verify_logits,
+                                       double *verify_s_acc) {
+    int max_k = df->max_k;
+    if (max_k > snaps->n_snaps) max_k = snaps->n_snaps;
+    if (max_k > Q4_DF2_MAX_BLOCK - 1) max_k = Q4_DF2_MAX_BLOCK - 1;
+    if (max_k < 1) max_k = 1;
+
+    int32_t drafts[Q4_DF2_MAX_BLOCK];
+    int K = 0;
+    int used_sam = 0;
+
+    if (sam && sam->enabled && *sam_pending > 0) {
+        K = *sam_pending;
+        if (K > snaps->n_snaps) K = snaps->n_snaps;
+        for (int i = 0; i < K; i++) drafts[i] = sam_drafts[i];
+        *sam_pending = 0;
+        used_sam = 1;
+    } else {
+        /* 1. Build block embeddings: [cur_tok, MASK, ..., MASK] (B = max_k + 1) */
+        double td0 = now_s();
+        const int B_df = max_k + 1;
+        float emb_in[Q4_DF2_MAX_BLOCK * Q4_D];
+        lookup_embed(m, *cur_tok, emb_in);
+        lookup_embed(m, df->mask_token, emb_in + Q4_D);
+        for (int b = 2; b < B_df; b++) {
+            memcpy(emb_in + (size_t)b * Q4_D, emb_in + Q4_D, Q4_D * sizeof(float));
+        }
+
+        float norm_out[Q4_DF2_MAX_BLOCK * Q4_D];
+        q4_df2_forward_block(df, &m->pool, emb_in, B_df, m->state.pos, norm_out);
+        double th0 = now_s();
+        df->draft_s += th0 - td0;
+
+        /* 2. Score all max_k draft positions in ONE Dual-Chip 65K shortlist call */
+        q4_top_ent_t top_out[Q4_DF2_MAX_BLOCK][Q4_LM_TOPK];
+#ifdef Q4_HAS_HEXAGON_NPU
+        run_shortlist_batch_top48(m, norm_out, max_k, top_out);
+#else
+        for (int d = 0; d < max_k; d++) {
+            qmat_gemv_cpu(&m->pool, &m->lm_head, norm_out + (size_t)d * Q4_D, verify_logits);
+            int32_t best_id = 0;
+            float best_v = verify_logits[0];
+            for (int v = 1; v < Q4_VOCAB; v++) {
+                if (verify_logits[v] > best_v) { best_v = verify_logits[v]; best_id = v; }
+            }
+            top_out[d][0].id = best_id;
+            top_out[d][0].val = best_v;
+            for (int k = 1; k < Q4_LM_TOPK; k++) { top_out[d][k].id = -1; top_out[d][k].val = -1e30f; }
+        }
+#endif
+        df->head_s += now_s() - th0;
+
+        for (int d = 0; d < max_k; d++) {
+            int32_t tok = top_out[d][0].id;
+            float max_v = top_out[d][0].val;
+            float sum_e = 0.0f;
+            for (int k = 0; k < Q4_LM_TOPK; k++) {
+                if (top_out[d][k].id >= 0) sum_e += expf(top_out[d][k].val - max_v);
+            }
+            float prob = (sum_e > 0.0f) ? (1.0f / sum_e) : 1.0f;
+            if (d >= 1 && df->conf_thresh > 0.0f && prob < df->conf_thresh) break;
+            drafts[K++] = tok;
+            if (tok == Q4_TOK_EOS || tok == Q4_TOK_IM_END) break;
+        }
+        if (K == 0) drafts[K++] = top_out[0][0].id;
+    }
+
+    /* 3. Target model batched verify: [cur_tok, drafts[0..K-1]] (B = K + 1) */
+    double tv0 = now_s();
+    int32_t vtoks[Q4_DF2_MAX_BLOCK];
+    vtoks[0] = *cur_tok;
+    for (int k = 0; k < K; k++) vtoks[k + 1] = drafts[k];
+
+    int start_pos = m->state.pos;
+    q4_forward_batch(m, vtoks, K + 1, verify_logits, 1, NULL, snaps);
+
+    /* 4. Exact lossless greedy verification */
+    int accepted = 0;
+    int32_t bonus_tok = 0;
+    for (int k = 0; k < K; k++) {
+        int32_t target_tok = q4_model_argmax(m, k, verify_logits + (size_t)k * Q4_VOCAB, NULL);
+        if (!used_sam) df->pos_drafted[k]++;
+        if (target_tok == drafts[k]) {
+            if (!used_sam) df->pos_accepted[k]++;
+            out_toks[accepted++] = drafts[k];
+        } else {
+            bonus_tok = target_tok;
+            break;
+        }
+    }
+    if (accepted == K) {
+        bonus_tok = q4_model_argmax(m, K, verify_logits + (size_t)K * Q4_VOCAB, NULL);
+    }
+    out_toks[accepted] = bonus_tok;
+    int n_emitted = accepted + 1;
+
+    if (accepted < K) {
+        q4_mtp_restore_snap(&m->state, m->layers, &m->pool, snaps, accepted, start_pos + accepted + 1);
+    }
+    if (verify_s_acc) *verify_s_acc += now_s() - tv0;
+
+    /* 5. Commit ONLY accepted+1 target taps to DFlash-2 sliding KV ring (zero rollback!) */
+    double tc0 = now_s();
+    q4_df2_update_context(df, &m->pool, m->df2_tap_buf, n_emitted, start_pos);
+    df->ctx_s += now_s() - tc0;
+
+    if (sam && sam->enabled) {
+        if (used_sam) q4_sam_feedback(sam, K, accepted);
+        q4_sam_push_batch(sam, out_toks, n_emitted);
+        if (bonus_tok != Q4_TOK_EOS && bonus_tok != Q4_TOK_IM_END) {
+            *sam_pending = q4_sam_draft(sam, sam_drafts, snaps->n_snaps);
+        }
+    }
+
+    if (!used_sam) {
+        df->rounds++;
+        df->total_drafted  += K;
+        df->total_accepted += accepted;
+    }
+    *cur_tok = bonus_tok;
+    return n_emitted;
+}
 
 #ifndef HEXA_JNI_LIB
 int main(int argc, char **argv) {
@@ -4826,6 +5116,9 @@ int main(int argc, char **argv) {
     int needle_pos = 128;
     int mtp_k = 0;
     int mtp_user = 0;
+    const char *df2_path = NULL;
+    int df2_k = 3;
+    float df2_conf = 0.35f;
     int npu_hc = 1;
     int npu_gemm_out = 1;
     float mtp_margin = 0.40f;
@@ -4870,6 +5163,9 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--needle-bench") == 0 && i + 1 < argc) needle_bench = atoi(argv[++i]);
         else if (strcmp(argv[i], "--needle-pos") == 0 && i + 1 < argc) needle_pos = atoi(argv[++i]);
         else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) { mtp_k = atoi(argv[++i]); mtp_user = 1; }
+        else if (strcmp(argv[i], "--dflash2") == 0 && i + 1 < argc) { df2_path = argv[++i]; }
+        else if (strcmp(argv[i], "--df2-k") == 0 && i + 1 < argc) { df2_k = atoi(argv[++i]); }
+        else if (strcmp(argv[i], "--df2-conf") == 0 && i + 1 < argc) { df2_conf = (float)atof(argv[++i]); }
         else if (strcmp(argv[i], "--mtp-margin") == 0 && i + 1 < argc) { mtp_margin = (float)atof(argv[++i]); mtp_thr_user = 1; }
         else if (strcmp(argv[i], "--k2-margin") == 0 && i + 2 < argc) {
             k2_m1 = (float)atof(argv[++i]); k2_m2 = (float)atof(argv[++i]); mtp_thr_user = 1;
@@ -5183,6 +5479,37 @@ int main(int argc, char **argv) {
 
     q4_mtp_t mtp;
     memset(&mtp, 0, sizeof(mtp));
+    q4_df2_t df2;
+    memset(&df2, 0, sizeof(df2));
+    df2.mmap_fd = -1;
+    q4_df2_cb_ctx_t df2_cb_ctx = { NULL, NULL };
+    q4_mtp_snaps_t df2_snaps;
+    memset(&df2_snaps, 0, sizeof(df2_snaps));
+    q4_sam_t df2_sam;
+    memset(&df2_sam, 0, sizeof(df2_sam));
+    int df2_sam_pending = 0;
+    int32_t df2_sam_drafts[Q4_MTP_MAX_SNAPS];
+    double df2_verify_s = 0.0;
+
+    if (df2_path) {
+        char df2_full[512];
+        if (df2_path[0] == '/' || df2_path[0] == '.') snprintf(df2_full, sizeof(df2_full), "%s", df2_path);
+        else snprintf(df2_full, sizeof(df2_full), "%s/%s", dir, df2_path);
+        if (q4_df2_load(&df2, df2_full) == 0) {
+            if (df2_k < 1) df2_k = 1;
+            if (df2_k > Q4_MTP_MAX_SNAPS) df2_k = Q4_MTP_MAX_SNAPS;
+            df2.max_k = df2_k;
+            df2.conf_thresh = df2_conf;
+            q4_df2_attach_model(&m, &df2, &df2_cb_ctx);
+            q4_mtp_snaps_init(&df2_snaps, m.layers, df2_k);
+            const char *ev_sam = getenv("Q4_SAM");
+            int sam_on = (!ev_sam || (strcmp(ev_sam, "0") != 0 && strcmp(ev_sam, "off") != 0));
+            if (sam_on) q4_sam_init(&df2_sam, df2_k, 4, 6);
+            mtp_k = 0;
+        } else {
+            fprintf(stderr, "WARN: --dflash2 load failed for %s\n", df2_full);
+        }
+    }
     if (mtp_k > 0) {
         if (q4_mtp_load(&mtp, &m, dir, 434, mtp_k) != 0) {
             fprintf(stderr, "WARN: --mtp requested but qwen4_mtp_*.bin not found in %s\n", dir);
@@ -5199,7 +5526,8 @@ int main(int argc, char **argv) {
     expert_cache_attach_tier2(&m.experts, t2_mb, 750);
     if (g_ec_prewarm) ec_prewarm_tier1(&m.experts, &m.pool, dir);
 
-    float *logits = (float *)malloc((size_t)(mtp_k > 0 ? (mtp_k + 1) : 1) * Q4_VOCAB * sizeof(float));
+    int max_verify_b = (df2.enabled) ? (df2.max_k + 1) : (mtp_k > 0 ? (mtp_k + 1) : 1);
+    float *logits = (float *)malloc((size_t)max_verify_b * Q4_VOCAB * sizeof(float));
     int n_tail = (n_ids < Q4_MTP_TAIL_SEED) ? n_ids : Q4_MTP_TAIL_SEED;
     int tail_start = n_ids - n_tail;
     float *tail_H = (mtp_k > 0) ? (float *)malloc((size_t)n_tail * Q4_CD * sizeof(float)) : NULL;
@@ -5213,6 +5541,11 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Prefill %d tok in %.2fs (%.2f tok/s) | first_tok=%d (logit=%.4f)\n",
             n_ids, tp_dt, n_ids / tp_dt, next_tok, best_v);
 
+    if (df2.enabled && df2_sam.enabled) {
+        q4_sam_push_batch(&df2_sam, ids, n_ids);
+        q4_sam_push(&df2_sam, next_tok);
+        df2_sam_pending = q4_sam_draft(&df2_sam, df2_sam_drafts, df2_snaps.n_snaps);
+    }
     if (mtp_k > 0 && mtp.enabled) {
         double ts0 = now_s();
         mtp.pos = tail_start;
@@ -5245,7 +5578,26 @@ int main(int argc, char **argv) {
     int32_t gen_ids[512];
     gen_ids[0] = next_tok;
 
-    if (mtp_k > 0 && mtp.enabled) {
+    if (df2.enabled) {
+        int32_t emitted[Q4_DF2_MAX_BLOCK];
+        while (generated < n_gen) {
+            if (next_tok == Q4_TOK_EOS || next_tok == Q4_TOK_IM_END) break;
+            int n_new = df2_speculative_step_greedy(&m, &df2, &df2_snaps,
+                                                    df2_sam.enabled ? &df2_sam : NULL,
+                                                    &df2_sam_pending, df2_sam_drafts,
+                                                    &next_tok, emitted, logits, &df2_verify_s);
+            int stopped = 0;
+            for (int i = 0; i < n_new && generated < n_gen; i++) {
+                int32_t tk = emitted[i];
+                gen_ids[generated++] = tk;
+                if (tk == Q4_TOK_EOS || tk == Q4_TOK_IM_END) { stopped = 1; break; }
+                bs = q4_tok_decode(&m.tok, tk, &blen);
+                fwrite(bs, 1, blen, stdout);
+                fflush(stdout);
+            }
+            if (stopped) break;
+        }
+    } else if (mtp_k > 0 && mtp.enabled) {
         float *verify_H = (float *)malloc((size_t)(mtp_k + 1) * Q4_CD * sizeof(float));
         int32_t emitted[Q4_MTP_MAX_SNAPS + 1];
         while (generated < n_gen) {
@@ -5282,6 +5634,31 @@ int main(int argc, char **argv) {
     uint64_t tot_exp = m.experts.hits + m.experts.misses;
     fprintf(stderr, "\n=== STATS (%d decode tokens) ===\n", dec_steps);
     fprintf(stderr, "  Decode speed : %.2f tok/s (%.0f ms/tok)\n", dec_steps / td_dt, (td_dt * 1000.0) / dec_steps);
+    if (df2.enabled && (df2.rounds > 0 || df2_sam.sam_rounds > 0)) {
+        int tot_r = df2.rounds + (int)df2_sam.sam_rounds;
+        int tot_acc = df2.total_accepted + (int)df2_sam.sam_accepted;
+        fprintf(stderr, "  DFlash2 stats: K=%d conf=%.2f rounds=%d accept=%d/%d (%.1f%%, avg %.2f tok/r) | draft=%.1fms/r(fwd=%.1f head=%.1f ctx=%.1f) verify=%.1fms/r\n",
+                df2.max_k, df2.conf_thresh, df2.rounds, df2.total_accepted, df2.total_drafted,
+                df2.total_drafted ? (100.0 * df2.total_accepted / df2.total_drafted) : 0.0,
+                tot_r ? ((double)(tot_acc + tot_r) / (double)tot_r) : 0.0,
+                df2.rounds ? ((df2.draft_s + df2.head_s + df2.ctx_s) * 1000.0 / df2.rounds) : 0.0,
+                df2.rounds ? (df2.draft_s * 1000.0 / df2.rounds) : 0.0,
+                df2.rounds ? (df2.head_s  * 1000.0 / df2.rounds) : 0.0,
+                df2.rounds ? (df2.ctx_s   * 1000.0 / df2.rounds) : 0.0,
+                tot_r ? (df2_verify_s * 1000.0 / tot_r) : 0.0);
+        fprintf(stderr, "  DFlash2 pos  :");
+        for (int k = 0; k < df2.max_k; k++) {
+            fprintf(stderr, " p%d=%d/%d(%.1f%%)", k + 1, df2.pos_accepted[k], df2.pos_drafted[k],
+                    df2.pos_drafted[k] ? (100.0 * df2.pos_accepted[k] / df2.pos_drafted[k]) : 0.0);
+        }
+        fprintf(stderr, "\n");
+        if (df2_sam.enabled && df2_sam.sam_rounds > 0) {
+            fprintf(stderr, "  [SAM] stats  : rounds=%llu accept=%llu/%llu (%.1f%%)\n",
+                    (unsigned long long)df2_sam.sam_rounds, (unsigned long long)df2_sam.sam_accepted,
+                    (unsigned long long)df2_sam.sam_drafts,
+                    df2_sam.sam_drafts ? (100.0 * df2_sam.sam_accepted / df2_sam.sam_drafts) : 0.0);
+        }
+    }
     if (mtp_k > 0 && (mtp.rounds > 0 || mtp.skipped_rounds > 0)) {
         uint64_t tot_r = mtp.rounds + mtp.skipped_rounds;
         fprintf(stderr, "  MTP stats    : K=%d rounds=%llu skip=%llu accept=%llu/%llu (%.1f%%, avg %.2f tok/r) | draft=%.1fms/r verify=%.1fms/r\n",
@@ -5326,6 +5703,12 @@ int main(int argc, char **argv) {
 
     if (g_ec_save_hot) ec_save_hot_experts(&m.experts, dir);
     free(logits);
+    if (df2.enabled) {
+        q4_df2_detach_model(&m);
+        q4_mtp_snaps_free(&df2_snaps);
+        q4_sam_free(&df2_sam);
+        q4_df2_free(&df2);
+    }
     q4_mtp_free(&mtp);
     q4_loop_destroy(&m.loop);
     io_pool_destroy();
