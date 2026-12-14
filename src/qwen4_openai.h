@@ -1,6 +1,8 @@
 #ifndef QWEN4_OPENAI_H
 #define QWEN4_OPENAI_H
 
+#include "qwen4_kvcache.h"
+
 /*
  * Standard OpenAI-Compatible HTTP API for hexagon-qwen4-v75:
  *   - GET  /v1/models
@@ -478,12 +480,14 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
     /* 1. Official Qwen4 reasoning effort system turn */
     n_ids += q4_chat_effort(&m->tok, ids + n_ids, ids_cap - n_ids, think);
     /* 2. Combined system prompt + tools turn (map <tool_call> markers to Qwen4 control tokens!) */
+    int sys_end_n = 0;
     if (sys_sb.len > 0 && n_ids < ids_cap - 128) {
         ids[n_ids++] = Q4_TOK_IM_START;
         n_ids += q4_tok_encode(&m->tok, "system\n", ids + n_ids, ids_cap - n_ids - 64);
         n_ids += srv_encode_system_with_tools(&m->tok, sys_sb.buf, ids + n_ids, ids_cap - n_ids - 64);
         ids[n_ids++] = Q4_TOK_IM_END;
         n_ids += q4_tok_encode(&m->tok, "\n", ids + n_ids, ids_cap - n_ids - 32);
+        sys_end_n = n_ids;
     }
     oai_sb_free(&sys_sb);
 
@@ -583,18 +587,30 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
         if (!think) ids[n_ids++] = Q4_TOK_THINK_E;
     }
 
-    /* 5. Automatic Prefix KV Cache Reuse: skip re-prefilling exact matching prefix! */
+    /* 5. Automatic Prefix KV Cache Reuse: RAM first, then persistent NVMe .q4pc disk cache! */
+    char pc_dir[512];
+    q4_pc_get_dir(g_srv.dir, pc_dir, sizeof(pc_dir));
     int cached_tokens = 0;
     if (g_srv.oai_ids && g_srv.oai_n_ids > 0 && m->state.pos == g_srv.oai_n_ids &&
         g_srv.oai_n_ids < n_ids && n_ids + 64 < m->state.max_seq &&
         memcmp(ids, g_srv.oai_ids, (size_t)g_srv.oai_n_ids * sizeof(int32_t)) == 0) {
         cached_tokens = g_srv.oai_n_ids;
     } else {
-        q4_state_reset(&m->state, m->layers);
-        q4_mtp_reset(&g_srv.mtp);
-        g_srv.active_state_id[0] = 0;
-        g_srv.oai_n_ids = 0;
-        cached_tokens = 0;
+        int disk_n = 0;
+        double disk_ms = 0.0;
+        uint64_t disk_bytes = 0;
+        if (q4_pc_try_restore(pc_dir, m, &g_srv.mtp, ids, n_ids, 0, &disk_n, &disk_ms, &disk_bytes) && disk_n > 0) {
+            cached_tokens = disk_n;
+            g_srv.active_state_id[0] = 0;
+            HEXA_LOG("[KVCACHE] Restored %d/%d tok from NVMe in %.1f ms (%.1f MiB)",
+                     disk_n, n_ids, disk_ms, (double)disk_bytes / (1024.0 * 1024.0));
+        } else {
+            q4_state_reset(&m->state, m->layers);
+            q4_mtp_reset(&g_srv.mtp);
+            g_srv.active_state_id[0] = 0;
+            g_srv.oai_n_ids = 0;
+            cached_tokens = 0;
+        }
     }
 
     int prefill_n = n_ids - cached_tokens;
@@ -639,18 +655,44 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
         expert_cache_shrink_tier2(&m->experts, m->experts.n_t2_chunks - 1);
     }
 
+    cpu_pool_set_active(&m->pool, 1);
+
+    double tpf0 = now_s();
+    int sys_split_saved = 0;
+    int pc_min_toks = q4_pc_min_tokens();
+    /* Reusable system+tools boundary checkpoint: prefill system turn first and persist to NVMe
+     * so future chats / cold restarts sharing the same system prompt restore in ~30-50 ms! */
+    if (q4_pc_enabled() && sys_end_n >= pc_min_toks && sys_end_n > cached_tokens && sys_end_n < n_ids &&
+        !q4_pc_exists(pc_dir, m, ids, sys_end_n)) {
+        int sys_rem = sys_end_n - cached_tokens;
+        q4_prefill_chunked_vis_multi_ex(m, ids + cached_tokens, sys_rem, NULL, 0,
+                                        g_srv.logits, NULL, 0,
+                                        &g_srv.abort_gen, NULL, NULL);
+        if (!atomic_load(&g_srv.abort_gen) && m->state.pos == sys_end_n) {
+            double sms = 0.0; uint64_t sbytes = 0;
+            if (q4_pc_save(pc_dir, m, NULL, ids, sys_end_n, &sms, &sbytes) == 0) {
+                HEXA_LOG("[KVCACHE] Saved system prefix %d tok to NVMe in %.1f ms (%.1f MiB)",
+                         sys_end_n, sms, (double)sbytes / (1024.0 * 1024.0));
+                sys_split_saved = 1;
+            }
+            prefill_ids = ids + sys_end_n;
+            prefill_n   = n_ids - sys_end_n;
+        }
+    }
+
     int prefill_start_pos = m->state.pos;
     int use_mtp = (g_srv.mtp_wanted && g_srv.mtp.enabled);
     int mtp_contiguous = (use_mtp && g_srv.mtp.pos == prefill_start_pos && prefill_n <= Q4_MTP_TAIL_SEED);
     int n_tail = (prefill_n < Q4_MTP_TAIL_SEED) ? prefill_n : Q4_MTP_TAIL_SEED;
     int tail_start = prefill_n - n_tail;
 
-    double tpf0 = now_s();
     float *all_H = use_mtp ? (float *)malloc((size_t)n_tail * Q4_CD * sizeof(float)) : NULL;
     if (!all_H) use_mtp = 0;
-    q4_prefill_chunked_vis_multi_ex(m, prefill_ids, prefill_n, NULL, 0,
-                                    g_srv.logits, all_H, n_tail,
-                                    &g_srv.abort_gen, NULL, NULL);
+    if (!atomic_load(&g_srv.abort_gen) && prefill_n > 0) {
+        q4_prefill_chunked_vis_multi_ex(m, prefill_ids, prefill_n, NULL, 0,
+                                        g_srv.logits, all_H, n_tail,
+                                        &g_srv.abort_gen, NULL, NULL);
+    }
     double prefill_ms = (now_s() - tpf0) * 1000.0;
 
     HEXA_LOG("[OPENAI] /v1/chat/completions prompt=%d cached=%d prefill=%d (%.1f ms) stream=%d tools=%d think=%d temp=%.2f",
@@ -762,6 +804,19 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
             }
             mtp_seed_from_tail_vis_multi(m, &g_srv.mtp, prefill_ids, prefill_n, tail_start,
                                          NULL, 0, all_H, tok, g_srv.logits);
+            if (g_srv.mtp.sam.enabled && (cached_tokens > 0 || sys_split_saved)) {
+                /* Ensure SAM indexes the FULL prompt (including restored/split system prefix) */
+                q4_sam_sync_prefix(&g_srv.mtp.sam, ids, n_ids);
+                q4_sam_push(&g_srv.mtp.sam, tok);
+                int32_t cd[Q4_MTP_MAX_SNAPS];
+                int nc = q4_sam_draft(&g_srv.mtp.sam, cd, g_srv.mtp.snaps.n_snaps);
+                if (nc >= 2 && cd[0] == g_srv.mtp.seed_tok) {
+                    for (int i = 0; i < nc; i++) g_srv.mtp.sam_drafts[i] = cd[i];
+                    g_srv.mtp.sam_pending = nc;
+                } else {
+                    g_srv.mtp.sam_pending = 0;
+                }
+            }
         }
         free(all_H); all_H = NULL;
         free(ids);   ids   = NULL;
@@ -1141,6 +1196,18 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
     oai_sb_free(&content_sb);
     oai_sb_free(&think_sb);
     oai_sb_free(&tc_buf_sb);
+
+    /* Persist full conversation checkpoint after response is already sent (0 ms user latency!) */
+    if (q4_pc_enabled() && !atomic_load(&g_srv.abort_gen) &&
+        m->state.pos >= pc_min_toks && m->state.pos >= cached_tokens + pc_min_toks &&
+        g_srv.oai_ids && g_srv.oai_n_ids == m->state.pos) {
+        double sms = 0.0; uint64_t sbytes = 0;
+        if (q4_pc_save(pc_dir, m, &g_srv.mtp, g_srv.oai_ids, m->state.pos, &sms, &sbytes) == 0) {
+            HEXA_LOG("[KVCACHE] Saved turn checkpoint %d tok to NVMe in %.1f ms (%.1f MiB)",
+                     m->state.pos, sms, (double)sbytes / (1024.0 * 1024.0));
+        }
+    }
+    cpu_pool_set_active(&m->pool, 0);
 
     pthread_mutex_lock(&g_srv.mu);
     g_srv.last_tok_s = tok_s;

@@ -175,9 +175,14 @@ static void test_long_context_and_speed(void) {
     double q_us = now_us() - q0;
 
     assert(sam.sam_frozen == 1);
-    assert(n == 3);
-    assert(drafts[0] == 1006 && drafts[1] == 1007 && drafts[2] == 1008);
+    assert(n == 2); /* Cold entry capped at K=2 to protect MoE NVMe fan-out */
+    assert(drafts[0] == 1006 && drafts[1] == 1007);
     assert(sam.pl_hits == 1);
+
+    /* After 1 confirmed hit (streak >= 1), full K=3 unlocks */
+    q4_sam_feedback(&sam, n, 2);
+    n = q4_sam_draft(&sam, drafts, 3);
+    assert(n == 3 && drafts[0] == 1006 && drafts[1] == 1007 && drafts[2] == 1008);
     printf("[PASS] test_long_context_and_speed: %d toks pushed in %.2f ms (%.2f us/tok), frozen=%d, query=%.2f us, pl_hits=%llu\n",
            N, dt_us / 1000.0, dt_us / N, sam.sam_frozen, q_us, (unsigned long long)sam.pl_hits);
 

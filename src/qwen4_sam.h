@@ -501,11 +501,11 @@ static inline int q4_sam_draft(q4_sam_t *s, int32_t *out_drafts, int max_k) {
 
     if (best_len < req_match || best_end < 0) return 0;
 
-    /* Adaptive draft horizon:
-     * - Long exact match (>= 4) or active streak: allow full `limit` (K=3 -> B=4)
-     * - Short 3-gram cold hit (only if user explicitly lowered Q4_SAM_MIN=3): cap to K=2 */
+    /* Adaptive draft horizon to protect MoE NVMe bandwidth:
+     * - Cold entry (streak == 0): cap to K=2 (B=3) so there is zero extra B=4 cold-expert penalty
+     * - Hot verbatim streak (streak >= 1): unleash full `limit` (K=3 -> B=4, 21+ tok/s!) */
     int eff_k = limit;
-    if (best_len <= 3 && s->streak == 0 && eff_k > 2) {
+    if (s->streak == 0 && eff_k > 2) {
         eff_k = 2;
     }
 

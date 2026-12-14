@@ -1569,6 +1569,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     int tail_start = n_ids - n_tail;
 
     /* Fast Batched / Layer-Outer Macro Prefill (up to 32K tokens) with live SSE progress */
+    cpu_pool_set_active(&m->pool, 1);
     char pev[128];
     snprintf(pev, sizeof(pev), "data: {\"status\":\"prefill\",\"done\":0,\"total\":%d}\n\n", n_ids);
     send_all(cfd, pev, strlen(pev));
@@ -2009,6 +2010,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     }
     g_srv.running_state_id[0] = 0;
     g_srv.discard_running_state = 0;
+    cpu_pool_set_active(&m->pool, 0);
     g_srv.last_tok_s = tok_s;
     g_srv.last_active_s = now_s();
     g_srv.busy = 0;
@@ -2678,6 +2680,7 @@ static int run_http_server_ex(int port, const char *dir, const char *dense_name,
         pthread_mutex_lock(&g_srv.mu);
         g_srv.busy = 1;
         int prc = srv_ensure_loaded_locked();
+        if (prc == 0 && g_srv.loaded) cpu_pool_set_active(&g_srv.model.pool, 0);
         g_srv.busy = 0;
         pthread_mutex_unlock(&g_srv.mu);
         if (prc != 0) {

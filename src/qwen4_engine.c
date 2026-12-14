@@ -177,6 +177,8 @@ static int g_ventuno_fast;
 #define MAX_CPU_THREADS 8
 typedef void (*pool_fn_t)(int tid, int nt, void *ctx);
 
+typedef void (*pool_range_fn_t)(int i0, int i1, int tid, void *ctx);
+
 typedef struct {
     int nt;
     pthread_t th[MAX_CPU_THREADS];
@@ -186,6 +188,7 @@ typedef struct {
     _Atomic uint32_t pending;
     _Atomic uint32_t sleeping;
     _Atomic uint32_t stop;
+    _Atomic int active;
 } cpu_pool_t;
 
 typedef struct { cpu_pool_t *p; int tid; } pool_arg_t;
@@ -216,6 +219,11 @@ static inline void futex_wake_all(_Atomic uint32_t *addr) {
 #endif
 }
 
+static inline void cpu_pool_set_active(cpu_pool_t *p, int active) {
+    if (!p) return;
+    atomic_store_explicit(&p->active, active ? 1 : 0, memory_order_release);
+}
+
 static void *cpu_pool_worker(void *arg) {
     pool_arg_t *a = (pool_arg_t *)arg;
     cpu_pool_t *p = a->p;
@@ -227,7 +235,12 @@ static void *cpu_pool_worker(void *arg) {
         uint32_t g;
         while ((g = atomic_load_explicit(&p->gen, memory_order_acquire)) == last_gen) {
             if (atomic_load_explicit(&p->stop, memory_order_relaxed)) return NULL;
-            if (++spins < (g_ventuno_fast ? 1500000u : 2000u)) {
+            /* Keep full 1.5M spin while active (~2 ms, bridges every DSP IPC without futex sleep);
+             * drop immediately to 4000 spins (~2 us -> 0% idle CPU) when idle between --serve requests! */
+            uint32_t spin_lim = atomic_load_explicit(&p->active, memory_order_relaxed)
+                                    ? (g_ventuno_fast ? 1500000u : 2000u)
+                                    : 4000u;
+            if (++spins < spin_lim) {
                 cpu_relax();
             } else {
                 atomic_fetch_or_explicit(&p->sleeping, my_bit, memory_order_seq_cst);
@@ -256,6 +269,7 @@ static void cpu_pool_init(cpu_pool_t *p, int nt) {
     atomic_init(&p->pending, 0);
     atomic_init(&p->sleeping, 0);
     atomic_init(&p->stop, 0);
+    atomic_init(&p->active, 1);
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
@@ -276,7 +290,50 @@ static void cpu_pool_run(cpu_pool_t *p, pool_fn_t fn, void *ctx) {
         futex_wake_all(&p->gen);
     }
     fn(0, p->nt, ctx);
-    while (atomic_load_explicit(&p->pending, memory_order_acquire) != 0) cpu_relax();
+    uint32_t wspins = 0;
+    while (atomic_load_explicit(&p->pending, memory_order_acquire) != 0) {
+        if (++wspins < 500000u) cpu_relax();
+        else { sched_yield(); wspins = 0; }
+    }
+}
+
+/* Hybrid 50% static slice + 50% atomic work-stealing range dispatcher (eliminates IRQ straggler tails) */
+typedef struct {
+    int n_items;
+    int static_end;
+    int grain;
+    _Atomic int next_idx;
+    pool_range_fn_t rfn;
+    void *rctx;
+} pool_steal_ctx_t;
+
+static void cpu_pool_steal_worker(int tid, int nt, void *vctx) {
+    pool_steal_ctx_t *c = (pool_steal_ctx_t *)vctx;
+    int s0 = (c->static_end * tid) / nt;
+    int s1 = (c->static_end * (tid + 1)) / nt;
+    if (s1 > s0) c->rfn(s0, s1, tid, c->rctx);
+    for (;;) {
+        int i0 = atomic_fetch_add_explicit(&c->next_idx, c->grain, memory_order_relaxed);
+        if (i0 >= c->n_items) break;
+        int i1 = i0 + c->grain;
+        if (i1 > c->n_items) i1 = c->n_items;
+        c->rfn(i0, i1, tid, c->rctx);
+    }
+}
+
+static void cpu_pool_run_steal(cpu_pool_t *p, int n_items, int grain, pool_range_fn_t fn, void *ctx) {
+    if (n_items <= 0) return;
+    if (p->nt <= 1 || n_items <= grain) { fn(0, n_items, 0, ctx); return; }
+    if (grain < 1) grain = 1;
+    int static_end = n_items / 2;
+    pool_steal_ctx_t sc;
+    sc.n_items    = n_items;
+    sc.static_end = static_end;
+    sc.grain      = grain;
+    atomic_init(&sc.next_idx, static_end);
+    sc.rfn        = fn;
+    sc.rctx       = ctx;
+    cpu_pool_run(p, cpu_pool_steal_worker, &sc);
 }
 
 static void cpu_pool_destroy(cpu_pool_t *p) {
