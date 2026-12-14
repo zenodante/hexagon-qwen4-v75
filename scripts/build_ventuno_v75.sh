@@ -5,7 +5,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DEFAULT_OUT="$REPO_DIR/build-ventuno-v75"
-if [[ ${Q4_BUILD_HMX:-0} == 1 ]]; then DEFAULT_OUT="$DEFAULT_OUT/hmx-dense"; fi
+Q4_BUILD_HMX="${Q4_BUILD_HMX:-1}"
 OUT_DIR="${1:-$DEFAULT_OUT}"
 DOCKER_IMAGE="${HEXAGON_DOCKER_IMAGE:-ghcr.io/snapdragon-toolchain/arm64-linux:v0.7}"
 
@@ -13,9 +13,10 @@ mkdir -p "$OUT_DIR"
 
 echo "[build-ventuno-v75] Repo:  $REPO_DIR"
 echo "[build-ventuno-v75] Out:   $OUT_DIR"
+echo "[build-ventuno-v75] HMX:   $Q4_BUILD_HMX"
 echo "[build-ventuno-v75] Image: $DOCKER_IMAGE"
 
-docker run --rm --platform linux/amd64 -e Q4_BUILD_HMX="${Q4_BUILD_HMX:-0}" \
+docker run --rm --platform linux/amd64 -e Q4_BUILD_HMX="$Q4_BUILD_HMX" \
   -v "$REPO_DIR:/src:ro" \
   -v "$OUT_DIR:/out" \
   "$DOCKER_IMAGE" bash -c '

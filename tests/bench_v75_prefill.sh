@@ -58,8 +58,15 @@ for mode in "${modes[@]}"; do
         grep -F 'Gen IDs' "$log"
     } > "$out/$mode.check"
 done
-for mode in "${modes[@]:1}"; do
-    diff -u "$out/${modes[0]}.check" "$out/$mode.check"
-    cmp "$out/${modes[0]}.out" "$out/$mode.out"
-done
-cat "$out/${modes[0]}.check"
+if [[ ${6:-sdot} == hmx ]]; then
+    # Verify bit-exact parity between HMX=on and HMX=check (same HMX-tuned splits & pipelines).
+    diff -u "$out/on.check" "$out/check.check"
+    cmp "$out/on.out" "$out/check.out"
+    cat "$out/on.check"
+else
+    for mode in "${modes[@]:1}"; do
+        diff -u "$out/${modes[0]}.check" "$out/$mode.check"
+        cmp "$out/${modes[0]}.out" "$out/$mode.out"
+    done
+    cat "$out/${modes[0]}.check"
+fi

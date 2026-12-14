@@ -38,10 +38,14 @@ enum q4_npu_op {
 /* ctrl_in[4] and ctrl_out[5]. The queue packet layout is unchanged. */
 #define Q4_HMX_RUN   0x484d5801u
 #define Q4_HMX_CHECK 0x484d5802u
-/* v75 uses 32 columns per HMX tile. The second tile only pays for
- * itself above ~42 tokens on 2048 x 8192 Q4 g64 (see the batch sweep). */
+/* v75 uses 32 columns per HMX tile. With pure-HVX balanced-base-7 X-packing,
+ * 1-tile HMX (B=20..32) and 2-tile HMX (B=33..64) both beat HVX across Q4 g64 shapes. */
 static inline int q4_hmx_batch(uint32_t b) {
-    return b == 32 || (b >= 44 && b <= Q4_GEMM_L_MAX_B);
+    return b >= 20u && b <= Q4_GEMM_L_MAX_B;
+}
+static inline int q4_hmx_shape(uint32_t in_dim, uint32_t out_dim) {
+    return (in_dim == 512u || in_dim == 2048u || in_dim == 4096u) &&
+           out_dim >= 32u && (out_dim & 31u) == 0u;
 }
 #endif
 

@@ -364,6 +364,22 @@ Physical VENTUNO Q A/B results (`Dual-BF16`, `T1=1169` at `--cache-mb 2040 --t2-
 | Stock `k=8` `en` / `zh` (`--prewarm`) | `8.97 / 9.31 tok/s` | **`10.07 / 10.59 tok/s`** | **`+12.0% / +13.7%`** | `10.3→2.1` / `8.9→1.6 ms`, `verify -13.8%` |
 | 2K Prefill (`k=4+Eq.4`, SDOT + DSP `l2fetch`) | `36.25 tok/s` (`56.50 s`) | **`36.40 tok/s`** (`56.26 s`) | **`+0.4%`** | `Gen IDs = [11751,13,561,6511]` bit-exact |
 
+#### Prefill Breakthrough: Split Rebalancing, 4-Head `FA_SDOT` & Generalized Pure-HVX-Packed HMX (`36.25 → 51.75 tok/s`)
+
+Building on the SDOT baseline (`36.25 tok/s` 2K `k=4+Eq.4`, `30.45 tok/s` 2K `k=8`), three progressive prefill stages were implemented and verified on physical VENTUNO Q (`test_v75_verify` `failures=0`, `Q4_PREFILL_HMX=check` `0` bit mismatches across `1,635,674,112` FP32 outputs):
+1. **VENTUNO Q Split Rebalancing & Warm-Chunk Tier-1 Shedding (`src/qwen4_batch.h`)**: Replaced frozen Oryon/v79 ratios (`hc_inj=50`, `faq_c1=32`, `sh=55`, legacy 20% expert-count MoE split that sent `78.4%` of tokens to NPU) with calibrated v75 defaults (`hc_inj=42`, `faq_c1=0`, `sh=46`, deterministic token-balanced `moe_npu_pct=53`, plus warm-chunk `t1_jobs` shedding to CPU so Chunk 2+ / `--prewarm` never starve CPU), and removed dead `x_sub` `memcpy` under `Q4_HAS_ARM_DOT`.
+2. **Cortex-A78C 4-Head × 2-Key `DOTPROD` FlashAttention (`fa_g64_accum_pair_tile_sdot`)**: Packs 8 heads into 2 interleaved 4-head quads via `vtrn1/2q_u32+u64` and evaluates key pairs `(t0, t1)` with 8 independent `vdotq_laneq_s32` accumulators (`0` `vaddvq_s32` reductions, `2×` fewer Q loads & `acc[32KB]` passes, wired into both dense and sparse QSA paths). Cut `fa_attn` **`6.50 → 4.38 s` (`1.48×`)**.
+3. **Pure-HVX `hmx_pack_x` + Generalized HMX (`src/qwen4_hmx.h`, `src/qwen4_skel.c`) + Pipelined Scheduling**:
+   - Profiling revealed the original scalar table-lookup `hmx_pack_x` consumed **`4.82 ms`** per `K=2048 B=64` call (`>55%` of total HMX time!). Replacing it with lookup-free HVX-128B balanced-base-7 arithmetic (`q = round(x * 4681 / 32768)`, exact across all 256 `int8` values) + 5-stage `vshuff(-4/-64)` transpose slashed `2048×8192 B=64` from `8.73 ms` → **`4.29 ms` (`3.27×` vs HVX `14.01 ms`, ~250 GMAC/s)**, `2048×4096 B=64` to **`2.29 ms` (`2.87×`)**, `4096×2048 B=64` to **`3.27 ms` (`1.64×`)**, and `Q4_OP_MOE_Q4_MACRO B=64` (`gate+up` sharing one `X`-pack + `down`) to **`~1.30 ms` (`~2.0×`)**, widening the winning HMX threshold to **`B >= 20`**.
+   - Added HMX-mode 3-wave LA (`la_qkv[0..63] + la_qkv[64..127] + la_z[0..31]`, exact `c=4.75s / d=4.75s` equilibrium), 2-wave FA (`fa_q[0..63] + fa_q[64..127]` fully hidden behind CPU `fa_k + fa_v + qsa_qk`), and halving tail Tier-1 `rpcmem` recovery (`256→128→64→32 MiB`) so default-on HMX allocates **`1,226` Tier-1 slots (`2,069 MB`)**.
+
+| Stage (Physical VENTUNO Q, Dual-BF16, `T2=4096`) | 2K `k=4+Eq.4` | 2K `k=8` | 4K Needle (`849271.`) | Key Stage Timings (2K `k=4`) |
+| --- | ---: | ---: | ---: | --- |
+| Baseline (`bdbb049`, SDOT + HVX) | `56.49 s` (`36.25 tok/s`) | `67.26 s` (`30.45 tok/s`) | `~125 s` (`~32.8 tok/s`) | `hc 7.58 / la_p 14.62 / fa_a 6.50 / moe 15.36` |
+| + Dir 1 (Split Rebalance + Dead-Copy Removal) | `52.02 s` (`39.37 tok/s`) | `59.97 s` (`34.15 tok/s`) | — | `hc 6.33 / fa_p 5.97 / moe 12.69` |
+| + Dir 2 (4-Head × 2-Key `FA_SDOT`) | `49.78 s` (`41.14 tok/s`) | `57.87 s` (`35.39 tok/s`) | `108.45 s` (`37.77 tok/s`) | `fa_a 6.50 → 4.45 s` (`-2.05 s`) |
+| **+ Dir 3 (Generalized Pure-HVX HMX + 3W/2W + Warm Shed, Default ON)** | **`39.58 s` (`51.75 tok/s`, `+42.8%`)** | **`45.22 s` (`45.29 tok/s`, `+48.7%`)** | **`83.25 s` (`49.20 tok/s`)** | **`la_p 7.94 / fa_p 4.80 / fa_a 4.38 / moe 10.26`** (`0` mismatches / `1.636B` values) |
+
 To check the ARM kernels and I/O with the same toolchain as the engine, compile the following from the repository root inside the build container and run the resulting binary on the board with cores 0–7 available.
 
 ```bash

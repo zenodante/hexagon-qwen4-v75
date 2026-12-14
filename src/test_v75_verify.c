@@ -416,13 +416,67 @@ int main(void) {
         cmd.gemv.group_size = 64;
         cmd.gemv.n_mats = 1;
         cmd.gemv.mats[0] = (q4_mat_desc_t){wva, wva+scales, wva+biases, rows, yoff};
-        for (int b = 31; b <= 64; b++) {
+        for (int b = 19; b <= 64; b++) {
             cmd.gemv.batch = b;
             resp = dq_call(q, &cmd, io_fd, 0, b*cols*4);
-            printf("  [HMX] B=%d dsp_us=%u hmx_us=%u mismatches=%d\n",
+            printf("  [HMX 2048x8192] B=%d dsp_us=%u hmx_us=%u mismatches=%d\n",
                    b, resp.dsp_us, resp.reserved, resp.status);
-            if (!resp.dsp_us || resp.status || (resp.reserved != 0) != (b == 32 || b >= 44))
+            if (!resp.dsp_us || resp.status || (resp.reserved != 0) != (b >= 20))
                 g_failures++;
+        }
+        /* Generalized shapes: 2048->4096 (la_z), 4096->2048 (la_out/fa_o), and MOE_Q4_MACRO (gu + down) */
+        const uint32_t g_shapes[][2] = { {2048, 4096}, {4096, 2048} };
+        for (int si = 0; si < 2; si++) {
+            uint32_t K = g_shapes[si][0], M = g_shapes[si][1];
+            uint32_t ng = K / 64, sc_off = M * K / 2, bi_off = sc_off + M * ng * 2, yo = 64 * K * 4;
+            uint16_t *sg = (uint16_t *)(wbuf + sc_off), *zg = (uint16_t *)(wbuf + bi_off);
+            for (uint32_t i = 0; i < M * ng; i++) {
+                sg[i] = f32_to_bf16(0.001f * (1 + i % 19));
+                zg[i] = f32_to_bf16(-0.004f * (i % 29));
+            }
+            for (uint32_t i = 0; i < 64 * K; i++)
+                x_all[i] = i < K ? 0.f : sinf(0.013f * i);
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.hdr.op = Q4_OP_NOP;
+            dq_call_bufs(q, &cmd, &flw, 1);
+            cmd.gemv.op = Q4_OP_Q4_GEMM_LARGE;
+            cmd.gemv.in_dim = K; cmd.gemv.group_size = 64; cmd.gemv.n_mats = 1;
+            cmd.gemv.mats[0] = (q4_mat_desc_t){wva, wva + sc_off, wva + bi_off, M, yo};
+            const int bs[] = {32, 48, 64};
+            for (int bi = 0; bi < 3; bi++) {
+                cmd.gemv.batch = bs[bi];
+                resp = dq_call(q, &cmd, io_fd, 0, (uint32_t)bs[bi] * K * 4);
+                printf("  [HMX %ux%u] B=%d dsp_us=%u hmx_us=%u mismatches=%d\n",
+                       K, M, bs[bi], resp.dsp_us, resp.reserved, resp.status);
+                if (!resp.dsp_us || resp.status || resp.reserved == 0) g_failures++;
+            }
+        }
+        /* Q4_OP_MOE_Q4_MACRO HMX bit-exact check (2048->512 x 2 + silu + 512->2048) */
+        for (int p = 0; p < 3; p++) {
+            uint16_t *sm = (uint16_t *)(wbuf + (size_t)p * 589824u + 524288u);
+            uint16_t *zm = (uint16_t *)(wbuf + (size_t)p * 589824u + 524288u + 32768u);
+            for (int i = 0; i < 16384; i++) {
+                sm[i] = f32_to_bf16(0.0015f * (1 + (i + p * 7) % 17));
+                zm[i] = f32_to_bf16(-0.003f * ((i + p * 5) % 23));
+            }
+        }
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.hdr.op = Q4_OP_NOP;
+        dq_call_bufs(q, &cmd, &flw, 1);
+        for (int bi = 0; bi < 3; bi++) {
+            const int bs[] = {32, 48, 64};
+            int b = bs[bi];
+            for (int i = 0; i < b * 2048; i++) x_all[i] = sinf(0.011f * i);
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.moe_macro.op = Q4_OP_MOE_Q4_MACRO;
+            cmd.moe_macro.exp_va = wva;
+            cmd.moe_macro.batch = (uint32_t)b;
+            cmd.moe_macro.x_off = 0u;
+            cmd.moe_macro.y_off = 64u * 2048u * 4u;
+            resp = dq_call(q, &cmd, io_fd, 0, (uint32_t)b * 2048u * 4u);
+            printf("  [HMX MOE_MACRO] B=%d dsp_us=%u hmx_us=%u mismatches=%d\n",
+                   b, resp.dsp_us, resp.reserved, resp.status);
+            if (!resp.dsp_us || resp.status || resp.reserved == 0) g_failures++;
         }
     }
 #endif

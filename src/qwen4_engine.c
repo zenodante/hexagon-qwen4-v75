@@ -490,10 +490,11 @@ static int npu_init(npu_ctx_t *npu, const char *skel_dir) {
     npu->ctrl_in[2] = (uint32_t)npu->io_fd;
     npu->ctrl_in[3] = Q4_NPU_IO_TOTAL;
 #ifdef Q4_EXPERIMENTAL_HMX
-    npu->hmx_mode = 0;
+    npu->hmx_mode = Q4_HMX_RUN;
     const char *hmx = getenv("Q4_PREFILL_HMX");
-    if (hmx && !strcmp(hmx, "check")) npu->hmx_mode = Q4_HMX_CHECK;
-    if (hmx && !strcmp(hmx, "on")) npu->hmx_mode = Q4_HMX_RUN;
+    if (hmx && (!strcmp(hmx, "off") || !strcmp(hmx, "0"))) npu->hmx_mode = 0;
+    else if (hmx && !strcmp(hmx, "check")) npu->hmx_mode = Q4_HMX_CHECK;
+    else if (hmx && (!strcmp(hmx, "on") || !strcmp(hmx, "1"))) npu->hmx_mode = Q4_HMX_RUN;
     npu->ctrl_in[4] = npu->hmx_mode;
 #endif
     remote_arg pa[2] = { {.buf = {npu->ctrl_in, 32}}, {.buf = {npu->ctrl_out, 32}} };
@@ -1508,12 +1509,15 @@ static int expert_cache_init(expert_cache_t *ec, const char *path, int cache_mb
         ec->slots = (slot_loc_t *)calloc((size_t)cap, sizeof(slot_loc_t));
         ec->max_slots_cap = cap;
         int rem_mb = target_mb;
-        while (rem_mb >= 64) {
-            int cm = (rem_mb >= 256) ? 256 : ((rem_mb >= 128) ? 128 : 64);
-            if (get_mem_avail_mb() < cm + 320) break;
+        int max_cm = 256;
+        while (rem_mb >= 32 && max_cm >= 32) {
+            int cm = max_cm;
+            while (cm > rem_mb && cm > 32) cm >>= 1;
+            if (cm > rem_mb) break;
+            if (get_mem_avail_mb() < cm + 320) { max_cm >>= 1; continue; }
             size_t csz = (size_t)cm * 1024ULL * 1024ULL;
             npu_chunk_t ch;
-            if (npu_map_chunk(npu, csz, &ch) != 0) break;
+            if (npu_map_chunk(npu, csz, &ch) != 0) { max_cm >>= 1; continue; }
             int n_in_chunk = (int)((csz - 256ULL) / Q4_EXPERT_STRIDE);
             for (int s = 0; s < n_in_chunk && ec->n_slots < max_t1; s++) {
                 uint32_t off = (uint32_t)((size_t)s * Q4_EXPERT_STRIDE);

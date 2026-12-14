@@ -1370,11 +1370,69 @@ typedef struct {
     float step;
 } npu_adapt_t;
 
+#if defined(Q4_LINUX_NPU)
+/* Calibrated VENTUNO Q (4xCortex-A78C SDOT + 4xHVX v75) deterministic prefill splits */
+static npu_adapt_t g_adapt_hc_inj = { 42.0f, 28.0f, 62.0f, 2.0f };
+static npu_adapt_t g_adapt_hc_no  = { 42.0f, 26.0f, 62.0f, 2.0f };
+static npu_adapt_t g_adapt_la_qkv = { 78.0f, 50.0f, 100.0f, 2.5f };
+static npu_adapt_t g_adapt_gemm   = { 55.0f, 32.0f, 75.0f, 2.0f };
+static npu_adapt_t g_adapt_faq_c1 = {  0.0f,  0.0f, 48.0f, 2.0f }; /* Wave-1 CPU fa_q token count */
+static int g_pf_sh_pct      = 46;
+static int g_pf_moe_npu_pct = 53;  /* target % of total routed toks on NPU (deterministic token-balanced) */
+#else
 static npu_adapt_t g_adapt_hc_inj = { 50.0f, 28.0f, 62.0f, 2.0f };
 static npu_adapt_t g_adapt_hc_no  = { 46.0f, 26.0f, 62.0f, 2.0f };
 static npu_adapt_t g_adapt_la_qkv = { 78.0f, 50.0f, 100.0f, 2.5f };
 static npu_adapt_t g_adapt_gemm   = { 55.0f, 32.0f, 75.0f, 2.0f };
 static npu_adapt_t g_adapt_faq_c1 = { 32.0f,  0.0f, 48.0f, 2.0f }; /* Wave-1 CPU fa_q token count */
+static int g_pf_sh_pct      = 55;
+static int g_pf_moe_npu_pct = 0;   /* 0 = legacy 20% expert count */
+#endif
+static int g_pf_fa_sdot     = 1;
+static int g_pf_prof        = 0;
+static int g_pf_env_inited  = 0;
+
+typedef struct {
+    double cpu_s, wait_s, dsp_s;
+    uint64_t calls;
+} pf_split_stat_t;
+
+static struct {
+    pf_split_stat_t hc_inj, hc_no, la_qkv, gemm, faq_w1, sh_exp;
+    double moe_router_s, moe_deint_s, moe_routed_s, moe_cpu_s, moe_npu_s, moe_reduce_s, moe_shexp_s;
+    _Atomic uint64_t moe_pread_us;
+    uint64_t moe_cpu_toks, moe_npu_toks;
+} g_pfp;
+
+static inline void q4_pf_env_init(int hmx_active) {
+    if (g_pf_env_inited) return;
+    g_pf_env_inited = 1;
+#if defined(Q4_LINUX_NPU)
+    if (hmx_active) {
+        g_adapt_la_qkv.pct = 100.0f;
+        g_adapt_gemm.pct   = 70.0f;
+        g_pf_sh_pct        = 50;
+        g_pf_moe_npu_pct   = 68;
+    }
+#else
+    (void)hmx_active;
+#endif
+    const char *e;
+    if ((e = getenv("Q4_PF_HC_INJ"))     && atoi(e) > 0)  g_adapt_hc_inj.pct = (float)atoi(e);
+    if ((e = getenv("Q4_PF_HC_NO"))      && atoi(e) > 0)  g_adapt_hc_no.pct  = (float)atoi(e);
+    if ((e = getenv("Q4_PF_LA_QKV"))     && atoi(e) > 0)  g_adapt_la_qkv.pct = (float)atoi(e);
+    if ((e = getenv("Q4_PF_GEMM"))       && atoi(e) > 0)  g_adapt_gemm.pct   = (float)atoi(e);
+    if ((e = getenv("Q4_PF_FAQ_C1"))     && atoi(e) >= 0) g_adapt_faq_c1.pct = (float)atoi(e);
+    if ((e = getenv("Q4_PF_SH_PCT"))     && atoi(e) > 0)  g_pf_sh_pct        = atoi(e);
+    if ((e = getenv("Q4_PF_MOE_NPU_PCT"))&& atoi(e) >= 0) g_pf_moe_npu_pct   = atoi(e);
+    if ((e = getenv("Q4_PF_FA_SDOT"))    && e[0] != '\0') g_pf_fa_sdot       = atoi(e);
+    if ((e = getenv("Q4_PF_PROF"))       && atoi(e) > 0)  g_pf_prof          = atoi(e);
+}
+
+static inline void pf_stat_add(pf_split_stat_t *s, double cpu_s, double wait_s, double dsp_s) {
+    if (!g_pf_prof) return;
+    s->cpu_s += cpu_s; s->wait_s += wait_s; s->dsp_s += dsp_s; s->calls++;
+}
 
 static inline void npu_adapt_update(npu_adapt_t *a, double cpu_s, double wait_s, double dsp_s,
                                     int can_up, int can_dn) {
@@ -1398,7 +1456,7 @@ static void npu_finish_q4_gemm_large1_ex(npu_ctx_t *npu, int in_dim, int out_dim
     q4_npu_resp_t r = npu_dq_wait(npu);
     double tw1 = now_s();
 #ifdef Q4_EXPERIMENTAL_HMX
-    if (in_dim == 2048 && out_dim == 8192 && q4_hmx_batch(B)) {
+    if (q4_hmx_shape((uint32_t)in_dim, (uint32_t)out_dim) && q4_hmx_batch((uint32_t)B)) {
         g_hmx_dsp_us += r.dsp_us;
         if (!npu->hmx_mode || r.reserved) {
             ++g_hmx_calls;
@@ -1523,6 +1581,7 @@ static void qmat_gemm_dual_large(q4_model_t *m, const qmat_t *mat, const float *
             }
             double cpu_s = now_s() - tc0, wait_s = 0.0, dsp_s = 0.0;
             npu_finish_q4_gemm_large1_ex(&m->npu, mat->in_dim, mat->out_dim, n_npu, y_all, &wait_s, &dsp_s);
+            pf_stat_add(&g_pfp.gemm, cpu_s, wait_s, dsp_s);
             if (B >= 64) npu_adapt_update(&g_adapt_gemm, cpu_s, wait_s, dsp_s, n_npu < max_b, n_npu > 8);
             return;
         }
@@ -1706,6 +1765,7 @@ static void hc_collapse_batch_prenorm(q4_model_t *m, const hc_weights_t *hc, con
         free(xq_h);
         double cpu_s = now_s() - tc0, wait_s = 0.0, dsp_s = 0.0;
         npu_finish_hc_collapse_large_ex(&m->npu, n_npu, x_in_all, &wait_s, &dsp_s);
+        pf_stat_add(inj_all ? &g_pfp.hc_inj : &g_pfp.hc_no, cpu_s, wait_s, dsp_s);
         if (B >= 64) npu_adapt_update(ap, cpu_s, wait_s, dsp_s, n_npu < cap, n_npu > 8);
         return;
     }
@@ -2717,6 +2777,47 @@ static void run_linear_attn_batch_ex(q4_model_t *m, int l, const float *x_all, i
         qmat_gemm_cpu_preq(&m->pool, &lw->la_b, x_all, xqs, B, b_all);
         npu_finish_q4_gemm1(&m->npu, Q4_LA_QKV_DIM, B, qkv_all);
     } else if (B > 4 && npu_q4_gemm_large_supported(m, &lw->la_qkv)) {
+#ifdef Q4_EXPERIMENTAL_HMX
+        if (m->npu.hmx_mode && B == Q4_PREFILL_DENSE_B && g_adapt_la_qkv.pct >= 99.5f &&
+            npu_q4_gemm_large_supported(m, &lw->la_z)) {
+            /* HMX 3-wave overlap for B=128:
+             *   Wave 1: NPU la_qkv[0..63]   || CPU quantize(128) + la_a(128) + la_b(128) + la_z[32..63]
+             *   Wave 2: NPU la_qkv[64..127] || CPU la_z[64..111]
+             *   Wave 3: NPU la_z[0..31]     || CPU la_z[112..127]
+             * Balances HMX (~4.74s) and 4xA78C CPU (~4.75s) with zero idle gap! */
+            const int nz = 32;
+            double wait_s = 0.0, dsp_s = 0.0;
+            npu_submit_q4_gemm_large1(&m->npu, &lw->la_qkv, x_all, 64);
+            double tc0 = now_s();
+            quantize_x_batch_par(&m->pool, x_all, B, Q4_D, 64, xqs);
+            qmat_gemm_cpu_preq(&m->pool, &lw->la_a, x_all, xqs, B, a_all);
+            qmat_gemm_cpu_preq(&m->pool, &lw->la_b, x_all, xqs, B, b_all);
+            qmat_gemm_cpu_preq(&m->pool, &lw->la_z, x_all + (size_t)nz * Q4_D, xqs + nz, 32,
+                               z_all + (size_t)nz * Q4_LA_Z_DIM);
+            double cpu1 = now_s() - tc0;
+            npu_finish_q4_gemm_large1_ex(&m->npu, Q4_D, Q4_LA_QKV_DIM, 64, qkv_all, &wait_s, &dsp_s);
+            pf_stat_add(&g_pfp.la_qkv, cpu1, wait_s, dsp_s);
+
+            npu_submit_q4_gemm_large1(&m->npu, &lw->la_qkv, x_all + (size_t)64 * Q4_D, 64);
+            double tc1 = now_s();
+            qmat_gemm_cpu_preq(&m->pool, &lw->la_z, x_all + (size_t)(nz + 32) * Q4_D, xqs + nz + 32, 48,
+                               z_all + (size_t)(nz + 32) * Q4_LA_Z_DIM);
+            double cpu2 = now_s() - tc1;
+            wait_s = 0.0; dsp_s = 0.0;
+            npu_finish_q4_gemm_large1_ex(&m->npu, Q4_D, Q4_LA_QKV_DIM, 64, qkv_all + (size_t)64 * Q4_LA_QKV_DIM,
+                                         &wait_s, &dsp_s);
+            pf_stat_add(&g_pfp.la_qkv, cpu2, wait_s, dsp_s);
+
+            npu_submit_q4_gemm_large1(&m->npu, &lw->la_z, x_all, nz);
+            double tc2 = now_s();
+            qmat_gemm_cpu_preq(&m->pool, &lw->la_z, x_all + (size_t)(nz + 80) * Q4_D, xqs + nz + 80, B - (nz + 80),
+                               z_all + (size_t)(nz + 80) * Q4_LA_Z_DIM);
+            double cpu3 = now_s() - tc2;
+            wait_s = 0.0; dsp_s = 0.0;
+            npu_finish_q4_gemm_large1_ex(&m->npu, Q4_D, Q4_LA_Z_DIM, nz, z_all, &wait_s, &dsp_s);
+            pf_stat_add(&g_pfp.la_qkv, cpu3, wait_s, dsp_s);
+        } else
+#endif
         /* F4-2 + F5-lite Auto-Adaptive Dual-Chip Prefill: NPU runs adaptive % of la_qkv (up to 100% under
          * thermal cap, down to ~55% when cold 4.32 GHz) || 8 Oryon cores run la_z/a/b(cb) + remaining la_qkv! */
         for (int b0 = 0; b0 < B; b0 += Q4_GEMM_L_MAX_B) {
@@ -2739,6 +2840,7 @@ static void run_linear_attn_batch_ex(q4_model_t *m, int l, const float *x_all, i
             double cpu_s = now_s() - tc0, wait_s = 0.0, dsp_s = 0.0;
             npu_finish_q4_gemm_large1_ex(&m->npu, Q4_D, Q4_LA_QKV_DIM, n_npu, qkv_all + (size_t)b0 * Q4_LA_QKV_DIM,
                                          &wait_s, &dsp_s);
+            pf_stat_add(&g_pfp.la_qkv, cpu_s, wait_s, dsp_s);
             if (cb >= 32) npu_adapt_update(&g_adapt_la_qkv, cpu_s, wait_s, dsp_s, n_npu < cb, n_npu > 8);
         }
     } else
@@ -3441,6 +3543,75 @@ static inline void fa_g64_accum_tok_tile_masked(uint8_t mask,
     }
 }
 
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD))
+static inline void fa_g64_accum_v_pair(uint8_t any_mask, int need_v0, int need_v1,
+                                       const kv_page_t *page, int kv, int t0, int t1,
+                                       const float r_tot[4][8], const float w0[4][8], const float w1[4][8],
+                                       float (*acc)[8][Q4_FA_HD], float *vf) {
+    float vf1[Q4_FA_HD] __attribute__((aligned(64)));
+    if (need_v0) kv_dequant_v_asym_g64(page, kv, t0, vf);
+    if (need_v1) kv_dequant_v_asym_g64(page, kv, t1, vf1);
+
+    for (int qb = 0; qb < 4; qb++) {
+        if (!((any_mask >> qb) & 1u)) continue;
+        for (int g = 0; g < 8; g++) {
+            float rt = r_tot[qb][g], p0 = w0[qb][g], p1 = w1[qb][g];
+            if (p0 == 0.0f && p1 == 0.0f) continue;
+            float *a = acc[qb][g];
+            if (rt == 1.0f) {
+                if (p0 != 0.0f && p1 != 0.0f) {
+                    float32x4_t vp0 = vdupq_n_f32(p0), vp1 = vdupq_n_f32(p1);
+                    for (int d = 0; d < Q4_FA_HD; d += 8) {
+                        float32x4_t a0 = vfmaq_f32(vfmaq_f32(vld1q_f32(a + d),     vld1q_f32(vf + d),     vp0), vld1q_f32(vf1 + d),     vp1);
+                        float32x4_t a1 = vfmaq_f32(vfmaq_f32(vld1q_f32(a + d + 4), vld1q_f32(vf + d + 4), vp0), vld1q_f32(vf1 + d + 4), vp1);
+                        vst1q_f32(a + d, a0); vst1q_f32(a + d + 4, a1);
+                    }
+                } else {
+                    const float *vs = (p0 != 0.0f) ? vf : vf1;
+                    float32x4_t vp = vdupq_n_f32((p0 != 0.0f) ? p0 : p1);
+                    for (int d = 0; d < Q4_FA_HD; d += 8) {
+                        vst1q_f32(a + d,     vfmaq_f32(vld1q_f32(a + d),     vld1q_f32(vs + d),     vp));
+                        vst1q_f32(a + d + 4, vfmaq_f32(vld1q_f32(a + d + 4), vld1q_f32(vs + d + 4), vp));
+                    }
+                }
+            } else if (rt == 0.0f) {
+                if (p0 != 0.0f && p1 != 0.0f) {
+                    float32x4_t vp0 = vdupq_n_f32(p0), vp1 = vdupq_n_f32(p1);
+                    for (int d = 0; d < Q4_FA_HD; d += 8) {
+                        vst1q_f32(a + d,     vfmaq_f32(vmulq_f32(vld1q_f32(vf + d),     vp0), vld1q_f32(vf1 + d),     vp1));
+                        vst1q_f32(a + d + 4, vfmaq_f32(vmulq_f32(vld1q_f32(vf + d + 4), vp0), vld1q_f32(vf1 + d + 4), vp1));
+                    }
+                } else {
+                    const float *vs = (p0 != 0.0f) ? vf : vf1;
+                    float32x4_t vp = vdupq_n_f32((p0 != 0.0f) ? p0 : p1);
+                    for (int d = 0; d < Q4_FA_HD; d += 8) {
+                        vst1q_f32(a + d,     vmulq_f32(vld1q_f32(vs + d),     vp));
+                        vst1q_f32(a + d + 4, vmulq_f32(vld1q_f32(vs + d + 4), vp));
+                    }
+                }
+            } else {
+                float32x4_t vrt = vdupq_n_f32(rt);
+                if (p0 != 0.0f && p1 != 0.0f) {
+                    float32x4_t vp0 = vdupq_n_f32(p0), vp1 = vdupq_n_f32(p1);
+                    for (int d = 0; d < Q4_FA_HD; d += 8) {
+                        float32x4_t a0 = vfmaq_f32(vfmaq_f32(vmulq_f32(vld1q_f32(a + d),     vrt), vld1q_f32(vf + d),     vp0), vld1q_f32(vf1 + d),     vp1);
+                        float32x4_t a1 = vfmaq_f32(vfmaq_f32(vmulq_f32(vld1q_f32(a + d + 4), vrt), vld1q_f32(vf + d + 4), vp0), vld1q_f32(vf1 + d + 4), vp1);
+                        vst1q_f32(a + d, a0); vst1q_f32(a + d + 4, a1);
+                    }
+                } else {
+                    const float *vs = (p0 != 0.0f) ? vf : vf1;
+                    float32x4_t vp = vdupq_n_f32((p0 != 0.0f) ? p0 : p1);
+                    for (int d = 0; d < Q4_FA_HD; d += 8) {
+                        vst1q_f32(a + d,     vfmaq_f32(vmulq_f32(vld1q_f32(a + d),     vrt), vld1q_f32(vs + d),     vp));
+                        vst1q_f32(a + d + 4, vfmaq_f32(vmulq_f32(vld1q_f32(a + d + 4), vrt), vld1q_f32(vs + d + 4), vp));
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
 #if defined(__ARM_FEATURE_MATMUL_INT8)
 /* F3-1: ARMv8.2-I8MM vmmlaq_s32 2-head x 2-key paired Q/K dot + fast_expq_f32 softmax!
  * 32 vmmlaq_s32 instructions compute 4 full 256-dim Q*K dot products (0 horizontal reductions)! */
@@ -3551,68 +3722,146 @@ static inline void fa_g64_accum_pair_tile_i8mm(uint8_t mask,
     }
 
     if (!any_mask) return;
+    fa_g64_accum_v_pair(any_mask, need_v0, need_v1, page, kv, t0, t1, r_tot, w0, w1, acc, vf);
+}
+#elif defined(__ARM_FEATURE_DOTPROD)
+/* ARMv8.2-DOTPROD (Cortex-A78C) 4-head interleaved x 2-key paired Q/K dot + fast_expq_f32 softmax!
+ * Eliminates all 256 vaddvq_s32 horizontal reductions per key-pair, halves Q loads & acc[32KB] traffic,
+ * and uses 8 independent int32x4 accumulators to saturate both A78C ASIMD SDOT pipelines (2 SDOT/cycle). */
+typedef struct {
+    int8x16_t   qp[2][64];  /* 2 head-quads (0..3, 4..7) x 4 groups x 16 interleaved 4-byte vectors (2 KB) */
+    float32x4_t qsc[2][4];  /* [hg][g]  = {q[4*hg+0].sc[g], ..., q[4*hg+3].sc[g]} */
+    float32x4_t qsum[2][3]; /* [hg][ng] = {q[4*hg+0].sum[ng+1], ..., q[4*hg+3].sum[ng+1]} */
+} fa_qsdot4_t;
 
-    float vf1[Q4_FA_HD] __attribute__((aligned(64)));
-    if (need_v0) kv_dequant_v_asym_g64(page, kv, t0, vf);
-    if (need_v1) kv_dequant_v_asym_g64(page, kv, t1, vf1);
-
-    for (int qb = 0; qb < 4; qb++) {
-        if (!((any_mask >> qb) & 1u)) continue;
-        for (int g = 0; g < 8; g++) {
-            float rt = r_tot[qb][g], p0 = w0[qb][g], p1 = w1[qb][g];
-            if (p0 == 0.0f && p1 == 0.0f) continue;
-            float *a = acc[qb][g];
-            if (rt == 1.0f) {
-                if (p0 != 0.0f && p1 != 0.0f) {
-                    float32x4_t vp0 = vdupq_n_f32(p0), vp1 = vdupq_n_f32(p1);
-                    for (int d = 0; d < Q4_FA_HD; d += 8) {
-                        float32x4_t a0 = vfmaq_f32(vfmaq_f32(vld1q_f32(a + d),     vld1q_f32(vf + d),     vp0), vld1q_f32(vf1 + d),     vp1);
-                        float32x4_t a1 = vfmaq_f32(vfmaq_f32(vld1q_f32(a + d + 4), vld1q_f32(vf + d + 4), vp0), vld1q_f32(vf1 + d + 4), vp1);
-                        vst1q_f32(a + d, a0); vst1q_f32(a + d + 4, a1);
-                    }
-                } else {
-                    const float *vs = (p0 != 0.0f) ? vf : vf1;
-                    float32x4_t vp = vdupq_n_f32((p0 != 0.0f) ? p0 : p1);
-                    for (int d = 0; d < Q4_FA_HD; d += 8) {
-                        vst1q_f32(a + d,     vfmaq_f32(vld1q_f32(a + d),     vld1q_f32(vs + d),     vp));
-                        vst1q_f32(a + d + 4, vfmaq_f32(vld1q_f32(a + d + 4), vld1q_f32(vs + d + 4), vp));
-                    }
-                }
-            } else if (rt == 0.0f) {
-                if (p0 != 0.0f && p1 != 0.0f) {
-                    float32x4_t vp0 = vdupq_n_f32(p0), vp1 = vdupq_n_f32(p1);
-                    for (int d = 0; d < Q4_FA_HD; d += 8) {
-                        vst1q_f32(a + d,     vfmaq_f32(vmulq_f32(vld1q_f32(vf + d),     vp0), vld1q_f32(vf1 + d),     vp1));
-                        vst1q_f32(a + d + 4, vfmaq_f32(vmulq_f32(vld1q_f32(vf + d + 4), vp0), vld1q_f32(vf1 + d + 4), vp1));
-                    }
-                } else {
-                    const float *vs = (p0 != 0.0f) ? vf : vf1;
-                    float32x4_t vp = vdupq_n_f32((p0 != 0.0f) ? p0 : p1);
-                    for (int d = 0; d < Q4_FA_HD; d += 8) {
-                        vst1q_f32(a + d,     vmulq_f32(vld1q_f32(vs + d),     vp));
-                        vst1q_f32(a + d + 4, vmulq_f32(vld1q_f32(vs + d + 4), vp));
-                    }
-                }
-            } else {
-                float32x4_t vrt = vdupq_n_f32(rt);
-                if (p0 != 0.0f && p1 != 0.0f) {
-                    float32x4_t vp0 = vdupq_n_f32(p0), vp1 = vdupq_n_f32(p1);
-                    for (int d = 0; d < Q4_FA_HD; d += 8) {
-                        float32x4_t a0 = vfmaq_f32(vfmaq_f32(vmulq_f32(vld1q_f32(a + d),     vrt), vld1q_f32(vf + d),     vp0), vld1q_f32(vf1 + d),     vp1);
-                        float32x4_t a1 = vfmaq_f32(vfmaq_f32(vmulq_f32(vld1q_f32(a + d + 4), vrt), vld1q_f32(vf + d + 4), vp0), vld1q_f32(vf1 + d + 4), vp1);
-                        vst1q_f32(a + d, a0); vst1q_f32(a + d + 4, a1);
-                    }
-                } else {
-                    const float *vs = (p0 != 0.0f) ? vf : vf1;
-                    float32x4_t vp = vdupq_n_f32((p0 != 0.0f) ? p0 : p1);
-                    for (int d = 0; d < Q4_FA_HD; d += 8) {
-                        vst1q_f32(a + d,     vfmaq_f32(vmulq_f32(vld1q_f32(a + d),     vrt), vld1q_f32(vs + d),     vp));
-                        vst1q_f32(a + d + 4, vfmaq_f32(vmulq_f32(vld1q_f32(a + d + 4), vrt), vld1q_f32(vs + d + 4), vp));
-                    }
-                }
-            }
+static inline void fa_g64_pack_q_sdot4(const fa_qg64_t qq[8], fa_qsdot4_t *out) {
+    for (int hg = 0; hg < 2; hg++) {
+        const fa_qg64_t *q0 = &qq[hg * 4 + 0];
+        const fa_qg64_t *q1 = &qq[hg * 4 + 1];
+        const fa_qg64_t *q2 = &qq[hg * 4 + 2];
+        const fa_qg64_t *q3 = &qq[hg * 4 + 3];
+        for (int j = 0; j < 16; j++) {
+            int off = j * 16;
+            uint32x4_t r0 = vreinterpretq_u32_s8(vld1q_s8(q0->q + off));
+            uint32x4_t r1 = vreinterpretq_u32_s8(vld1q_s8(q1->q + off));
+            uint32x4_t r2 = vreinterpretq_u32_s8(vld1q_s8(q2->q + off));
+            uint32x4_t r3 = vreinterpretq_u32_s8(vld1q_s8(q3->q + off));
+            uint32x4_t t0 = vtrn1q_u32(r0, r1);
+            uint32x4_t t1 = vtrn2q_u32(r0, r1);
+            uint32x4_t t2 = vtrn1q_u32(r2, r3);
+            uint32x4_t t3 = vtrn2q_u32(r2, r3);
+            out->qp[hg][j * 4 + 0] = vreinterpretq_s8_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+            out->qp[hg][j * 4 + 1] = vreinterpretq_s8_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+            out->qp[hg][j * 4 + 2] = vreinterpretq_s8_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+            out->qp[hg][j * 4 + 3] = vreinterpretq_s8_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+        }
+        for (int g = 0; g < 4; g++) {
+            float s4[4] = { q0->sc[g], q1->sc[g], q2->sc[g], q3->sc[g] };
+            out->qsc[hg][g] = vld1q_f32(s4);
+        }
+        for (int ng = 0; ng < 3; ng++) {
+            float u4[4] = { q0->sum[ng + 1], q1->sum[ng + 1], q2->sum[ng + 1], q3->sum[ng + 1] };
+            out->qsum[hg][ng] = vld1q_f32(u4);
         }
     }
+}
+
+static inline void fa_g64_accum_pair_tile_sdot(uint8_t mask,
+                                               const fa_qsdot4_t *qsd,
+                                               const kv_page_t *page, int kv, int t0, int t1,
+                                               float (*m_max)[8], float (*l_sum)[8], float (*thr)[8],
+                                               float (*acc)[8][Q4_FA_HD], float *vf) {
+    /* Unpack K[t0] and K[t1] ONCE into 2 x 16 int8x16_t vectors (512 B L1) for all active queries! */
+    int8x16_t k0[16], k1[16];
+    const int8_t  *kr0 = page->k_rot[kv][t0],  *kr1 = page->k_rot[kv][t1];
+    const uint8_t *kn0 = page->k_nope[kv][t0], *kn1 = page->k_nope[kv][t1];
+    for (int i = 0; i < 4; i++) {
+        k0[i] = vld1q_s8(kr0 + i * 16);
+        k1[i] = vld1q_s8(kr1 + i * 16);
+    }
+    uint8x16_t m0f = vdupq_n_u8(0x0f);
+    for (int ng = 0; ng < 3; ng++) {
+        int base = 4 + ng * 4;
+        uint8x16_t a0 = vld1q_u8(kn0 + ng * 32 +  0), a1 = vld1q_u8(kn0 + ng * 32 + 16);
+        uint8x16_t b0 = vld1q_u8(kn1 + ng * 32 +  0), b1 = vld1q_u8(kn1 + ng * 32 + 16);
+        k0[base + 0] = vreinterpretq_s8_u8(vandq_u8(a0, m0f));
+        k0[base + 1] = vreinterpretq_s8_u8(vandq_u8(a1, m0f));
+        k0[base + 2] = vreinterpretq_s8_u8(vshrq_n_u8(a0, 4));
+        k0[base + 3] = vreinterpretq_s8_u8(vshrq_n_u8(a1, 4));
+        k1[base + 0] = vreinterpretq_s8_u8(vandq_u8(b0, m0f));
+        k1[base + 1] = vreinterpretq_s8_u8(vandq_u8(b1, m0f));
+        k1[base + 2] = vreinterpretq_s8_u8(vshrq_n_u8(b0, 4));
+        k1[base + 3] = vreinterpretq_s8_u8(vshrq_n_u8(b1, 4));
+    }
+
+    float32x4_t vks0_0 = vdupq_n_f32((float)page->k_rot_s[kv][t0]);
+    float32x4_t vks0_1 = vdupq_n_f32((float)page->k_rot_s[kv][t1]);
+    float32x4_t vkns0[3], vknb0[3], vkns1[3], vknb1[3];
+    for (int ng = 0; ng < 3; ng++) {
+        vkns0[ng] = vdupq_n_f32((float)page->k_nope_s[kv][t0][ng]);
+        vknb0[ng] = vdupq_n_f32((float)page->k_nope_b[kv][t0][ng]);
+        vkns1[ng] = vdupq_n_f32((float)page->k_nope_s[kv][t1][ng]);
+        vknb1[ng] = vdupq_n_f32((float)page->k_nope_b[kv][t1][ng]);
+    }
+
+    float r_tot[4][8], w0[4][8], w1[4][8];
+    uint8_t any_mask = 0;
+    int need_v0 = 0, need_v1 = 0;
+
+    for (int qb = 0; qb < 4; qb++) {
+        if (!((mask >> qb) & 1u)) continue;
+        const fa_qsdot4_t *qq_s = &qsd[qb];
+        float sc0[8], sc1[8];
+        for (int hg = 0; hg < 2; hg++) {
+            const int8x16_t *qp = qq_s->qp[hg];
+            int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0), a2 = vdupq_n_s32(0), a3 = vdupq_n_s32(0);
+            int32x4_t b0 = vdupq_n_s32(0), b1 = vdupq_n_s32(0), b2 = vdupq_n_s32(0), b3 = vdupq_n_s32(0);
+            for (int j = 0; j < 4; j++) {
+                int8x16_t ka = k0[j], kb = k1[j];
+                int8x16_t q0v = qp[j * 4 + 0], q1v = qp[j * 4 + 1], q2v = qp[j * 4 + 2], q3v = qp[j * 4 + 3];
+                a0 = vdotq_laneq_s32(a0, q0v, ka, 0); b0 = vdotq_laneq_s32(b0, q0v, kb, 0);
+                a1 = vdotq_laneq_s32(a1, q1v, ka, 1); b1 = vdotq_laneq_s32(b1, q1v, kb, 1);
+                a2 = vdotq_laneq_s32(a2, q2v, ka, 2); b2 = vdotq_laneq_s32(b2, q2v, kb, 2);
+                a3 = vdotq_laneq_s32(a3, q3v, ka, 3); b3 = vdotq_laneq_s32(b3, q3v, kb, 3);
+            }
+            int32x4_t d0 = vaddq_s32(vaddq_s32(a0, a1), vaddq_s32(a2, a3));
+            int32x4_t d1 = vaddq_s32(vaddq_s32(b0, b1), vaddq_s32(b2, b3));
+            float32x4_t s0 = vmulq_f32(vcvtq_f32_s32(d0), vmulq_f32(qq_s->qsc[hg][0], vks0_0));
+            float32x4_t s1 = vmulq_f32(vcvtq_f32_s32(d1), vmulq_f32(qq_s->qsc[hg][0], vks0_1));
+
+            for (int ng = 0; ng < 3; ng++) {
+                int base = 4 + ng * 4;
+                a0 = vdupq_n_s32(0); a1 = vdupq_n_s32(0); a2 = vdupq_n_s32(0); a3 = vdupq_n_s32(0);
+                b0 = vdupq_n_s32(0); b1 = vdupq_n_s32(0); b2 = vdupq_n_s32(0); b3 = vdupq_n_s32(0);
+                for (int j = 0; j < 4; j++) {
+                    int8x16_t ka = k0[base + j], kb = k1[base + j];
+                    int qidx = (base + j) * 4;
+                    int8x16_t q0v = qp[qidx + 0], q1v = qp[qidx + 1], q2v = qp[qidx + 2], q3v = qp[qidx + 3];
+                    a0 = vdotq_laneq_s32(a0, q0v, ka, 0); b0 = vdotq_laneq_s32(b0, q0v, kb, 0);
+                    a1 = vdotq_laneq_s32(a1, q1v, ka, 1); b1 = vdotq_laneq_s32(b1, q1v, kb, 1);
+                    a2 = vdotq_laneq_s32(a2, q2v, ka, 2); b2 = vdotq_laneq_s32(b2, q2v, kb, 2);
+                    a3 = vdotq_laneq_s32(a3, q3v, ka, 3); b3 = vdotq_laneq_s32(b3, q3v, kb, 3);
+                }
+                d0 = vaddq_s32(vaddq_s32(a0, a1), vaddq_s32(a2, a3));
+                d1 = vaddq_s32(vaddq_s32(b0, b1), vaddq_s32(b2, b3));
+                s0 = vfmaq_f32(s0, vcvtq_f32_s32(d0), vmulq_f32(qq_s->qsc[hg][ng + 1], vkns0[ng]));
+                s0 = vfmaq_f32(s0, qq_s->qsum[hg][ng], vknb0[ng]);
+                s1 = vfmaq_f32(s1, vcvtq_f32_s32(d1), vmulq_f32(qq_s->qsc[hg][ng + 1], vkns1[ng]));
+                s1 = vfmaq_f32(s1, qq_s->qsum[hg][ng], vknb1[ng]);
+            }
+            vst1q_f32(sc0 + hg * 4, s0);
+            vst1q_f32(sc1 + hg * 4, s1);
+        }
+        int flg = fa_g64_update_8heads_pair_vexp(sc0, sc1, m_max[qb], l_sum[qb], thr[qb], r_tot[qb], w0[qb], w1[qb]);
+        if (flg) {
+            any_mask |= (uint8_t)(1u << qb);
+            if (flg & 1) need_v0 = 1;
+            if (flg & 2) need_v1 = 1;
+        }
+    }
+
+    if (!any_mask) return;
+    fa_g64_accum_v_pair(any_mask, need_v0, need_v1, page, kv, t0, t1, r_tot, w0, w1, acc, vf);
 }
 #endif
 
@@ -3643,6 +3892,9 @@ static void fa_batch_worker(int tid, int nt, void *vctx) {
             fa_qg64_t qq[4][8];
 #if defined(__ARM_FEATURE_MATMUL_INT8)
             fa_qpair_t qpr[4];
+#elif defined(__ARM_FEATURE_DOTPROD)
+            fa_qsdot4_t qsd[4];
+            const int use_sdot_pair = g_pf_fa_sdot;
 #endif
             float acc[4][8][Q4_FA_HD] __attribute__((aligned(64)));
             float m_max[4][8], l_sum[4][8], thr[4][8];
@@ -3664,6 +3916,8 @@ static void fa_batch_worker(int tid, int nt, void *vctx) {
                 }
 #if defined(__ARM_FEATURE_MATMUL_INT8)
                 if (tile_all_dense || tile_all_sparse) fa_g64_pack_q_pairs(qq[qb], &qpr[qb]);
+#elif defined(__ARM_FEATURE_DOTPROD)
+                if (use_sdot_pair && (tile_all_dense || tile_all_sparse)) fa_g64_pack_q_sdot4(qq[qb], &qsd[qb]);
 #endif
             }
 
@@ -3679,6 +3933,12 @@ static void fa_batch_worker(int tid, int nt, void *vctx) {
 #if defined(__ARM_FEATURE_MATMUL_INT8)
                     for (; t + 1 < lim; t += 2) {
                         fa_g64_accum_pair_tile_i8mm(full_mask, qpr, page, kv, t, t + 1, m_max, l_sum, thr, acc, vf);
+                    }
+#elif defined(__ARM_FEATURE_DOTPROD)
+                    if (use_sdot_pair) {
+                        for (; t + 1 < lim; t += 2) {
+                            fa_g64_accum_pair_tile_sdot(full_mask, qsd, page, kv, t, t + 1, m_max, l_sum, thr, acc, vf);
+                        }
                     }
 #endif
                     for (; t < lim; t++) {
@@ -3732,6 +3992,15 @@ static void fa_batch_worker(int tid, int nt, void *vctx) {
 #if defined(__ARM_FEATURE_MATMUL_INT8)
                     fa_g64_accum_pair_tile_i8mm(msk, qpr, page, kv, off0 + 0, off0 + 1, m_max, l_sum, thr, acc, vf);
                     fa_g64_accum_pair_tile_i8mm(msk, qpr, page, kv, off0 + 2, off0 + 3, m_max, l_sum, thr, acc, vf);
+#elif defined(__ARM_FEATURE_DOTPROD)
+                    if (use_sdot_pair) {
+                        fa_g64_accum_pair_tile_sdot(msk, qsd, page, kv, off0 + 0, off0 + 1, m_max, l_sum, thr, acc, vf);
+                        fa_g64_accum_pair_tile_sdot(msk, qsd, page, kv, off0 + 2, off0 + 3, m_max, l_sum, thr, acc, vf);
+                    } else {
+                        for (int t = off0; t < off0 + Q4_QSA_BLOCK; t++) {
+                            fa_g64_accum_tok_tile_masked(msk, qq, page, kv, t, m_max, l_sum, thr, acc, vf);
+                        }
+                    }
 #else
                     for (int t = off0; t < off0 + Q4_QSA_BLOCK; t++) {
                         fa_g64_accum_tok_tile_masked(msk, qq, page, kv, t, m_max, l_sum, thr, acc, vf);
@@ -3963,6 +4232,36 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
         if (has_qsa) qmat_gemm_cpu_preq(&m->pool, &lw->qsa_qk, x_all, xqs, B, qsa_qk_all);
         npu_finish_q4_gemm1(&m->npu, Q4_FA_HQ * Q4_FA_HD * 2, B, qg_all);
     } else if (B > 4 && npu_q4_gemm_large_supported(m, &lw->fa_q)) {
+#ifdef Q4_EXPERIMENTAL_HMX
+        if (m->npu.hmx_mode && B > Q4_GEMM_L_MAX_B && (int)(g_adapt_faq_c1.pct + 0.5f) == 0) {
+            /* HMX 2-wave overlap: hide BOTH fa_q halves (0.68s each) behind CPU quantize+fa_k+fa_v+qsa_qk! */
+            int cb1 = Q4_GEMM_L_MAX_B;
+            int cb2 = B - cb1;
+            if (cb2 > Q4_GEMM_L_MAX_B) cb2 = Q4_GEMM_L_MAX_B;
+            npu_submit_q4_gemm_large1(&m->npu, &lw->fa_q, x_all, cb1);
+            double tc0 = now_s();
+            quantize_x_batch_par(&m->pool, x_all, B, Q4_D, 64, xqs);
+            qmat_gemm_cpu_preq(&m->pool, &lw->fa_k, x_all, xqs, B, k_all);
+            double cpu1 = now_s() - tc0, wait_s = 0.0, dsp_s = 0.0;
+            npu_finish_q4_gemm_large1_ex(&m->npu, Q4_D, Q4_FA_HQ * Q4_FA_HD * 2, cb1, qg_all, &wait_s, &dsp_s);
+            pf_stat_add(&g_pfp.faq_w1, cpu1, wait_s, dsp_s);
+
+            npu_submit_q4_gemm_large1(&m->npu, &lw->fa_q, x_all + (size_t)cb1 * Q4_D, cb2);
+            double tc1 = now_s();
+            qmat_gemm_cpu_preq(&m->pool, &lw->fa_v, x_all, xqs, B, v_all);
+            if (has_qsa) qmat_gemm_cpu_preq(&m->pool, &lw->qsa_qk, x_all, xqs, B, qsa_qk_all);
+            double cpu2 = now_s() - tc1; wait_s = 0.0; dsp_s = 0.0;
+            npu_finish_q4_gemm_large1_ex(&m->npu, Q4_D, Q4_FA_HQ * Q4_FA_HD * 2, cb2,
+                                         qg_all + (size_t)cb1 * Q4_FA_HQ * Q4_FA_HD * 2, &wait_s, &dsp_s);
+            pf_stat_add(&g_pfp.faq_w1, cpu2, wait_s, dsp_s);
+            int rem_start = cb1 + cb2;
+            if (rem_start < B) {
+                qmat_gemm_dual_large(m, &lw->fa_q, x_all + (size_t)rem_start * Q4_D, xqs + rem_start, B - rem_start,
+                                     qg_all + (size_t)rem_start * Q4_FA_HQ * Q4_FA_HD * 2);
+            }
+        } else
+#endif
+        {
         /* F4-2 + F5-lite Auto-Adaptive Wave 1: NPU fa_q[0..cb1-1] || CPU quantize + fa_k/v/qsa(B) + adaptive fa_q(cpu_q1)! */
         int cb1 = (B > Q4_GEMM_L_MAX_B) ? Q4_GEMM_L_MAX_B : B;
         int max_c1 = (B > cb1) ? (B - cb1) : 0;
@@ -3982,6 +4281,7 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
         }
         double cpu_s = now_s() - tc0, wait_s = 0.0, dsp_s = 0.0;
         npu_finish_q4_gemm_large1_ex(&m->npu, Q4_D, Q4_FA_HQ * Q4_FA_HD * 2, cb1, qg_all, &wait_s, &dsp_s);
+        pf_stat_add(&g_pfp.faq_w1, cpu_s, wait_s, dsp_s);
         if (!g_ventuno_fast && max_c1 >= 32) {
             /* Inverse direction: high wait_s -> give CPU more (cpu_q1 UP); CPU slow -> give CPU less (cpu_q1 DOWN) */
             double thr_hi = (dsp_s > 0.0005) ? (dsp_s * 0.08) : 0.00010;
@@ -3998,6 +4298,7 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
         if (rem_start < B) {
             qmat_gemm_dual_large(m, &lw->fa_q, x_all + (size_t)rem_start * Q4_D, xqs + rem_start, B - rem_start,
                                  qg_all + (size_t)rem_start * Q4_FA_HQ * Q4_FA_HD * 2);
+        }
         }
     } else
 #endif
@@ -6445,6 +6746,17 @@ static void *npu_macro_moe_thread(void *arg) {
                 q4_npu_resp_t r = npu_dq_wait(npu);
                 g_npu_mm_dsp_s += (double)r.dsp_us * 1e-6;
                 g_npu_mm_toks  += (uint64_t)done.nt_e;
+#ifdef Q4_EXPERIMENTAL_HMX
+                if (q4_hmx_batch((uint32_t)done.nt_e)) {
+                    g_hmx_dsp_us += r.dsp_us;
+                    if (!npu->hmx_mode || r.reserved) {
+                        ++g_hmx_calls;
+                        g_hmx_values += (uint64_t)done.nt_e * (2u * Q4_MOE_INTER + Q4_D);
+                        g_hmx_bad += (uint32_t)r.status;
+                        g_hmx_us += r.reserved;
+                    } else ++g_hmx_fallback;
+                }
+#endif
             }
 
             npu_dq_submit(npu, &cmd, txb, n_txb);
@@ -6468,6 +6780,17 @@ static void *npu_macro_moe_thread(void *arg) {
         q4_npu_resp_t r = npu_dq_wait(npu);
         g_npu_mm_dsp_s += (double)r.dsp_us * 1e-6;
         g_npu_mm_toks  += (uint64_t)inf.nt_e;
+#ifdef Q4_EXPERIMENTAL_HMX
+        if (q4_hmx_batch((uint32_t)inf.nt_e)) {
+            g_hmx_dsp_us += r.dsp_us;
+            if (!npu->hmx_mode || r.reserved) {
+                ++g_hmx_calls;
+                g_hmx_values += (uint64_t)inf.nt_e * (2u * Q4_MOE_INTER + Q4_D);
+                g_hmx_bad += (uint32_t)r.status;
+                g_hmx_us += r.reserved;
+            } else ++g_hmx_fallback;
+        }
+#endif
         uint32_t prev_y = (inf.io_slot == 0) ? 0u : 524288u;
         macro_scatter_slabs(w, inf.tok_idx, inf.tok_w, (const float *)(npu->io_buf + prev_y), inf.nt_e, inf.expert);
     }
@@ -6578,6 +6901,7 @@ static void macro_moe_worker(int tid, int nt, void *vctx) {
         if (!ep) {
             /* Stream this expert ONCE from UFS 4.0 in ascending LBA order!
              * If warming an empty Tier-2 Host-RAM slot (4KB-aligned), O_DIRECT reads STRAIGHT into it (0 memcpy!). */
+            double tpr0 = g_pf_prof ? now_s() : 0.0;
             int key = w->layer * Q4_N_EXPERTS + ue->exp_id;
             off_t off = (off_t)key * (off_t)Q4_EXPERT_STRIDE;
             int ws = ue->warm_slot;
@@ -6603,6 +6927,7 @@ static void macro_moe_worker(int tid, int nt, void *vctx) {
             if (ws >= 0 && !direct_t2) {
                 memcpy(ec->slots[ws].host, rd_buf, Q4_EXPERT_STRIDE);
             }
+            if (g_pf_prof) atomic_fetch_add_explicit(&g_pfp.moe_pread_us, (uint64_t)((now_s() - tpr0) * 1e6), memory_order_relaxed);
             ep = rd_buf;
         }
 
@@ -6621,7 +6946,9 @@ static void macro_moe_worker(int tid, int nt, void *vctx) {
             if (nt_e > Q4_MAX_BATCH) nt_e = Q4_MAX_BATCH;
             for (int k = 0; k < nt_e; k++) {
                 int bi = ue->tok_idx[t0 + k];
+#if !defined(Q4_HAS_ARM_DOT)
                 memcpy(x_sub + (size_t)k * Q4_D, w->x_all + (size_t)bi * Q4_D, Q4_D * sizeof(float));
+#endif
                 xq_sub[k] = w->xqs[bi];
             }
             xpack_t pk_in; memset(&pk_in, 0, sizeof(pk_in));
@@ -6715,6 +7042,7 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
     for (int i = 0; i < Q4_N_EXPERTS; i++) exp_to_u[i] = -1;
     int n_exps = 0;
 
+    double tm_r0 = g_pf_prof ? now_s() : 0.0;
     /* 1. Route all M tokens in micro-batches of 32 */
     float logits_mb[Q4_MAX_BATCH * Q4_N_EXPERTS];
     for (int b0 = 0; b0 < M; b0 += Q4_MAX_BATCH) {
@@ -6870,6 +7198,8 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
         }
     }
 
+    double tm_d0 = g_pf_prof ? now_s() : 0.0;
+    if (g_pf_prof) g_pfp.moe_router_s += tm_d0 - tm_r0;
     /* 2. Quantize all M activations ONCE, deinterleave layer-once qx_table into rpcmem (4.5 MiB),
      *    then run Dual-Chip Work-Stealing Ping-Pong Macro-MoE with 0-y_tls slab locks! */
     xq_cpu_t *xqs = (xq_cpu_t *)malloc((size_t)M * sizeof(xq_cpu_t));
@@ -6946,8 +7276,38 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
         ctx.fixed_split = ordered != NULL;
         ctx.cpu_end = n_cpu_jobs;
         if (ctx.fixed_split && ec->miss_buf && ec->miss_va && ec->direct_bounce[0]) {
-            ctx.cpu_end -= (n_cpu_jobs + 2) / 5;
+            if (g_pf_moe_npu_pct > 0) {
+                int64_t t1_toks = 0, cold_toks = 0;
+                for (int i = 0; i < n_t1_jobs; i++) t1_toks += exps[t1_jobs[i]].n_toks;
+                for (int i = 0; i < n_cpu_jobs; i++) cold_toks += exps[cpu_jobs[i]].n_toks;
+                int64_t target_npu = ((t1_toks + cold_toks) * g_pf_moe_npu_pct) / 100;
+                int64_t cur_npu = t1_toks;
+                if (cur_npu < target_npu) {
+                    while (ctx.cpu_end > 0 && cur_npu < target_npu) {
+                        ctx.cpu_end--;
+                        cur_npu += exps[cpu_jobs[ctx.cpu_end]].n_toks;
+                    }
+                } else if (cur_npu > target_npu) {
+                    /* Warm Chunk 2+ / --prewarm: shed lightest Tier-1 experts to CPU (0-I/O RAM reads!) */
+                    while (n_t1_jobs > 1 && cur_npu - exps[t1_jobs[n_t1_jobs - 1]].n_toks >= target_npu) {
+                        int u = t1_jobs[--n_t1_jobs];
+                        cur_npu -= exps[u].n_toks;
+                        cpu_jobs[n_cpu_jobs++] = u;
+                        ctx.cpu_end++;
+                    }
+                    ctx.n_t1_jobs = n_t1_jobs;
+                    ctx.n_cpu_jobs = n_cpu_jobs;
+                    atomic_store(&ctx.t1_ht, (uint64_t)(uint32_t)n_t1_jobs << 32);
+                }
+            } else {
+                ctx.cpu_end -= (n_cpu_jobs + 2) / 5;
+            }
             atomic_store(&ctx.cpu_ht, (uint64_t)ctx.cpu_end << 32);
+        }
+        if (g_pf_prof) {
+            for (int i = 0; i < ctx.cpu_end; i++) g_pfp.moe_cpu_toks += (uint64_t)exps[cpu_jobs[i]].n_toks;
+            for (int i = ctx.cpu_end; i < n_cpu_jobs; i++) g_pfp.moe_npu_toks += (uint64_t)exps[cpu_jobs[i]].n_toks;
+            for (int i = 0; i < n_t1_jobs; i++) g_pfp.moe_npu_toks += (uint64_t)exps[t1_jobs[i]].n_toks;
         }
         if (pthread_create(&npu_th, NULL, npu_macro_moe_thread, &ctx) == 0) {
             npu_started = 1;
@@ -6957,10 +7317,16 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
         }
     }
 #endif
+    double tm_m0 = g_pf_prof ? now_s() : 0.0;
+    if (g_pf_prof) g_pfp.moe_deint_s += tm_m0 - tm_d0;
     cpu_pool_run(&m->pool, macro_moe_worker, &ctx);
+    double tm_c1 = g_pf_prof ? now_s() : 0.0;
+    if (g_pf_prof) g_pfp.moe_cpu_s += tm_c1 - tm_m0;
 #ifdef Q4_HAS_HEXAGON_NPU
     if (npu_started) pthread_join(npu_th, NULL);
 #endif
+    double tm_n1 = g_pf_prof ? now_s() : 0.0;
+    if (g_pf_prof) { g_pfp.moe_npu_s += tm_n1 - tm_c1; g_pfp.moe_routed_s += tm_n1 - tm_m0; }
     if (ordered) {
         macro_reduce_ctx_t rc = { ordered, out_all, M * Q4_D, g_moe_active_k };
         if (m->pool.nt > 1 && M >= 32) cpu_pool_run(&m->pool, macro_ordered_reduce_worker, &rc);
@@ -6970,6 +7336,8 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
             free(g_macro_ranks);   g_macro_ranks   = NULL; g_macro_ranks_cap   = 0;
         }
     }
+    double tm_s0 = g_pf_prof ? now_s() : 0.0;
+    if (g_pf_prof) g_pfp.moe_reduce_s += tm_s0 - tm_n1;
     for (int u = 0; u < n_exps; u++) { free(exps[u].tok_idx); free(exps[u].tok_w); }
 
     /* 3. Shared expert in micro-batches of Q4_PREFILL_DENSE_B (128) */
@@ -6990,7 +7358,7 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
         if (sh_fused_macro && B >= 16) {
             /* F4-1b: Single-call zero-DMA fused VTCM Q4_OP_MOE_Q4_MACRO for sh_exp (reuses layer-once qx_va!)
              * Hexagon runs gate+up+silu+down(64) || 8 Oryon cores run sh_exp_gate(128) + sh_exp(64) + scatter! */
-            int n_npu = (B * 55) / 100;
+            int n_npu = (B * g_pf_sh_pct) / 100;
             if (n_npu > Q4_GEMM_L_MAX_B) n_npu = Q4_GEMM_L_MAX_B;
             int n_cpu = B - n_npu;
             uint16_t *sh_idx = (uint16_t *)(m->npu.io_buf + 1048576u);
@@ -7012,6 +7380,7 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
                 ctx.qx_flushed = 1;
             }
             npu_dq_submit(&m->npu, &cmd, txb, n_txb);
+            double ts_c0 = g_pf_prof ? now_s() : 0.0;
 
             qmat_gemm_cpu_preq(&m->pool, &lw->sh_exp_gate, xb, xqs + b0, B, g_raw);
             if (n_cpu > 0) {
@@ -7044,9 +7413,22 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
             }
             double tw0 = now_s();
             q4_npu_resp_t r = npu_dq_wait(&m->npu);
+            double tw1 = now_s();
+#ifdef Q4_EXPERIMENTAL_HMX
+            if (q4_hmx_batch((uint32_t)n_npu)) {
+                g_hmx_dsp_us += r.dsp_us;
+                if (!m->npu.hmx_mode || r.reserved) {
+                    ++g_hmx_calls;
+                    g_hmx_values += (uint64_t)n_npu * (2u * Q4_MOE_INTER + Q4_D);
+                    g_hmx_bad += (uint32_t)r.status;
+                    g_hmx_us += r.reserved;
+                } else ++g_hmx_fallback;
+            }
+#endif
             g_npu_gl_calls++;
             g_npu_gl_dsp_s  += (double)r.dsp_us * 1e-6;
-            g_npu_gl_wait_s += now_s() - tw0;
+            g_npu_gl_wait_s += tw1 - tw0;
+            pf_stat_add(&g_pfp.sh_exp, tw0 - ts_c0, tw1 - tw0, (double)r.dsp_us * 1e-6);
             const float *y_npu = (const float *)m->npu.io_buf;
             for (int b = 0; b < n_npu; b++) {
                 float g_sh = sigmoid_f(g_raw[b]);
@@ -7111,6 +7493,7 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
 #endif
         }
     }
+    if (g_pf_prof) g_pfp.moe_shexp_s += now_s() - tm_s0;
     free(xqs); free(sg); free(su); free(y_sh);
 }
 
@@ -7243,6 +7626,12 @@ static void q4_prefill_chunked_vis_multi_ex(q4_model_t *m, const int32_t *ids, i
             for (int s = 0; s < Q4_C; s++) memcpy(H_all + (size_t)b * Q4_CD + s * Q4_D, e, Q4_D * sizeof(float));
         }
 
+#ifdef Q4_EXPERIMENTAL_HMX
+        q4_pf_env_init(m->npu.hmx_mode != 0);
+#else
+        q4_pf_env_init(0);
+#endif
+        if (g_pf_prof) memset(&g_pfp, 0, sizeof(g_pfp));
         double t_ple = 0, t_hc = 0, t_la = 0, t_fa = 0, t_moe = 0, t_res = 0;
         double lap0 = m->p_la_proj_s, las0 = m->p_la_state_s, fap0 = m->p_fa_proj_s, faa0 = m->p_fa_attn_s;
 #ifdef Q4_HAS_HEXAGON_NPU
@@ -7326,6 +7715,21 @@ static void q4_prefill_chunked_vis_multi_ex(q4_model_t *m, const int32_t *ids, i
                 , g_adapt_hc_inj.pct, g_adapt_hc_no.pct, g_adapt_la_qkv.pct, g_adapt_faq_c1.pct
 #endif
                 );
+        if (g_pf_prof) {
+            fprintf(stderr, "  [PF SPLIT] hc_inj(c=%.2f,d=%.2f,w=%.2f) hc_no(c=%.2f,d=%.2f,w=%.2f) la_qkv(c=%.2f,d=%.2f,w=%.2f) gemm(c=%.2f,d=%.2f,w=%.2f) faq_w1(c=%.2f,d=%.2f,w=%.2f) sh(c=%.2f,d=%.2f,w=%.2f)\n",
+                    g_pfp.hc_inj.cpu_s, g_pfp.hc_inj.dsp_s, g_pfp.hc_inj.wait_s,
+                    g_pfp.hc_no.cpu_s,  g_pfp.hc_no.dsp_s,  g_pfp.hc_no.wait_s,
+                    g_pfp.la_qkv.cpu_s, g_pfp.la_qkv.dsp_s, g_pfp.la_qkv.wait_s,
+                    g_pfp.gemm.cpu_s,   g_pfp.gemm.dsp_s,   g_pfp.gemm.wait_s,
+                    g_pfp.faq_w1.cpu_s, g_pfp.faq_w1.dsp_s, g_pfp.faq_w1.wait_s,
+                    g_pfp.sh_exp.cpu_s, g_pfp.sh_exp.dsp_s, g_pfp.sh_exp.wait_s);
+            fprintf(stderr, "  [PF MOE  ] router=%.2fs deint=%.2fs routed=%.2fs(cpu_done=%.2fs,npu_tail=%.2fs,cpu_pread=%.2fs/4T) reduce=%.2fs shexp=%.2fs | toks: cpu=%llu npu=%llu\n",
+                    g_pfp.moe_router_s, g_pfp.moe_deint_s, g_pfp.moe_routed_s,
+                    g_pfp.moe_cpu_s, g_pfp.moe_npu_s,
+                    (double)atomic_load_explicit(&g_pfp.moe_pread_us, memory_order_relaxed) * 1e-6 / 4.0,
+                    g_pfp.moe_reduce_s, g_pfp.moe_shexp_s,
+                    (unsigned long long)g_pfp.moe_cpu_toks, (unsigned long long)g_pfp.moe_npu_toks);
+        }
 
 #if defined(Q4_LINUX_NPU)
         /* Optional A/B diagnostic. Reading H_all adds time to prefill. */

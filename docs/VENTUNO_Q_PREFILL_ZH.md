@@ -171,3 +171,39 @@ Fast k=4 + Eq.4，2,048 token，加入批量门槛后重新构建并复测。两
 cd ~/ventuno-q-qwen4/experiments/hmx.kmqcjO/gated
 bash bench_v75_prefill.sh . ~/ventuno-q-qwen4/models/qwen4-packed repeat-2k 2048 4 hmx
 ```
+
+---
+
+## 第二阶段优化：v75 负载再平衡、4-Head `FA_SDOT` 与通用纯 HVX 打包 HMX（36.25 → 51.75 tok/s）
+
+在首版 HMX 探针与基线剖面的基础上，按「先 1、2，后 3」顺序在实体 VENTUNO Q 上完成了三项端到端预填充突破，并已默认集成到标准 `build_ventuno_v75.sh` 构建中（默认开启 HMX，可用 `Q4_PREFILL_HMX=off` 切回纯 HVX 或 `Q4_PREFILL_HMX=check` 逐位核对）：
+
+### 方向 1：v75 异构分担比再平衡 + 暖块 Tier-1 溢出修复
+- 原代码沿用 Snapdragon 8 Elite（Oryon + 6×HVX v79）的固定比例（`hc_inj=50%`、`faq_c1=32`、`sh=55%`，以及按专家数 20% 切分的 MoE 导致 **78.4% 的路由 token 被堆给 NPU**，产生 `6.49 s` 的 NPU 尾延迟）。
+- 针对 VENTUNO Q（`4×A78C SDOT + 4×HVX v75`）重新标定为确定性均衡值（HVX 模式：`hc=42%、faq_c1=0、sh=46%、moe_npu_pct=53%`；同时移除 `macro_moe_worker` 在 `Q4_HAS_ARM_DOT` 下的冗余 `x_sub` `memcpy`）。
+- 在 4K Needle 实测中发现并修复了暖块（Chunk 2+ / `--prewarm`）隐藏瓶颈：当 Tier-1 已缓存超过目标比例的专家时（原占 89% token，CPU 空等 9.64 s），将最小批量的 Tier-1 专家直接划给 CPU 做零 I/O 内存读取，使 Chunk 2 `routed` 从 `12.02 s` 降至 **`5.51 s`**。
+
+### 方向 2：Cortex-A78C 4-Head × 2-Key `DOTPROD` FlashAttention（`fa_attn` 6.50 → 4.38 s）
+- 在 [`src/qwen4_batch.h`](../src/qwen4_batch.h) 中新增 `fa_g64_pack_q_sdot4` 与 `fa_g64_accum_pair_tile_sdot`（`#elif defined(__ARM_FEATURE_DOTPROD)`，同时覆盖稠密 `<2K` 与稀疏 QSA `2K–128K` 路径）：
+  - 利用 `vtrn1/2q_u32 + vtrn1/2q_u64` 将每查询 8 头打包为 2 组 4-head 交织向量，配合 8 个独立 `vdotq_laneq_s32` 累加器打满 A78C 双 ASIMD 流水线，彻底消除每个 key 对的 256 次 `vaddvq_s32` 水平归约；
+  - 复用现有纯 NEON `fa_g64_update_8heads_pair_vexp` 与融合双 key `V` 累加，将 Q 读取量与 `acc[32 KB]` 访存量双双减半。
+- 端到端效果：`fa_attn` 从 `6.50 s` 降至 **`4.38–4.45 s`（提速 1.48×）**，2K `k=4+Eq.4` 率先突破 **41.14 tok/s**。
+
+### 方向 3：纯 HVX 无查表 `hmx_pack_x` + 全形状广义 HMX + 流水线隐藏（51.75 tok/s）
+- **关键微基准发现**：扩展 HMX 至全形状后，实测发现原版纯标量逐字节查表的 `hmx_pack_x` 在 `K=2048, B=64` 上独占 **`4.82 ms`**（超过旧版 HMX 总耗时 `8.73 ms` 的一半！）。
+- **纯 HVX-128B 平衡 7 进制打包**：利用精确定点近似 `q = round(x * 4681 / 32768)`（256 个 `int8` 全域零误差）+ 5 级 `vshuff(-4 / -64)` 向量转置与 VTCM 零栈暂存，将 `hmx_pack_x` 压至 `~0.15 ms`（提速 ~30×）：
+  - `2048×8192`（`la_qkv` / `fa_q`, `B=64`）：HVX `14.01 ms` → 旧 HMX `8.73 ms` → **新 HMX `4.29 ms`（3.27× vs HVX，~250 GMAC/s）**
+  - `2048×4096`（`la_z`, `B=64`）：HVX `6.58 ms` → **新 HMX `2.29 ms`（2.87×）**
+  - `4096×2048`（`la_out` / `fa_o`, `B=64`）：HVX `5.37 ms` → **新 HMX `3.27 ms`（1.64×）**
+  - `Q4_OP_MOE_Q4_MACRO`（`gate+up` 共享一次 X 打包 + `down 512→2048`, `B=64`）：HVX `~2.65 ms` → **新 HMX `~1.30 ms`（~2.0×）**
+  - 批量门槛随之放宽至 **`B >= 20`**（`B=20..32` 单块与 `B=33..64` 双块全段大幅领先 HVX）。
+- **双/三波异构流水线**：HMX 提速后 DSP 反向空等 CPU，新增 `fa_q` 双波隐藏（`fa_q[0..63]` + `fa_q[64..127]` 全程藏在 CPU `fa_k+fa_v+qsa_qk` 背后，`w=0.00s`）与 `la_qkv + la_z(32)` 三波流水（CPU `4.75 s` vs DSP `4.75 s` 精确平衡），并给 Tier-1 `rpcmem` 补上 `256→128→64→32 MiB` 尾部折半回收，使默认 HMX 下可用 Tier-1 槽数达到 **`1,226` 槽（`2,069 MB`）**。
+
+### 实体 VENTUNO Q 端到端阶段对比（Dual-BF16，4 线程，`T1=1,226` / `T2=4,096 MB`）
+
+| 阶段 | 2K Fast (`k=4 + Eq.4`) | 2K Stock (`k=8`) | 4K Needle (`849271.`) | 逐位核对 |
+| --- | ---: | ---: | ---: | --- |
+| 基线 (`bdbb049`, SDOT + HVX) | `56.49 s` (`36.25 tok/s`) | `67.26 s` (`30.45 tok/s`) | `~125 s` (`~32.8 tok/s`) | — |
+| + 方向 1（分担比再平衡） | `52.02 s` (`39.37 tok/s`) | `59.97 s` (`34.15 tok/s`) | — | — |
+| + 方向 2（4-Head `FA_SDOT`） | `49.78 s` (`41.14 tok/s`) | `57.87 s` (`35.39 tok/s`) | `108.45 s` (`37.77 tok/s`) | 精确召回 `849271.` |
+| **+ 方向 3（广义纯 HVX HMX + 三波/双波 + 暖块溢出修复，默认开启）** | **`39.58 s` (`51.75 tok/s`, `+42.8%`)** | **`45.22 s` (`45.29 tok/s`, `+48.7%`)** | **`83.25 s` (`49.20 tok/s`)** | **`6,664` 次调用 / `16.36 亿` FP32 零位差 (`b6be7772f99e4f60`)，`test_v75_verify` `failures=0`** |
