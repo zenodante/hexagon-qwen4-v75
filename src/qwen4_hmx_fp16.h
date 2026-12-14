@@ -1438,7 +1438,7 @@ static int hmx_f16_hc_collapse_cmd(q4_npu_resp_t *resp) {
 /* Direct FP16 HMX Macro-MoE (B=1..128): gate+up (shared X-pack) + HVX SwiGLU + down! */
 static void hmx_f16_moe_silu(int tid) {
     hmx_f16_scratch_t *sc = hmx_f16_sc();
-    const int B = (int)g_cur_moe_macro.batch;
+    const int B = g_hmx_f16_job.B;
     for (int b = tid; b < B; b += N_HVX_THREADS) {
         HVX_Vector *vg = (HVX_Vector *)sc->moe_g[b];
         const HVX_Vector *vu = (const HVX_Vector *)sc->moe_u[b];
@@ -1479,7 +1479,6 @@ static void hmx_f16_moe_macro(const q4_cmd_moe_macro_t *cmd) {
 
     /* 3. down (512->2048 Q4, FP32 VTCM input) -> Y[B][2048] */
     hmx_f16_run_mat_ex(sc->moe_g[0], 0, wd, sd, bd, Y, Q4_MOE_INTER, Q4_D, (int)B, 4, 64, 0, 0, use_dma, 1);
-
 }
 
 static int hmx_f16_moe_macro_cmd(q4_npu_resp_t *resp) {

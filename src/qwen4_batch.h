@@ -8670,7 +8670,10 @@ static void *npu_macro_moe_thread(void *arg) {
     }
 
 #ifdef Q4_EXPERIMENTAL_HMX
-    const int use_list = g_pf_moe_list && use_f16 && use_qx && w->fixed_split && (use_prefetch || w->cpu_end == w->n_cpu_jobs);
+    /* Use individual submissions after the initial chunk. The board rebooted
+     * with lists enabled during the second chunk of the 4K regression. */
+    const int use_list = g_pf_moe_list && use_f16 && use_qx && w->fixed_split &&
+                         w->m->state.pos == 0 && (use_prefetch || w->cpu_end == w->n_cpu_jobs);
     npu_mm_list_t lists[2] = {0};
     int list_slot = 0;
     if (use_list) {

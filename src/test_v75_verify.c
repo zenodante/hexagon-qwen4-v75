@@ -838,8 +838,8 @@ int main(void) {
                 for (int si = 0; si < 8; si++) memcpy(got_sample + (size_t)si * 2048u, y_got + (size_t)sample_b[si] * 2048u, 2048u * 4u);
                 check_rel("HMX-FP16 Macro-MoE B=128", ref_y, got_sample, 8 * 2048, 1.5f);
 
-                // Compare packed list output with the single-expert command at tile boundaries.
-                const uint32_t batches[] = {8, 31, 33, 128};
+                // End the individual submissions with B=8 to catch stale batch sizes in the list.
+                const uint32_t batches[] = {128, 31, 33, 8};
                 const uint32_t list_idx_off = 4u * 1024u * 1024u;
                 float *expected = malloc(200u * 2048u * sizeof(float));
                 if (!expected) exit(1);
@@ -865,7 +865,7 @@ int main(void) {
                 resp = dq_call(q, &list, io_fd, list_idx_off, Q4_MOE_LIST_MAX * Q4_MOE_LIST_INDEX_STRIDE);
                 int match = !resp.status && resp.reserved &&
                             !memcmp(expected, io_buf, total * 2048u * sizeof(float));
-                printf("  [%s] HMX-FP16 Macro-MoE list B=8/31/33/128 vs. individual submissions\n",
+                printf("  [%s] HMX-FP16 Macro-MoE list B=128/31/33/8 vs. individual submissions\n",
                        match ? "PASS" : "FAIL");
                 if (!match) g_failures++;
 

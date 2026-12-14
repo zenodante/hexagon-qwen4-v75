@@ -232,18 +232,20 @@ bash bench_v75_prefill.sh . ~/ventuno-q-qwen4/models/qwen4-packed repeat-2k 2048
 
 ## Direct FP16 HMX 预填充
 
-Linux v75 构建可用 `Q4_PREFILL_HMX=fp16` 启用。Q4、Q8 和 BF16 投影共用单平面 FP16 HMX 内核，按 token 缩放激活，并在一个提交中处理最多 128 个 token。Macro-MoE 可合批提交最多四个专家切片。DeltaNet 的两个 64-token WY 块共用 VTCM 中的状态，离开 DSP 路径前将状态写回。密集 FlashAttention 在连续的前 2,048 个 token 内使用 HMX 和 HVX，后续稀疏 QSA 使用现有 CPU 选择和注意力内核。FP16 舍入可能改变 logits 和专家路由。默认的 `Q4_PREFILL_HMX=on` 使用原有逐位校验路径。
+Linux v75 构建可用 `Q4_PREFILL_HMX=fp16` 启用。Q4、Q8 和 BF16 投影共用单平面 FP16 HMX 内核，按 token 缩放激活，并在一个提交中处理最多 128 个 token。Macro-MoE 在首个预填块可合批提交最多四个专家切片，后续块使用单切片提交。DeltaNet 的两个 64-token WY 块共用 VTCM 中的状态，离开 DSP 路径前将状态写回。密集 FlashAttention 在连续的前 2,048 个 token 内使用 HMX 和 HVX，后续稀疏 QSA 使用现有 CPU 选择和注意力内核。FP16 舍入可能改变 logits 和专家路由。默认的 `Q4_PREFILL_HMX=on` 使用原有整数重建 HMX 路径。
 
-板端使用 Q4 dense、BF16 embedding 和 Engram、四个 A78C 计算线程、`--cache-mb 1792 --t2-mb 4096 --router-bias 0 --mtp 0`。下表的 2K 速度取自每轮新进程，关闭诊断的合批候选构建。
+板端使用 Q4 dense、BF16 embedding 和 Engram、四个 A78C 计算线程、`--cache-mb 1792 --t2-mb 4096 --router-bias 0 --mtp 0`。下表的 2K 速度取自最终构建，每轮启动新进程，关闭诊断。
 
 | 工作负载 | 两轮预填时间 | 两轮速度 |
 | --- | ---: | ---: |
-| Fast，`k=4 + Eq.4` | 12.26 / 12.23 s | 167.03 / 167.50 tok/s |
-| Stock，`k=8` | 14.23 / 14.27 s | 143.91 / 143.47 tok/s |
+| Fast，`k=4 + Eq.4` | 12.30 / 12.25 s | 166.45 / 167.14 tok/s |
+| Stock，`k=8` | 14.17 / 14.14 s | 144.49 / 144.83 tok/s |
 
-Fast 剖面中 FlashAttention 阶段为 0.57 s，DeltaNet 状态更新为 1.40 s，MoE 为 3.92 s。DSP 处理 296,714 个 routed 专家 token，占 90.55%。内核检查包括 Q4/Q8/BF16 投影、HC、MoE 合批、DeltaNet 输出和状态、带因果掩码的 FlashAttention，板端结果为 `failures=0`。137-token 测试覆盖 128-token DSP 批次接 9-token CPU 尾批，两轮隐藏状态哈希和生成 token ID 相同。
+Fast 的 FlashAttention 阶段为 0.57 s，DeltaNet 状态更新为 1.39–1.40 s，MoE 为 3.88–3.90 s。DSP 处理 296,714 个 routed 专家 token，占 90.55%。内核检查包括 Q4/Q8/BF16 投影、HC、MoE 合批、DeltaNet 输出和状态、带因果掩码的 FlashAttention，板端结果为 `failures=0`。137-token 测试覆盖 128-token DSP 批次接 9-token CPU 尾批，合批与单切片提交的隐藏向量、DeltaNet 状态哈希和生成 token ID 均相同。
 
-`Q4_PF_HC_NPU` 控制 128-token 批次中由 DSP 处理的 HC token 数。交接构建上，104 和 112 的 Fast 2K 中位时间分别为 12.17 s 和 12.19 s，128 实测 12.77 s。默认值为 104。`Q4_PF_MOE_LIST=0` 可用于对照单切片提交。`Q4_PF_HMX_DMA=1` 对可容纳在双缓冲中的权重 tile 启用 User DMA。
+`Q4_PF_HC_NPU` 控制 128-token 批次中由 DSP 处理的 HC token 数。交接构建上，104 和 112 的 Fast 2K 中位时间分别为 12.17 s 和 12.19 s，128 实测 12.77 s。默认值为 104。`Q4_PF_MOE_LIST=0` 可用于对照单切片提交。`Q4_PF_HMX_DMA=1` 对可容纳在双缓冲中的权重 tile 启用 User DMA。 同配置 2K Fast 对照中，L2 取权重为 12.42 s，User DMA 为 12.44 s，隐藏向量、DeltaNet 状态哈希和生成结果一致。默认使用 L2 取权重。
+
+4K Needle 使用 `--needle-bench 4096 --needle-pos 2048`。原主线用时 72.22 s（56.72 tok/s），本构建用时 33.23 s（123.27 tok/s）。两者都召回 `849271.`，八个生成 token 的 ID 相同。启用后续块合批时板端曾重启，关闭后通过这项回归。2K 默认 HMX 对照的隐藏状态哈希均为 `cf3add0ae8c77dc7`，首 token、logit 和生成 ID 一致。 服务端在 3,510-token 请求中取消预填后提交了已完成的 2,048-token 宏批，生成 0 个 token。后续请求继续生成 8 个 token，清空会话后也可正常生成。
 
 ### 板载 NVMe 直读
 
