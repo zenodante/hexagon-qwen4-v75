@@ -6108,6 +6108,12 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
         sel_blocks_all = (int32_t *)malloc((size_t)B * Q4_QSA_TOPK * sizeof(int32_t));
         qsa_batch_sel_ctx_t sc = { &m->state, lw, fi, base_pos, B, pos3d, qsa_qk_all, sel_blocks_all };
         qsa_batch_sel_run(&m->pool, &sc);
+        if (m->state.mflash.enabled) {
+            q4_mflash_prefetch_qsa_blocks_ex(&m->state.mflash, m->state.fa_pages, fi,
+                                             sel_blocks_all, B * Q4_QSA_TOPK, base_pos + B, m->state.kvlog_epoch,
+                                             q4_mflash_cpu_pool_run, &m->pool);
+            m->state.kvswap_n_evicted = m->state.mflash.n_evicted;
+        }
     }
 
     float *o_in_all = ds ? ds->o_in : (float *)malloc((size_t)B * Q4_FA_HQ * Q4_FA_HD * sizeof(float));
@@ -6204,6 +6210,7 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
         fa_batch_ctx_t fc = { &m->state, fi, base_pos, B, q_all, gate_all, sel_blocks_all, o_in_all };
         cpu_pool_run(&m->pool, fa_batch_worker, &fc);
     }
+    if (m->state.mflash.enabled) q4_mflash_unpin_all(&m->state.mflash);
     double tf2 = now_s();
     m->p_fa_attn_s += tf2 - tf1;
     if (skip_out_proj && ds) {

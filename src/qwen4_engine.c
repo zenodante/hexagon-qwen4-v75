@@ -2331,6 +2331,8 @@ typedef struct {
 _Static_assert(sizeof(kv_page_t) == 20480, "kv_page_t must be exact 20 KiB on ARM64");
 #endif
 
+#include "qwen4_mflash_kv.h"
+
 typedef struct {
     int64_t ple_prev1, ple_prev2;
     float *ple_conv_state;
@@ -2354,6 +2356,8 @@ typedef struct {
     int      kvswap_fd;
     int      kvswap_n_evicted;
     uint64_t kv_swapped[Q4_FA_NUM][(Q4_KV_MAX_PAGES + 63) / 64];
+    /* QSA + MFlashKV-Edge Exact-LRU 4 KiB-aligned KV Block Pool */
+    q4_mflash_pool_t mflash;
 } q4_state_t;
 
 static inline uint64_t q4_new_kvlog_epoch(void) {
@@ -2382,6 +2386,12 @@ static void q4_qsa_ensure_cap(q4_state_t *st, int need_blocks) {
     st->qsa_bk_cap = new_cap;
 }
 
+#if defined(Q4_LINUX_NPU)
+static int g_kv_pool_mb = 160; /* QSA + MFlashKV-Edge Exact-LRU 4 KiB pool (160 MiB -> frees ~640 MiB @ 128K!) */
+#else
+static int g_kv_pool_mb = 0;
+#endif
+
 static void q4_state_init(q4_state_t *st, const layer_weights_t *layers, int max_seq) {
     memset(st, 0, sizeof(*st));
     st->kvswap_fd = -1;
@@ -2404,10 +2414,12 @@ static void q4_state_init(q4_state_t *st, const layer_weights_t *layers, int max
 }
 
 static inline int q4_kv_is_swapped(const q4_state_t *st, int fi, int pg) {
+    if (st->mflash.enabled) return q4_mflash_is_on_disk(&st->mflash, fi, pg);
     return (st->kvswap_fd >= 0 && ((st->kv_swapped[fi][pg >> 6] >> (pg & 63)) & 1ULL) != 0ULL);
 }
 
 static inline int q4_kv_pread_page(const q4_state_t *st, int fi, int pg, kv_page_t *dst) {
+    if (st->mflash.enabled) return q4_mflash_io_pread(&st->mflash, fi, pg, dst);
     off_t off = (off_t)((size_t)fi * Q4_KV_MAX_PAGES + (size_t)pg) * (off_t)sizeof(kv_page_t);
     uint8_t *p = (uint8_t *)dst;
     size_t got = 0;
@@ -2429,6 +2441,11 @@ static inline const kv_page_t *q4_kv_get_page(const q4_state_t *st, int fi, int 
 }
 
 static inline kv_page_t *q4_kv_ensure_page(q4_state_t *st, int fi, int page_idx) {
+    if (st->mflash.enabled) {
+        kv_page_t *p = q4_mflash_ensure_write(&st->mflash, st->fa_pages, fi, page_idx, st->pos, st->kvlog_epoch);
+        st->kvswap_n_evicted = st->mflash.n_evicted;
+        return p;
+    }
     if (!st->fa_pages[fi][page_idx]) {
         st->fa_pages[fi][page_idx] = (kv_page_t *)calloc(1, sizeof(kv_page_t));
         if (st->fa_pages[fi][page_idx] && q4_kv_is_swapped(st, fi, page_idx)) {
@@ -2444,6 +2461,7 @@ static inline kv_page_t *q4_kv_ensure_page(q4_state_t *st, int fi, int page_idx)
 /* F3-4: Evict up to max_page_idxs cold KV page indices (1..cur_pg-17; keeps sink pg 0 + recent 512 toks in RAM!)
  * into an immediately-unlinked temp file (0 orphaned files on crash/LMK!). Returns total pages evicted across layers. */
 static int q4_kv_evict_cold_pages(q4_state_t *st, const char *swap_dir, int max_page_idxs) {
+    if (st->mflash.enabled) return 0; /* MFlashKV-Edge caps KV RAM automatically with Exact-LRU */
     int cur_pg = (st->pos > 0) ? ((st->pos - 1) / Q4_KV_PAGE_TOKENS) : 0;
     int last_evict = cur_pg - 16; /* keep page 0 (sink) + 16 recent pages (512 tokens) hot in RAM */
     if (last_evict < 1 || max_page_idxs <= 0) return 0;
@@ -2498,13 +2516,19 @@ static int q4_kv_evict_cold_pages(q4_state_t *st, const char *swap_dir, int max_
 }
 
 static void q4_state_free_pages(q4_state_t *st) {
-    for (int f = 0; f < Q4_FA_NUM; f++) {
-        for (int p = 0; p < Q4_KV_MAX_PAGES; p++) {
-            if (st->fa_pages[f][p]) {
-                free(st->fa_pages[f][p]);
-                st->fa_pages[f][p] = NULL;
+    if (st->mflash.enabled) {
+        q4_mflash_reset(&st->mflash, st->fa_pages);
+    } else {
+        for (int f = 0; f < Q4_FA_NUM; f++) {
+            for (int p = 0; p < Q4_KV_MAX_PAGES; p++) {
+                if (st->fa_pages[f][p]) {
+                    free(st->fa_pages[f][p]);
+                    st->fa_pages[f][p] = NULL;
+                }
             }
         }
+    }
+    for (int f = 0; f < Q4_FA_NUM; f++) {
         free(st->qsa_bk_q[f]); st->qsa_bk_q[f] = NULL;
         free(st->qsa_bk_s[f]); st->qsa_bk_s[f] = NULL;
     }
@@ -2516,6 +2540,7 @@ static void q4_state_free_pages(q4_state_t *st) {
 
 static void q4_state_destroy(q4_state_t *st) {
     q4_state_free_pages(st);
+    q4_mflash_destroy(&st->mflash, st->fa_pages);
     free(st->ple_conv_state);
     st->ple_conv_state = NULL;
     for (int l = 0; l < Q4_LAYERS; l++) {
@@ -3098,6 +3123,13 @@ static int q4_model_load(q4_model_t *m, const char *dir, const char *dense_name,
     }
 
     q4_state_init(&m->state, m->layers, max_seq);
+    if (g_kv_pool_mb > 0) {
+        if (q4_mflash_init(&m->state.mflash, g_kv_pool_mb, m->kvswap_dir) == 0) {
+            fprintf(stderr, "[MFlashKV] Exact-LRU 4KiB block pool enabled: budget=%d MiB (%d x 20KiB pages, ~%d tok/layer hot)\n",
+                    g_kv_pool_mb, m->state.mflash.max_slots,
+                    (m->state.mflash.max_slots / Q4_FA_NUM) * Q4_KV_PAGE_TOKENS);
+        }
+    }
 #ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->experts.npu_backed && m->experts.miss_buf && m->experts.miss_va) {
         g_q4v_npu = &m->npu;
@@ -4205,6 +4237,10 @@ static void gemv_fa_kvqsa_slice(int tid, int nt, void *vctx) {
 }
 #endif
 
+static void q4_mflash_cpu_pool_run(void *ud, void (*fn)(int, int, void *), void *ctx) {
+    cpu_pool_run((cpu_pool_t *)ud, fn, ctx);
+}
+
 static void run_full_attn(q4_model_t *m, int l, const float *x, float *out) {
     const layer_weights_t *lw = &m->layers[l];
     double t0 = now_s();
@@ -4274,6 +4310,12 @@ static void run_full_attn(q4_model_t *m, int l, const float *x, float *out) {
         fc.sel_blocks = sel_blocks;
         seed_t0 = sel_blocks[0] * Q4_QSA_BLOCK;
         seed_tl = (fc.tail_start < seq_len) ? (seq_len - 1) : (sel_blocks[Q4_QSA_TOPK - 1] * Q4_QSA_BLOCK + Q4_QSA_BLOCK - 1);
+        if (m->state.mflash.enabled) {
+            q4_mflash_prefetch_qsa_blocks_ex(&m->state.mflash, m->state.fa_pages, fi,
+                                             sel_blocks, Q4_QSA_TOPK, seq_len, m->state.kvlog_epoch,
+                                             q4_mflash_cpu_pool_run, &m->pool);
+            m->state.kvswap_n_evicted = m->state.mflash.n_evicted;
+        }
     }
 
     const float scale = 1.0f / sqrtf((float)Q4_FA_HD);
@@ -4293,6 +4335,7 @@ static void run_full_attn(q4_model_t *m, int l, const float *x, float *out) {
     free(seed_scr0); free(seed_scrl);
     if (fc.seq_len < 16) fa_flash_worker(0, 1, &fc);
     else cpu_pool_run(&m->pool, fa_flash_worker, &fc);
+    if (m->state.mflash.enabled) q4_mflash_unpin_all(&m->state.mflash);
 
     /* Merge FlashDecoding splits + output sigmoid gate */
     float o_in[Q4_FA_HQ * Q4_FA_HD];
@@ -5126,6 +5169,10 @@ int main(int argc, char **argv) {
     float k3_m1 = -1.0f, k3_m3 = -1.0f;
     int mtp_thr_user = 0;
     int kvswap_test_pages = 0;
+    {
+        const char *ev_kvp = getenv("Q4_KV_POOL_MB");
+        if (ev_kvp) g_kv_pool_mb = atoi(ev_kvp);
+    }
     int verify_q6s = 0;
     const char *vision_name = "qwen4_vision.bin";
     const char *image_rgb_path = NULL;
@@ -5173,7 +5220,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--k3-margin") == 0 && i + 2 < argc) {
             k3_m1 = (float)atof(argv[++i]); k3_m3 = (float)atof(argv[++i]); mtp_thr_user = 1;
         }
-        else if (strcmp(argv[i], "--kvswap-test") == 0 && i + 1 < argc) kvswap_test_pages = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--kvswap-test") == 0 && i + 1 < argc) { kvswap_test_pages = atoi(argv[++i]); g_kv_pool_mb = 0; }
+        else if (strcmp(argv[i], "--kv-pool-mb") == 0 && i + 1 < argc) g_kv_pool_mb = atoi(argv[++i]);
         else if (strcmp(argv[i], "--npu-hc") == 0) npu_hc = 1;
         else if (strcmp(argv[i], "--cpu-hc") == 0) npu_hc = 0;
         else if (strcmp(argv[i], "--npu-gemm-out") == 0) npu_gemm_out = 1;
@@ -5540,6 +5588,16 @@ int main(int argc, char **argv) {
     int32_t next_tok = q4_model_argmax(&m, 0, logits, &best_v);
     fprintf(stderr, "Prefill %d tok in %.2fs (%.2f tok/s) | first_tok=%d (logit=%.4f)\n",
             n_ids, tp_dt, n_ids / tp_dt, next_tok, best_v);
+    if (m.state.mflash.enabled && (m.state.mflash.evicts_dirty > 0 || m.state.mflash.misses > 0)) {
+        fprintf(stderr, "  [MFlashKV prefill] %d/%d slots (%.1f/%d MiB) | evict=%lluD/%lluC | io=%.1fms (W=%.1fMB R=%.1fMB)\n",
+                m.state.mflash.used_slots, m.state.mflash.max_slots,
+                (double)m.state.mflash.alloc_slots * (double)sizeof(kv_page_t) / (1024.0 * 1024.0),
+                m.state.mflash.budget_mb,
+                (unsigned long long)m.state.mflash.evicts_dirty, (unsigned long long)m.state.mflash.evicts_clean,
+                m.state.mflash.io_s * 1000.0,
+                (double)m.state.mflash.bytes_written / (1024.0 * 1024.0),
+                (double)m.state.mflash.bytes_read / (1024.0 * 1024.0));
+    }
 
     if (df2.enabled && df2_sam.enabled) {
         q4_sam_push_batch(&df2_sam, ids, n_ids);
@@ -5565,6 +5623,10 @@ int main(int argc, char **argv) {
     fflush(stdout);
 
     m.experts.hits = m.experts.misses = 0;
+    m.state.mflash.hits = m.state.mflash.misses = 0;
+    m.state.mflash.evicts_dirty = m.state.mflash.evicts_clean = 0;
+    m.state.mflash.bytes_written = m.state.mflash.bytes_read = 0;
+    m.state.mflash.io_s = 0.0;
     m.experts.io_time_s = m.ple_io_s = m.moe_compute_s = m.dense_compute_s = m.lm_head_s = 0.0;
     m.p_hc_s = m.p_la_proj_s = m.p_la_state_s = m.p_fa_proj_s = m.p_fa_attn_s = 0.0;
     m.p_router_s = m.p_sh_exp_s = m.p_moe_npu_s = m.p_ple_comp_s = 0.0;
@@ -5688,6 +5750,19 @@ int main(int argc, char **argv) {
     fprintf(stderr, "  Expert cache : %llu hits / %llu misses (%.1f%% hit rate)\n",
             (unsigned long long)m.experts.hits, (unsigned long long)m.experts.misses,
             tot_exp ? (100.0 * m.experts.hits / tot_exp) : 0.0);
+    if (m.state.mflash.enabled && (m.state.mflash.hits > 0 || m.state.mflash.misses > 0 || m.state.mflash.evicts_dirty > 0)) {
+        uint64_t mf_tot = m.state.mflash.hits + m.state.mflash.misses;
+        fprintf(stderr, "  MFlashKV pool: %d/%d slots (%.1f/%d MiB) | hits=%llu misses=%llu (%.1f%%) | evict=%lluD/%lluC | io=%.1fms (W=%.1fMB R=%.1fMB)\n",
+                m.state.mflash.used_slots, m.state.mflash.max_slots,
+                (double)m.state.mflash.alloc_slots * (double)sizeof(kv_page_t) / (1024.0 * 1024.0),
+                m.state.mflash.budget_mb,
+                (unsigned long long)m.state.mflash.hits, (unsigned long long)m.state.mflash.misses,
+                mf_tot ? (100.0 * m.state.mflash.hits / mf_tot) : 100.0,
+                (unsigned long long)m.state.mflash.evicts_dirty, (unsigned long long)m.state.mflash.evicts_clean,
+                m.state.mflash.io_s * 1000.0,
+                (double)m.state.mflash.bytes_written / (1024.0 * 1024.0),
+                (double)m.state.mflash.bytes_read / (1024.0 * 1024.0));
+    }
     if (m.loop.loaded && m.loop.stat_tokens > 0) {
         double avg_t = (double)(m.loop.stat_p1 + 2 * m.loop.stat_p2 + 3 * m.loop.stat_p3) / (double)m.loop.stat_tokens;
         fprintf(stderr, "  Loop stats   : T_avg=%.2f | T1=%llu (%.1f%%) T2=%llu (%.1f%%) T3=%llu (%.1f%%) | sidecar=%.2f ms/tok\n",

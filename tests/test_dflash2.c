@@ -81,6 +81,8 @@ int main(int argc, char **argv) {
                out[d * df.hidden + 2], out[d * df.hidden + 3]);
     }
 
+    q4_df2_reset(&df);
+    if (df.ctx_len != 0) { fprintf(stderr, "FAIL: reset ctx_len=%d\n", df.ctx_len); return 1; }
     free(x); free(xq); free(taps); free(emb); free(out);
     q4_df2_free(&df);
     printf("ALL DFLASH2 UNIT TESTS PASS!\n");
