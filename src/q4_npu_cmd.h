@@ -29,6 +29,7 @@ enum q4_npu_op {
     Q4_OP_MOE_Q4_MACRO      = 14, /* F3-2/F4-1: Large-batch VTCM Fused Single-Expert MoE (B=1..64, Gate+Up+SwiGLU+Down!) */
     Q4_OP_HC_COLLAPSE_LARGE = 15, /* F4-2: Large-batch VTCM Fused mHC (B=1..64, down+silu+up+collapse, 0 mv_all DMA!) */
     Q4_OP_Q8_GEMM_LARGE     = 16, /* Large-batch VTCM Q8 g64 GEMM (B=1..64, K%128==0, K<=8192, e.g. Qwen4-VL ViT) */
+    Q4_OP_DMA_PROBE         = 17, /* Hexagon v75 User DMA correctness & bandwidth probe (DDR -> VTCM) */
     Q4_OP_STOP              = 99
 };
 
@@ -99,6 +100,7 @@ typedef struct {
     uint32_t x_off;      /* input Hn[B][8192] in g_io_base */
     uint32_t y_off;      /* output x_in[B][2048] + inj[B][4] at y_off + B*8192 in g_io_base */
     uint32_t batch;      /* 1 for Q4_OP_HC_COLLAPSE, 2..4 for Q4_OP_HC_COLLAPSE_BATCH */
+    uint32_t sh_exp_va;  /* optional: if !=0 on HC_COLLAPSE_BATCH, overlap sh_gate+sh_up after reply */
 } q4_cmd_hc_t;
 
 typedef struct {
@@ -152,6 +154,17 @@ typedef struct {
     uint32_t qx_va;      /* F4-1: 32-bit DSP VA of pre-quantized q4_moe_qx_t[M] table (0 = legacy FP32 x_off) */
 } q4_cmd_moe_macro_t;
 
+typedef struct {
+    uint32_t op;       /* Q4_OP_DMA_PROBE */
+    uint32_t seq;
+    uint32_t src_va;   /* 32-bit DSP VA of rpcmem DDR buffer */
+    uint32_t total_sz; /* bytes in src_va */
+    uint32_t tile_sz;  /* transfer size per descriptor */
+    uint32_t mode;     /* 0..8 probe mode */
+    uint32_t iters;    /* number of passes */
+    uint32_t y_off;    /* output offset in g_io_base for uint32_t results[8] */
+} q4_cmd_dma_probe_t;
+
 typedef union {
     struct { uint32_t op; uint32_t seq; } hdr;
     q4_cmd_gemv_t      gemv;
@@ -160,6 +173,7 @@ typedef union {
     q4_cmd_moe_batch_t moe_b;
     q4_cmd_out_hc_t    out_hc;
     q4_cmd_moe_macro_t moe_macro;
+    q4_cmd_dma_probe_t dma_probe;
     uint8_t            raw[128];
 } q4_npu_cmd_t;
 

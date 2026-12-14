@@ -6,13 +6,13 @@
 
 Full port details, hardware verification (`test_v75_verify`), and step-by-step reproduction guide: **[docs/VENTUNO_Q_V75.md](docs/VENTUNO_Q_V75.md)**
 
-[Faster decode on VENTUNO Q](docs/VENTUNO_Q_DECODE.md) compares the latency budgets for 15–20 tok/s and identifies where L2 prefetch, DSP user DMA, and HVX vector stores could help. These proposals await board validation.
+[Faster decode on VENTUNO Q](docs/VENTUNO_Q_DECODE.md) analyzes the 15–20 tok/s latency budget and documents the full single-variable board A/B validation that lifted 4-task Fast greedy decode from **`13.39` to `15.39 tok/s` (`+14.9%`, `17.17` JSON, `18.27` Turbo, `12.17` Stock `k=8`, `9.77 tok/s` at 16K context)**, plus standalone Hexagon v75 User DMA verification (`47.06 GB/s` DDR→VTCM).
 
 [中文优化路线图与性能上限分析](docs/VENTUNO_Q_OPTIMIZATION_ZH.md) covers measured bottlenecks, bandwidth estimates, and proposed experiments for the v75 port.
 
-| **13.54 tok/s** *(up to 15.14 Turbo)* | **10.07–10.59 tok/s** | **12.99 tok/s** (`temp=0.6`) | **60.32 tok/s** *(51.63 `k=8`)* | **2.37 s Q4 HMX ViT (`6.36×`)** | **100% 4K Recall** |
+| **15.39 tok/s** *(17.17 JSON / 18.27 Turbo)* | **11.20–12.17 tok/s** | **12.99 tok/s** (`temp=0.6`) | **60.32 tok/s** *(51.63 `k=8`)* | **2.37 s Q4 HMX ViT (`6.36×`)** | **100% 16K Recall** |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| `k=4 + Eq. 4` + Dual-BF16 + `--lm-split 55` | Stock `k=8` + Dual-BF16 + Zero-Copy Cache | Leviathan Lossless Sampling (`+36%`) | 2K Dual-Chip HMX Prefill | Q4 HMX (`2.37 s`) / Q8 (`3.83 s`) | `849271` @ 4K (`56.71 tok/s`) |
+| `k=4 + Eq. 4` + Dual-BF16 + Dual-Chip Decode | Stock `k=8` + Dual-BF16 + Dual-Chip Decode | Leviathan Lossless Sampling (`+36%`) | 2K Dual-Chip HMX Prefill | Q4 HMX (`2.37 s`) / Q8 (`3.83 s`) | `849271` @ 16K (`9.77 tok/s` dec) |
 
 The default `fast` preset uses all eight CPU cores alongside Hexagon v75 (`4×A78C` compute + `4×A55` async NVMe I/O & cache transfers; leave CPUs `0–7` unpinned), default-on generalized balanced-base-7 FP16 HMX prefill & Q4 ViT (`Q4_PREFILL_HMX=off` disables), 55/45 `lm_head` split (`1,225` Tier-1 slots / `2,067 MB`), bilingual EN/ZH MTP shortlist, Dual-BF16 NVMe offload (`0 MB` extra RAM), and automatic Tier-1 hot-expert pre-warm.
 
@@ -24,9 +24,9 @@ All numbers below were measured on physical **Arduino VENTUNO Q** (`QCS8275`, `4
 
 | Capability / Optimization | Configuration | Physical Board Result | Key Gain / Status |
 | --- | --- | --- | --- |
-| **4-Task Greedy Decode (Mean)** | `k=4 + Eq. 4`, Dual-BF16, `--mtp 2`, Zero-Copy `T2` + `HYST=3` | **`13.54 tok/s`** cold (`json 13.51 / c 14.41 / en 13.43 / zh 12.81`) / **`13.42 tok/s`** `--prewarm` (`c 14.74–15.00`) | **`+6.8%` cold / `+10.4%` prewarm** over P1–P3 (`xp_wait -91%`, `-74%` A55 copies, higher cache hit) |
-| **Turbo Low-IO Decode** | `k=4 + Eq. 4`, Dual-BF16, `--prewarm --router-bias 0.15` | JSON **`14.79–15.14 tok/s`** / zh **`13.58 tok/s`** | **`+16.6% to +17.5%`** vs pre-hysteresis Turbo; `-45% to -50%` NVMe `moe_io`, 100% valid JSON |
-| **Stock Full `k=8` Decode** | `k=8`, Dual-BF16, `--prewarm`, `--mtp 2` | **`10.07–10.59 tok/s`** (`zh 10.59 / en 10.07`) | **`+12.0% to +13.7%`** vs pre-hysteresis (`verify 185→159 ms/r`, `xp_wait 10.3→1.6 ms`), 8/8 Math pass@1 |
+| **4-Task Greedy Decode (Mean)** | `k=4 + Eq. 4`, Dual-BF16, `--prewarm --router-bias 0`, `--mtp 2`, Dual-Chip Row-Split + Shortlist Split | **`15.39 tok/s`** 2-rep mean (`json 17.08 / c 16.24 / en 13.95 / zh 14.28`; peak **`17.17` JSON**) | **`+14.9%` (`+2.00 tok/s`)** vs `dac4d85` (`13.39`); `draft -19%`, `la_proj+fa_proj -25%`, `moe_npu -1 ms/tok` |
+| **Turbo Low-IO Decode** | `k=4 + Eq. 4`, Dual-BF16, `--prewarm --router-bias 0.15` | JSON **`18.27 tok/s`** (`55 ms/tok`) / zh **`15.57 tok/s`** (`64 ms/tok`) | **`+20.7%` JSON / `+14.7%` zh** vs `15.14 / 13.58`; `93.8–94.5%` cache hit |
+| **Stock Full `k=8` Decode** | `k=8`, Dual-BF16, `--prewarm --router-bias 0`, `--mtp 2` | **`11.20–12.17 tok/s`** (`en 12.17 / zh 11.20`) | **`+20.9%` en / `+5.8%` zh** vs `10.07 / 10.59`, 8/8 Math pass@1 |
 | **2K / 4K Dual-Chip HMX Prefill** | Full HMX (dense + MoE + hybrid `hc_up`) + 4-head `FA_SDOT` + 3-wave FA Q8 + FP16 DeltaNet + NPU-hidden `sh_exp` + NPU PLE | 2K `k=4` **`60.32 tok/s`** (`33.95 s`) / 2K `k=8` **`51.63 tok/s`** (`39.67 s`) / 4K **`56.71 tok/s`** (`72.23 s`) | **`+66.4%`** (`k=4`) / **`+69.6%`** (`k=8`) vs `36.25 / 30.45 tok/s`, **`0` mismatches / `1.932B` FP32 values**, `849271.` @ 4K |
 | **Sampling (`temp=0.6`) in `--serve`** | Leviathan rejection sampling, `--mtp 2` | JSON **`12.99 tok/s`** / zh **`9.55 tok/s`** | **`+36.0%`** JSON / **`+6.9%`** zh vs `--mtp 0` (`9.55 / 8.93 tok/s`), mathematically lossless |
 | **Dual-BF16 NVMe Offload** | `qwen4_embed_bf16.bin` (1.02 GB) + `qwen4_engram_bf16.bin` (40.96 GB) | **`11.14 tok/s`** zh (`ple_io = 0.0 ms`, `0 MB` extra RAM) | `0.00%` embed/Engram quantization error (was `0.74%` / `8.13%`), `28.37 tok/s` 2K prefill |
@@ -36,7 +36,7 @@ All numbers below were measured on physical **Arduino VENTUNO Q** (`QCS8275`, `4
 | **Dual-Chip Vision Encoder (ViT)** | Generalized Q4 HMX (`--vit-split 90` auto) / Q8 `Q4_OP_Q8_GEMM_LARGE` (`--vit-split 72`, `448×256` = 112 tok) | **`2.37–2.40 s`** Q4 HMX (`6.36×` vs CPU, `0` mismatches) / **`3.83 s`** lossless Q8 (`3.93×`) | `1.90×` Q4 ViT HMX speedup (`4.50 → 2.37 s`), `0` extra permanent IOVA |
 | **Adaptive Recurrent Depth (`Q4LP`)** | `qwen4_loop.bin` (`22.8 MiB`, `40 → 72` layers, `1.00×` KV, Dual-BF16 + Zero-Copy Cache) | **`10.56 tok/s`** (`Auto T_avg=1.85`) / **`11.00 tok/s`** (`2x`) / **`8.76 tok/s`** (`3x 72L`) | Instant mid-chat `Off \| Auto \| 3x` switching (`sidecar 1.18–2.33 ms/tok`) |
 | **Code / Math / Tool Eval (24-task)** | Automated HumanEval+LC (8) / GSM8K+MATH+AIME (8) / BFCL v3 (8) | Code **`8/8`** (`13.0 tok/s`), Tool **`8/8`** (`12.2 tok/s` auto-think), Math **`8/8`** (`k=8`, `10.8 tok/s`) / **`7/8`** (`k=4` think) | `--auto-think-tools` (default ON for `k<8`) lifts `fast` BFCL `50% → 100%` automatically |
-| **Long Context, `.kvswap` & 17-Min HMX Soak** | Asymmetric `g64` paged KV + `.kvswap` + HMX | 16K **`51.72 tok/s`** (`8.03 tok/s` dec) / 32K+`.kvswap` **`48.44 tok/s`** (`6.28 tok/s` dec) | **`100%` exact `849271.` recall @ 4K/16K/32K**, NSP peak **`42.5°C`**, A78C **`2,112 MHz` (`0` throttling, `0` fallbacks)** |
+| **Long Context, `.kvswap` & 17-Min HMX Soak** | Asymmetric `g64` paged KV + `.kvswap` + 4-core QSA + balanced `g4` FA | 16K **`53.75 tok/s`** (`9.77 tok/s` dec, `+21.7%`) / 32K+`.kvswap` **`48.44 tok/s`** (`6.28 tok/s` dec) | **`100%` exact `849271.` recall @ 4K/16K/32K**, NSP peak **`42.5°C`**, A78C **`2,112 MHz` (`0` throttling, `0` fallbacks)** |
 | **Standard OpenAI API (`--serve`)** | `GET /v1/models`, `POST /v1/chat/completions` ([`src/qwen4_openai.h`](src/qwen4_openai.h)) | **`12.96–13.00 tok/s`**, `78/102` auto KV prefix hit (`-56%` prefill) | Streaming SSE + non-streaming, `tools[]` → `tool_calls` (`JSON` & Qwen4 XML), `reasoning_content`, Leviathan sampling |
 
 ### What Changed for Hexagon v75 + VENTUNO Q

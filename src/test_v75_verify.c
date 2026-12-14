@@ -123,7 +123,8 @@ static q4_npu_resp_t dq_call_bufs(dspqueue_t q, const q4_npu_cmd_t *cmd, struct 
             __asm__ volatile("yield" ::: "memory");
         }
     }
-    if (rc != 0) dq_read_fn(q, &rfl, 4, &rnb, rxb, sizeof(resp), &rml, (uint8_t *)&resp, Q4_DQ_TIMEOUT_NONE);
+    if (rc != 0) rc = dq_read_fn(q, &rfl, 4, &rnb, rxb, sizeof(resp), &rml, (uint8_t *)&resp, Q4_DQ_TIMEOUT_NONE);
+    if (rc != 0) resp.status = -9999;
     return resp;
 }
 
@@ -517,6 +518,135 @@ int main(void) {
     }
 #endif
 
+    /* 3b. Hexagon v75 User DMA Correctness & Bandwidth Probe (DDR -> idle HMX VTCM) */
+    uint8_t *dma_probe_buf = NULL; int dma_probe_fd = -1; const size_t dma_probe_sz = 16u * 1024u * 1024u;
+    {
+        printf("\n=== Hexagon v75 User DMA Probe (DDR -> VTCM) ===\n");
+        const size_t dsz = dma_probe_sz;
+        uint8_t *dbuf = (uint8_t *)rpcmem_alloc(25, 1, (int)dsz);
+        if (!dbuf) {
+            printf("  [FAIL] rpcmem_alloc(16 MiB) for DMA probe failed\n");
+            g_failures++;
+        } else {
+            dma_probe_buf = dbuf;
+            uint32_t *dw = (uint32_t *)dbuf;
+            for (uint32_t i = 0; i < (uint32_t)(dsz / 4u); i++)
+                dw[i] = (i * 2654435761u) ^ 0xA5A55A5Au;
+            int dfd = rpcmem_to_fd(dbuf);
+            if (fastrpc_mmap(CDSP_DOMAIN_ID, dfd, dbuf, 0, dsz, 3) != 0) {
+                printf("  [FAIL] fastrpc_mmap for DMA probe failed\n");
+                g_failures++;
+            } else {
+                dma_probe_fd = dfd;
+                in[0] = (uint32_t)dfd; in[1] = (uint32_t)dsz;
+                if (h_invoke(h, REMOTE_SCALARS_MAKE(3, 1, 1), pa) != 0 || out[0] != 0 || out[1] == 0) {
+                    printf("  [FAIL] HAP_mmap2 for DMA probe failed\n");
+                    g_failures++;
+                } else {
+                    uint32_t dva = out[1];
+                    struct q4_dq_buffer fld = { (uint32_t)dfd, (uint32_t)dsz, 0, Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+                    memset(&cmd, 0, sizeof(cmd));
+                    cmd.hdr.op = Q4_OP_NOP;
+                    dq_call_bufs(q, &cmd, &fld, 1);
+
+                    uint32_t *res = (uint32_t *)(io_buf + Q4_NPU_IO_Y_OFF);
+                    const uint32_t sz_4p5m = 4718592u; /* 4.5 MiB = 4096->2048 Q4+S+B projection */
+
+                    /* Mode 11: Verify op + VTCM + qurt_user_dma_dmsyncht (NO dm* insns) */
+                    memset(&cmd, 0, sizeof(cmd));
+                    cmd.dma_probe.op = Q4_OP_DMA_PROBE;
+                    cmd.dma_probe.src_va = dva;
+                    cmd.dma_probe.total_sz = (uint32_t)dsz;
+                    cmd.dma_probe.tile_sz = 4096u;
+                    cmd.dma_probe.mode = 11u;
+                    cmd.dma_probe.iters = 1u;
+                    cmd.dma_probe.y_off = Q4_NPU_IO_Y_OFF;
+                    resp = dq_call(q, &cmd, io_fd, 0, 0);
+                    printf("  [DMA stepA no-dm] rc=%d dsp_us=%u v_base=0x%08x v_sz=%u KiB src=0x%08x magic=0x%08x has_syncht=%u syncht_rc=0x%x\n",
+                           resp.status, resp.dsp_us, res[0], res[1] >> 10, res[2], res[3], res[4], res[5]);
+                    fflush(stdout);
+
+                    /* Mode 12: ONLY dmpoll + dmwait */
+                    if (resp.status == 0) {
+                        cmd.dma_probe.mode = 12u;
+                        resp = dq_call(q, &cmd, io_fd, 0, 0);
+                        printf("  [DMA stepB poll ] rc=%d dsp_us=%u magic=0x%08x dmpoll=0x%x dmwait=0x%x\n",
+                               resp.status, resp.dsp_us, res[0], res[1], res[2]);
+                        fflush(stdout);
+                    }
+
+                    /* Mode 13: 4 KiB DDR->DDR with desc in .bss */
+                    if (resp.status == 0) {
+                        cmd.dma_probe.mode = 13u;
+                        cmd.dma_probe.tile_sz = 4096u;
+                        resp = dq_call(q, &cmd, io_fd, 0, 0);
+                        printf("  [DMA stepC1 bss DDR->DDR] rc=%d dsp_us=%u dm_st=0x%x mis=%u first_bad=0x%x desc=0x%08x dst=0x%08x us=%u\n",
+                               resp.status, resp.dsp_us, res[2], res[0], res[1], res[4], res[5], res[3]);
+                        fflush(stdout);
+                    }
+
+                    /* Mode 14: 4 KiB DDR->VTCM with desc in .bss */
+                    if (resp.status == 0) {
+                        cmd.dma_probe.mode = 14u;
+                        cmd.dma_probe.tile_sz = 4096u;
+                        resp = dq_call(q, &cmd, io_fd, 0, 0);
+                        printf("  [DMA stepC2 bss DDR->VTC] rc=%d dsp_us=%u dm_st=0x%x mis=%u first_bad=0x%x desc=0x%08x dst=0x%08x us=%u\n",
+                               resp.status, resp.dsp_us, res[2], res[0], res[1], res[4], res[5], res[3]);
+                        fflush(stdout);
+                    }
+
+                    /* Mode 0: First-access verify (NO DSP touch, offset 0!) */
+                    if (resp.status == 0) {
+                        cmd.dma_probe.src_va = dva;
+                        cmd.dma_probe.tile_sz = sz_4p5m;
+                        cmd.dma_probe.mode = 0u;
+                        resp = dq_call(q, &cmd, io_fd, 0, 0);
+                        printf("  [DMA verify no-touch] rc=%d xfer=%u B vtcm_free=%u KiB dm_st=0x%x mis=%u first_bad=0x%x us=%u\n",
+                               resp.status, res[6], res[4], res[2], res[0], res[1], res[3]);
+                        fflush(stdout);
+                    }
+
+                    /* Mode 1: Verify WITH DSP 4K page touch + odd-sized tail (65536+384) */
+                    if (resp.status == 0) {
+                        cmd.dma_probe.src_va = dva;
+                        cmd.dma_probe.tile_sz = sz_4p5m;
+                        cmd.dma_probe.mode = 1u;
+                        resp = dq_call(q, &cmd, io_fd, 0, 0);
+                        printf("  [DMA verify touched ] rc=%d xfer=%u B + 65920 B dm_st=0x%x mis=%u first_bad=0x%x us=%u\n",
+                               resp.status, res[6], res[2], res[0], res[1], res[3]);
+                        fflush(stdout);
+                        if (res[0] != 0 || res[2] != 0) g_failures++;
+                    } else {
+                        g_failures++;
+                    }
+
+                    /* Bandwidth benchmarks (only if DMA succeeded) */
+                    if (resp.status == 0 && res[2] == 0) {
+                        const struct { uint32_t mode; uint32_t tile; uint32_t iters; double total_mb; const char *name; } bms[] = {
+                            { 2u, 1024u,   4u, 64.0, "4x HVX l2fetch (baseline) " },
+                            { 3u, 65536u,  4u, 64.0, "1x UDMA 64K ring (byp=0)  " },
+                            { 4u, 65536u,  4u, 64.0, "1x UDMA 64K ring (byp=1)  " },
+                            { 5u, 65536u,  4u, 64.0, "4x UDMA 64K ring (byp=0)  " },
+                            { 6u, 65536u,  4u, 64.0, "4x UDMA 64K ring (byp=1)  " },
+                            { 7u, sz_4p5m, 16u, 72.0, "1x UDMA 4.5M proj (byp=0) " },
+                            { 8u, sz_4p5m, 16u, 72.0, "1x UDMA 4.5M proj (byp=1) " },
+                        };
+                        for (int bi = 0; bi < 7; bi++) {
+                            cmd.dma_probe.mode = bms[bi].mode;
+                            cmd.dma_probe.tile_sz = bms[bi].tile;
+                            cmd.dma_probe.iters = bms[bi].iters;
+                            resp = dq_call(q, &cmd, io_fd, 0, 0);
+                            double gb_s = (resp.dsp_us > 0) ? (bms[bi].total_mb / 1024.0) / (resp.dsp_us * 1e-6) : 0.0;
+                            double per_it = (double)resp.dsp_us / (double)bms[bi].iters;
+                            printf("  [BW] %s : dsp=%5u us  %5.2f GB/s  (%.1f us/iter, dm_st=0x%x)\n",
+                                   bms[bi].name, resp.dsp_us, gb_s, per_it, res[2]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /* 4. Multi-chunk 256 MiB HAP_mmap2 IOVA ceiling probe */
     printf("\n=== VENTUNO Q Multi-Chunk 256 MiB FastRPC + HAP_mmap2 Capacity Probe ===\n");
     void *c_ptrs[16] = {0}; int c_fds[16]; int mapped = 0;
@@ -548,6 +678,8 @@ int main(void) {
         fastrpc_munmap(CDSP_DOMAIN_ID, c_fds[i], c_ptrs[i], C256);
         rpcmem_free(c_ptrs[i]);
     }
+    if (dma_probe_fd >= 0) fastrpc_munmap(CDSP_DOMAIN_ID, dma_probe_fd, dma_probe_buf, dma_probe_sz);
+    if (dma_probe_buf) rpcmem_free(dma_probe_buf);
     fastrpc_munmap(CDSP_DOMAIN_ID, wfd, wbuf, wsz);
     fastrpc_munmap(CDSP_DOMAIN_ID, io_fd, io_buf, Q4_NPU_IO_TOTAL);
     rpcmem_free(wbuf); rpcmem_free(io_buf); rpcmem_free(in); rpcmem_free(out);

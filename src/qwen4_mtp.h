@@ -35,9 +35,10 @@ typedef struct {
     layer_weights_t layer;                 /* mtp.layers.0 (full_attn + MoE) */
     hc_weights_t final_hc;                 /* mtp.hyper_connection_mixer */
 
-    /* 65K Planar 6-bit Draft Shortlist LM Head (F1b: zero-copy shared prefix of main lm_head_lo!) */
+    /* 65K Planar 6-bit Draft Shortlist LM Head (F1b: zero-copy shared prefix of main lm_head_lo + lm_head_cpu!) */
     int has_shortlist;
     int head_id_map_owned;
+    int head_cpu_rows;
     qmat_t head_mat;
     int32_t *head_id_map;
 
@@ -301,7 +302,10 @@ static int q4_mtp_load(q4_mtp_t *mtp, q4_model_t *main_m, const char *dir, int m
         if (main_m->dense.lm_head_npu_split && main_m->dense.lm_permuted &&
             main_m->dense.lm_shortlist_n > 0 && main_m->dense.lm_perm) {
             mtp->head_mat          = main_m->dense.lm_head_lo;
-            mtp->head_mat.out_dim  = main_m->dense.lm_shortlist_n;
+            mtp->head_mat.out_dim  = main_m->dense.lm_shortlist_npu > 0
+                                     ? main_m->dense.lm_shortlist_npu
+                                     : main_m->dense.lm_shortlist_n;
+            mtp->head_cpu_rows     = main_m->dense.lm_shortlist_cpu;
             mtp->head_id_map       = main_m->dense.lm_perm;
             mtp->head_id_map_owned = 0;
             mtp->has_shortlist     = 1;
@@ -352,10 +356,12 @@ static int q4_mtp_load(q4_mtp_t *mtp, q4_model_t *main_m, const char *dir, int m
 #endif
 
     mtp->enabled = 1;
-    fprintf(stderr, "[MTP] Loaded Qwen4 MTP drafter (dense=%.1f MB [npu=%d, sh_npu=%d], expert_cache=%d slots [%.0f MB], shortlist=%d, snaps=%d | MemAvail=%ld MB)\n",
+    fprintf(stderr, "[MTP] Loaded Qwen4 MTP drafter (dense=%.1f MB [npu=%d, sh_npu=%d], expert_cache=%d slots [%.0f MB], shortlist=%d [%dN+%dC], snaps=%d | MemAvail=%ld MB)\n",
             tot / (1024.0 * 1024.0), mtp_npu_mapped, lw->sh_exp_va != 0u, mtp->experts.n_slots,
             (mtp->experts.n_slots * (double)Q4_EXPERT_STRIDE) / (1024.0 * 1024.0),
-            mtp->has_shortlist ? mtp->head_mat.out_dim : Q4_VOCAB,
+            mtp->has_shortlist ? (mtp->head_mat.out_dim + mtp->head_cpu_rows) : Q4_VOCAB,
+            mtp->has_shortlist ? mtp->head_mat.out_dim : 0,
+            mtp->has_shortlist ? mtp->head_cpu_rows : 0,
             max_drafts, get_mem_avail_mb());
     return 0;
 }
@@ -365,9 +371,43 @@ static void mtp_draft_argmax(q4_model_t *m, q4_mtp_t *mtp, const float *x_vec,
 #ifdef Q4_HAS_HEXAGON_NPU
     if (mtp->has_shortlist && m->npu.enabled) {
         int32_t i1 = 0, i2 = 0;
-        float v1 = 0.0f, v2 = 0.0f;
-        if (npu_run_q6_argmax(&m->npu, &mtp->head_mat, x_vec, &i1, &i2, &v1, &v2) == 0 &&
-            i1 >= 0 && i1 < mtp->head_mat.out_dim) {
+        float v1 = -1e30f, v2 = -1e30f;
+        if (mtp->head_cpu_rows > 0 && m->dense.lm_head_cpu.w &&
+            npu_submit_q6_argmax(&m->npu, &mtp->head_mat, x_vec) == 0) {
+            xq_cpu_t xq_c;
+#if defined(Q4_HAS_ARM_DOT)
+            quantize_x_cpu(x_vec, Q4_D, 64, &xq_c);
+#endif
+            lm_cpu_q6s_ctx_t cctx;
+            cctx.w        = (const uint8_t *)m->dense.lm_head_cpu.w;
+            cctx.s        = m->dense.lm_head_cpu.s;
+            cctx.b        = m->dense.lm_head_cpu.b;
+            cctx.M        = mtp->head_cpu_rows;
+            cctx.row_base = m->dense.lm_cpu_row_base;
+            cctx.B        = 1;
+            cctx.x_all    = x_vec;
+            cctx.xqs      = &xq_c;
+            cpu_pool_run(&m->pool, lm_cpu_q6s_top48_worker, &cctx);
+            if (npu_finish_q6_argmax(&m->npu, &i1, &i2, &v1, &v2) == 0) {
+                int32_t b1_id = i1;
+                float b1_v = v1, b2_v = v2;
+                for (int t = 0; t < m->pool.nt; t++) {
+                    for (int k = 0; k < Q4_LM_TOPK; k++) {
+                        int32_t cid = cctx.top[t][0][k].id;
+                        float cv = cctx.top[t][0][k].val;
+                        if (cid < 0) continue;
+                        if (cv > b1_v) { b2_v = b1_v; b1_v = cv; b1_id = cid; }
+                        else if (cv > b2_v) { b2_v = cv; }
+                    }
+                }
+                if (b1_id >= 0 && b1_id < Q4_VOCAB) {
+                    *best_tok_out = mtp->head_id_map[b1_id];
+                    if (margin_out) *margin_out = b1_v - b2_v;
+                    return;
+                }
+            }
+        } else if (npu_run_q6_argmax(&m->npu, &mtp->head_mat, x_vec, &i1, &i2, &v1, &v2) == 0 &&
+                   i1 >= 0 && i1 < mtp->head_mat.out_dim) {
             *best_tok_out = mtp->head_id_map[i1];
             if (margin_out) *margin_out = v1 - v2;
             return;
@@ -396,7 +436,40 @@ static void mtp_draft_top48(q4_model_t *m, q4_mtp_t *mtp, const float *x_vec,
                             float *logits_fallback, q4_top_ent_t *top_out) {
 #ifdef Q4_HAS_HEXAGON_NPU
     if (mtp->has_shortlist && m->npu.enabled) {
-        if (npu_run_q6_top48_single(&m->npu, &mtp->head_mat, x_vec, top_out) == 0) {
+        if (mtp->head_cpu_rows > 0 && m->dense.lm_head_cpu.w &&
+            npu_submit_q6_top48_single(&m->npu, &mtp->head_mat, x_vec) == 0) {
+            xq_cpu_t xq_c;
+#if defined(Q4_HAS_ARM_DOT)
+            quantize_x_cpu(x_vec, Q4_D, 64, &xq_c);
+#endif
+            lm_cpu_q6s_ctx_t cctx;
+            cctx.w        = (const uint8_t *)m->dense.lm_head_cpu.w;
+            cctx.s        = m->dense.lm_head_cpu.s;
+            cctx.b        = m->dense.lm_head_cpu.b;
+            cctx.M        = mtp->head_cpu_rows;
+            cctx.row_base = m->dense.lm_cpu_row_base;
+            cctx.B        = 1;
+            cctx.x_all    = x_vec;
+            cctx.xqs      = &xq_c;
+            cpu_pool_run(&m->pool, lm_cpu_q6s_top48_worker, &cctx);
+            if (npu_finish_q6_top48_single(&m->npu, top_out) == 0) {
+                float th = top_out[Q4_LM_TOPK - 1].val;
+                int mi = Q4_LM_TOPK - 1;
+                for (int t = 0; t < m->pool.nt; t++) {
+                    for (int k = 0; k < Q4_LM_TOPK; k++) {
+                        int32_t cid = cctx.top[t][0][k].id;
+                        float cv = cctx.top[t][0][k].val;
+                        if (cid >= 0 && cv > th) cpu_top48_insert(top_out, &th, &mi, cid, cv);
+                    }
+                }
+                cpu_top48_sort_desc(top_out, Q4_LM_TOPK);
+                for (int k = 0; k < Q4_LM_TOPK; k++) {
+                    int32_t r = top_out[k].id;
+                    if (r >= 0 && r < Q4_VOCAB) top_out[k].id = mtp->head_id_map[r];
+                }
+                return;
+            }
+        } else if (npu_run_q6_top48_single(&m->npu, &mtp->head_mat, x_vec, top_out) == 0) {
             for (int k = 0; k < Q4_LM_TOPK; k++) {
                 int32_t r = top_out[k].id;
                 if (r >= 0 && r < mtp->head_mat.out_dim) top_out[k].id = mtp->head_id_map[r];
@@ -821,7 +894,7 @@ static void mtp_run_moe_batch(q4_model_t *m, q4_mtp_t *mtp, const float *x_all, 
     if (m->npu.enabled && m->npu.dense_npu && lw->sh_exp_va != 0u && B <= 4 && lw->sh_exp_gate.group_size == 64) {
         /* F2a-5 Dual-Chip Overlap: NPU computes shared_expert CONCURRENTLY while 8 Oryon cores compute 8 RAM-pinned routed experts! */
         float g_sh[4];
-        gemm_ctx_t ce = { &lw->sh_exp_gate, x_all, xqs, NULL, B, g_sh };
+        gemm_ctx_t ce = { &lw->sh_exp_gate, x_all, xqs, NULL, B, g_sh, 0, 0 };
         if (lw->sh_exp_gate.bits == 4) gemm_q4_g64_slice(0, 1, &ce);
         else gemm_q8_slice(0, 1, &ce);
         for (int b = 0; b < B; b++) g_sh[b] = sigmoid_f(g_sh[b]);

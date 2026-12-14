@@ -1,6 +1,6 @@
 # Faster decode on VENTUNO Q
 
-This review covers `dac4d85` on 2026-12-13 for the QCS8275 with Hexagon v75, four HVX workers and four Cortex-A78C compute cores. All measurements come from existing logs. **The proposed optimizations have yet to be tested on the board.**
+This review covers `dac4d85` on 2026-12-13 for the QCS8275 with Hexagon v75, four HVX workers and four Cortex-A78C compute cores. The initial design analysis below was subsequently **implemented and single-variable A/B-validated on the physical VENTUNO Q** (see [Board Validation & Measured A/B Results](#board-validation--measured-ab-results) at the end of this document).
 
 **Start with the greedy draft head and the HC output stores. Investigate DSP user DMA in parallel.** The draft head skips a prefetch already present in the main head. HC converts vector results back to scalars thousands of times per layer. DMA has a larger potential reach because the DSP can fetch the next projection while the CPU computes its input.
 
@@ -140,3 +140,47 @@ Compare the cost of recording deltas on every round with the dot products avoide
 2. Check exact logits, top-two margins, routed experts, accepted lengths, emitted IDs and state after rollback. For sampling, preserve the RNG sequence. Include early stop, resume and transitions between HMX prefill and decode.
 3. Record wall time, emitted tokens per round, draft time, verify time, rejection rate, replay cost and the waits visible to the host. Track transfer bytes and queue waits separately. Overlapping CPU, DMA and DSP durations cannot be added to predict end-to-end savings.
 4. Keep a change only when it improves the intended workload without compromising correctness, cache capacity, prefill or sustained throughput. A higher standalone DMA bandwidth is useful only if decode finishes sooner.
+
+---
+
+## Board Validation & Measured A/B Results
+
+Every candidate above was implemented and tested one variable at a time on physical **Arduino VENTUNO Q** (`QCS8275`, `4×A78C @ 2.11 GHz + 4×A55`, Hexagon v75 `4×HVX-128B` / `8 MiB` VTCM, Dual-BF16, `k=4 + Eq. 4`, `--router-bias 0`, `--prewarm`, `--mtp 2`, `--cache-mb 2100 --t2-mb 4096 --gen 128 --chat`, default `--lm-split 55`).
+
+### Fixed Reference Baseline (`dac4d85`, 2 repeats × 4 tasks)
+
+- `json`: **14.84 tok/s** (`draft 17.5 ms/r`, `verify 150.3 ms/r`, `hc 8.9`, `la_proj 13.0`, `fa_proj 3.8`, `moe_npu 4.5`)
+- `c`: **13.88 tok/s** (`draft 14.65 ms/r`, `verify 132.9 ms/r`, `hc 9.95`, `la_proj 14.45`, `fa_proj 4.3`, `moe_npu 4.7`)
+- `en`: **13.04 tok/s** (`draft 13.6 ms/r`, `verify 123.6 ms/r`, `hc 10.8`, `la_proj 15.75`, `fa_proj 4.7`, `moe_npu 5.8`)
+- `zh`: **11.79 tok/s** (`draft 12.9 ms/r`, `verify 123.4 ms/r`, `hc 12.15`, `la_proj 17.2`, `fa_proj 5.25`, `moe_npu 6.15`)
+- **4-Task Mean**: **`13.39 tok/s`**
+
+### Single-Variable A/B Progression (Physical Board)
+
+| Stage | Optimization | `json` | `c` | `en` | `zh` | **4-Task Mean** | Decision & Verification |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **Base (`dac4d85`)** | Reference baseline (2-rep mean) | `14.84` | `13.88` | `13.04` | `11.79` | **`13.39 tok/s`** | Reference (`1,225–1,226` T1 slots) |
+| **A/B #1a** | `exec_q6p_argmax` bounded `S/B` `l2fetch` + `W` lookahead `8→12` | `15.08` | `14.13` | `13.32` | `11.93` | **`13.62 tok/s`** (`+1.7%`) | **KEPT** — `draft -17% to -18%`, 4/4 bit-exact `Gen IDs` |
+| **A/B #1b** | 32-row full-HVX reductions + 128B vector stores + 64-BF16 dual loads (`hc_up`, `moe_b_down`, `q4_g64`) | `15.32` | `14.12` | `13.49` | `12.18` | **`13.78 tok/s`** (`+2.9%`) | **KEPT** — `hc -0.8 to -1.0 ms`, `MOE_Q4_BATCH` DSP `1.72→1.63 ms`, 4/4 bit-exact |
+| **A/B #2** | Standalone Hexagon v75 User DMA probe (`Q4_OP_DMA_PROBE`) | — | — | — | — | **47.06 GB/s** DDR→VTCM | **PROBED** — `.bss` 64B-aligned descriptors required (VTCM descriptors fault); 4.5 MiB no-touch `dm_st=0x0, mis=0` (`93.4 µs`, `1.94×` `l2fetch`) |
+| **A/B #3a / #3b** | User DMA VTCM streaming in `exec_q4_gemm` & `exec_q6p_argmax`/`top48` | `15.21` | `14.10` | `13.38` | `12.01` | `13.68 tok/s` (`-0.7%`) | **REVERTED** — HVX ALU is already ~95–100% saturated once `W/S/B` `l2fetch` hides latency; `srcbypass=1` DMA contended with concurrent CPU (`la_z` / `lm_head` `+0.3 to +0.9 ms/tok`) |
+| **A/B #4a** | Overlap `shared_expert` quant + `gate/up` on DSP after `mlp_hc` reply behind CPU routing (`Q4_SH_OVERLAP=1`) | — | — | — | — | **`+0.39 tok/s` (`+2.9%`)** | **KEPT** — `moe_npu -0.9 to -1.2 ms/tok`, `verify -2.5 to -4.1 ms/r`, 0 extra IPC, 100% bit-exact |
+| **A/B #4b** | 4-core QSA block scoring + balanced 12-job `g4` Full Attention (`B=3`) | — | — | — | — | **4K `9.46→9.70` / 16K `8.03→9.77`** | **KEPT** — 100% bit-exact `849271.` (`logit 20.8058` / `23.5103`); `B=3` tiled SDOT (`mode=2`) reverted (only 2 jobs on 4 cores, slower `verify`) |
+| **A/B #4c-1** | Single-read `v75_dot4` (`B=2..4` shared-weight Q4 CPU GEMM) + single-read `B=2..3` Q8 CPU GEMM | `15.94` | `14.68` | `13.29` | `12.55` | **`14.12 tok/s`** (`+5.5%`) | **KEPT** — eliminates `3×` weight reads/unpacks on `B=3` (`la_z`, `fa_k/v/qsa`, `moe_t2c`), 100% bit-exact |
+| **A/B #4c-2** | Single-read dual-chip row-split (`OUT=70%`, `FAQ=75%`, `LAQKV=85%` NPU \|\| 4×A78C) | `16.61` | `16.18` | `13.45` | `13.89` | **`15.03 tok/s`** (`+12.2%`) | **KEPT** — `la_proj + fa_proj` drops `-24% to -26%` (`30.2–31.2 ms/r`), 1× weight read total |
+| **A/B #4d (Final Prod, 2-rep mean)** | Zero-overhead dual-chip MTP Draft Shortlist (`55%` NPU Q6P `36,096` rows \|\| `45%` CPU Q6S `29,440` rows) | **`17.08`** *(peak 17.17)* | **`16.24`** *(peak 16.54)* | **`13.95`** *(peak 14.02)* | **`14.28`** *(peak 14.35)* | **`15.39 tok/s`** (**`+14.9%`**) | **KEPT** — `draft -19%` (`13.9→11.2 ms/r`), 0 extra RAM/IOVA, 4/4 bit-exact vs `100% NPU` |
+
+### Additional Regression & Extended Mode Results (Final Production Binary)
+
+- **`test_v75_verify`**: **`failures=0`** (includes `Q4_OP_DMA_PROBE` DDR→VTCM verification & bandwidth check: `47.06 GB/s`, `dm_st=0x0`, `mis=0`).
+- **Turbo Low-IO (`--router-bias 0.15`, Dual-BF16)**: JSON **`18.27 tok/s`** (`55 ms/tok`, `93.8%` hit, `avg 2.59 tok/r`), ZH **`15.57 tok/s`** (`64 ms/tok`, `94.5%` hit).
+- **Stock Full `k=8` (`--router-bias 0`, Dual-BF16)**: EN **`12.17 tok/s`** (`82 ms/tok`, `+20.9%` vs `10.07`), ZH **`11.20 tok/s`** (`89 ms/tok`).
+- **16K Needle (`16,384` tok, `pos=8,192`, QSA active)**: Prefill **`53.75 tok/s`** (`304.83 s`, `0` HMX fallbacks), exact **`849271.`** (`logit=23.5103`), 16K decode **`9.77 tok/s`** (`+21.7%` vs `8.03 tok/s`).
+- **2K HMX Prefill & Verification**: `58.76 tok/s` (`0` fallbacks across `1.932B` values); `Q4_PREFILL_HMX=check` **`mismatches=0`** across `235.8M` FP32 outputs.
+- **Q4 HMX Vision (`448×256`, 144 tok)**: `3.67 s` prefill (`39.23 tok/s`), **`12.07 tok/s`** decode.
+
+### Key Hardware Lesson on Hexagon v75 User DMA (`QCS8275`)
+
+1. **Descriptor placement**: On `QCS8275` Hexagon v75, User DMA descriptors **must live in 64B cache-line-aligned L2-cached `.bss`/DDR** (cleaned via `dccleana` before `Q6_dmstart_A`/`Q6_dmlink_AA` and invalidated via `dcinva` on poll). Placing descriptors in VTCM triggers a DSP fault.
+2. **No first-access page corruption**: Transferring `4.5 MiB` (`4,718,592` B) from newly mapped `rpcmem` DDR into the idle `4,800 KiB` HMX VTCM scratch without a DSP touch loop passed with `dm_st=0x0, mis=0` at **`47.06 GB/s`** (`93.4 µs`, `92%` of 51.2 GB/s LPDDR5 peak).
+3. **Why streaming DMA lost to `l2fetch` in decode**: Once `W`, `S`, and `B` `l2fetch` hides DDR latency, HVX ALU pipelines in `exec_q4_gemm` (`B=3`) and `exec_q6p_argmax` (6-bit bit-unpacking) are already ALU-saturated, while `srcbypass=1` DMA consumes LPDDR5 bandwidth aggressively and slows concurrent Cortex-A78C GEMMs. In contrast, putting the idle `4×A78C` cores to work via single-read `v75_dot4`, dual-chip row-splitting (`la_out`/`fa_o`/`fa_q`/`la_qkv`), and zero-overhead dual-chip MTP shortlist splitting delivered the full **`+2.00 tok/s (+14.9%)`** jump to **`15.39 tok/s`** mean (**`17.17` JSON / `18.27` Turbo**).

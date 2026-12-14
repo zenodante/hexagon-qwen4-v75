@@ -571,6 +571,8 @@ typedef struct {
     int lm_head_npu_split;
     int lm_permuted;
     int lm_shortlist_n;
+    int lm_shortlist_npu;  /* prefix rows of shortlist in lm_head_lo (NPU Q6P) */
+    int lm_shortlist_cpu;  /* prefix rows of shortlist in lm_head_cpu (CPU Q6S) */
     int32_t *lm_perm;      /* [Q4_VOCAB]: physical row -> original vocab ID */
     int32_t *lm_inv_perm;  /* [Q4_VOCAB]: original vocab ID -> physical row */
     qmat_t lm_head_hi;
@@ -737,7 +739,7 @@ static inline void repack_q6p_row(const uint32_t *src_row, uint32_t *dst_row) {
 }
 
 #ifdef Q4_HAS_HEXAGON_NPU
-static int load_lm_permutation(dense_file_t *df, const char *dir) {
+static int load_lm_permutation(dense_file_t *df, const char *dir, int npu_rows, int cpu_rows) {
     int32_t *short_ids = NULL;
     uint32_t v_short = 0;
     char p[512];
@@ -789,21 +791,43 @@ static int load_lm_permutation(dense_file_t *df, const char *dir) {
     int32_t *inv  = (int32_t *)malloc(Q4_VOCAB * sizeof(int32_t));
     if (!seen || !perm || !inv) { free(short_ids); free(seen); free(perm); free(inv); return 0; }
 
+    int draft_pct = 55;
+    {
+        const char *ev = getenv("Q4_DRAFT_NPU_PCT");
+        if (ev) draft_pct = atoi(ev);
+        if (draft_pct < 40) draft_pct = 40;
+        if (draft_pct > 100) draft_pct = 100;
+    }
+    int sl_npu = (int)v_short;
+    int sl_cpu = 0;
+    if (cpu_rows > 0 && draft_pct < 100) {
+        sl_npu = (((int)v_short * draft_pct / 100) + 63) & ~63;
+        if (sl_npu < 1024) sl_npu = 1024;
+        if (sl_npu > (int)v_short) sl_npu = (int)v_short;
+        sl_cpu = (int)v_short - sl_npu;
+        if (sl_cpu > cpu_rows) {
+            sl_cpu = cpu_rows & ~63;
+            sl_npu = (int)v_short - sl_cpu;
+        }
+    }
+
     int valid = 1;
-    for (uint32_t i = 0; i < v_short; i++) {
+    for (int i = 0; i < (int)v_short; i++) {
         int32_t v = short_ids[i];
         if (v < 0 || v >= Q4_VOCAB || seen[v]) { valid = 0; break; }
         seen[v] = 1;
-        perm[i] = v;
-        inv[v]  = (int32_t)i;
+        int phys = (i < sl_npu) ? i : (npu_rows + (i - sl_npu));
+        perm[phys] = v;
+        inv[v]     = phys;
     }
     if (!valid) {
         free(short_ids); free(seen); free(perm); free(inv);
         return 0;
     }
-    int pos = (int)v_short;
+    int pos = sl_npu;
     for (int v = 0; v < Q4_VOCAB; v++) {
         if (!seen[v]) {
+            if (pos == npu_rows) pos = npu_rows + sl_cpu;
             perm[pos] = v;
             inv[v]    = pos;
             pos++;
@@ -811,10 +835,12 @@ static int load_lm_permutation(dense_file_t *df, const char *dir) {
     }
     free(short_ids);
     free(seen);
-    df->lm_perm        = perm;
-    df->lm_inv_perm    = inv;
-    df->lm_shortlist_n = (int)v_short;
-    df->lm_permuted    = 1;
+    df->lm_perm          = perm;
+    df->lm_inv_perm      = inv;
+    df->lm_shortlist_n   = (int)v_short;
+    df->lm_shortlist_npu = sl_npu;
+    df->lm_shortlist_cpu = sl_cpu;
+    df->lm_permuted      = 1;
     return 1;
 }
 
@@ -902,7 +928,6 @@ static int dense_load_npu(dense_file_t *df, const char *dir, const char *path, n
      *   - c0 (rpcmem, 124,160 rows): rows 0..65535 = shared MTP shortlist (+104 MiB rpcmem saved!)
      *   - c1 (rpcmem, npu_rows - 124,160 rows): remainder of NPU slice (~68% total on Hexagon v79)
      *   - lm_cpu_buf (64-bit Host-RAM, Q6S split 4+2 bit): remaining ~32% on 8-core Oryon (+136 MiB rpcmem saved!) */
-    load_lm_permutation(df, dir);
     int iw = dense_find_idx(df, "language_model.lm_head.weight");
     int is = dense_find_idx(df, "language_model.lm_head.scales");
     int ib = dense_find_idx(df, "language_model.lm_head.biases");
@@ -916,6 +941,7 @@ static int dense_load_npu(dense_file_t *df, const char *dir, const char *path, n
     if (npu_rows > Q4_VOCAB) npu_rows = Q4_VOCAB;
     const int hi_npu_rows = npu_rows - lo_rows;
     const int cpu_rows    = Q4_VOCAB - npu_rows;
+    load_lm_permutation(df, dir, npu_rows, cpu_rows);
 
     const size_t lo_w_sz  = (size_t)lo_rows * 1536ULL,     lo_sb_sz  = (size_t)lo_rows * 64ULL;
     const size_t lo_off_s = (lo_w_sz + 127ULL) & ~127ULL;
@@ -2536,8 +2562,8 @@ static void npu_finish_hc_collapse(npu_ctx_t *npu, float *x_in, float *inj_out) 
     }
 }
 
-static void npu_submit_hc_collapse_batch(npu_ctx_t *npu, const hc_weights_t *hc,
-                                         const float *Hn_all, int B, int want_inj) {
+static void npu_submit_hc_collapse_batch_ex(npu_ctx_t *npu, const hc_weights_t *hc,
+                                            const float *Hn_all, int B, int want_inj, uint32_t sh_exp_va) {
     size_t x_bytes = (size_t)B * Q4_CD * sizeof(float);
     memcpy(npu->io_buf + Q4_NPU_IO_X_OFF, Hn_all, x_bytes);
     q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
@@ -2554,11 +2580,17 @@ static void npu_submit_hc_collapse_batch(npu_ctx_t *npu, const hc_weights_t *hc,
         cmd.hc.inj_s_va = hc->inject.s_va;
         cmd.hc.inj_b_va = hc->inject.b_va;
     }
-    cmd.hc.x_off = Q4_NPU_IO_X_OFF;
-    cmd.hc.y_off = Q4_NPU_IO_Y_OFF;
+    cmd.hc.x_off     = Q4_NPU_IO_X_OFF;
+    cmd.hc.y_off     = Q4_NPU_IO_Y_OFF;
+    cmd.hc.sh_exp_va = sh_exp_va;
     struct q4_dq_buffer txb = { (uint32_t)npu->io_fd, (uint32_t)x_bytes, Q4_NPU_IO_X_OFF,
                                 Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
     npu_dq_submit(npu, &cmd, &txb, 1);
+}
+
+static void npu_submit_hc_collapse_batch(npu_ctx_t *npu, const hc_weights_t *hc,
+                                         const float *Hn_all, int B, int want_inj) {
+    npu_submit_hc_collapse_batch_ex(npu, hc, Hn_all, B, want_inj, 0u);
 }
 
 static void npu_finish_hc_collapse_batch(npu_ctx_t *npu, int B, float *x_in_all, float *inj_all) {
@@ -4372,8 +4404,7 @@ static void run_lm_head(q4_model_t *m, const float *x_final, float *logits_out) 
 }
 
 #ifdef Q4_HAS_HEXAGON_NPU
-static int npu_run_q6_argmax(npu_ctx_t *npu, const qmat_t *mat, const float *x,
-                             int32_t *id1_out, int32_t *id2_out, float *v1_out, float *v2_out) {
+static int npu_submit_q6_argmax(npu_ctx_t *npu, const qmat_t *mat, const float *x) {
     if (!npu->enabled || !mat->w_va) return -1;
     memcpy(npu->io_buf + Q4_NPU_IO_X_OFF, x, (size_t)mat->in_dim * sizeof(float));
     struct q4_dq_buffer txb = { (uint32_t)npu->io_fd, (uint32_t)mat->in_dim * 4u, Q4_NPU_IO_X_OFF,
@@ -4385,7 +4416,12 @@ static int npu_run_q6_argmax(npu_ctx_t *npu, const qmat_t *mat, const float *x,
     cmd.gemv.n_mats = 1;
     cmd.gemv.x_off = Q4_NPU_IO_X_OFF;
     cmd.gemv.mats[0] = (q4_mat_desc_t){ mat->w_va, mat->s_va, mat->b_va, (uint32_t)mat->out_dim, Q4_NPU_IO_Y_OFF };
-    q4_npu_resp_t resp = npu_dq_call(npu, &cmd, &txb, 1);
+    npu_dq_submit(npu, &cmd, &txb, 1);
+    return 0;
+}
+
+static int npu_finish_q6_argmax(npu_ctx_t *npu, int32_t *id1_out, int32_t *id2_out, float *v1_out, float *v2_out) {
+    q4_npu_resp_t resp = npu_dq_wait(npu);
     if (resp.status != 0) return -2;
     const uint32_t *res = (const uint32_t *)(npu->io_buf + Q4_NPU_IO_Y_OFF);
     if (id1_out) *id1_out = (int32_t)res[0];
@@ -4398,8 +4434,14 @@ static int npu_run_q6_argmax(npu_ctx_t *npu, const qmat_t *mat, const float *x,
     return 0;
 }
 
-static int npu_run_q6_top48_single(npu_ctx_t *npu, const qmat_t *mat, const float *x, q4_top_ent_t *out_top) {
-    if (!npu->enabled || !mat->w_va || !out_top) return -1;
+static int npu_run_q6_argmax(npu_ctx_t *npu, const qmat_t *mat, const float *x,
+                             int32_t *id1_out, int32_t *id2_out, float *v1_out, float *v2_out) {
+    if (npu_submit_q6_argmax(npu, mat, x) != 0) return -1;
+    return npu_finish_q6_argmax(npu, id1_out, id2_out, v1_out, v2_out);
+}
+
+static int npu_submit_q6_top48_single(npu_ctx_t *npu, const qmat_t *mat, const float *x) {
+    if (!npu->enabled || !mat->w_va) return -1;
     memcpy(npu->io_buf + Q4_NPU_IO_X_OFF, x, (size_t)mat->in_dim * sizeof(float));
     struct q4_dq_buffer txb = { (uint32_t)npu->io_fd, (uint32_t)mat->in_dim * 4u, Q4_NPU_IO_X_OFF,
                                 Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
@@ -4411,11 +4453,21 @@ static int npu_run_q6_top48_single(npu_ctx_t *npu, const qmat_t *mat, const floa
     cmd.gemv.batch      = 1;
     cmd.gemv.x_off      = Q4_NPU_IO_X_OFF;
     cmd.gemv.mats[0]    = (q4_mat_desc_t){ mat->w_va, mat->s_va, mat->b_va, (uint32_t)mat->out_dim, Q4_NPU_IO_Y_OFF };
-    q4_npu_resp_t resp = npu_dq_call(npu, &cmd, &txb, 1);
+    npu_dq_submit(npu, &cmd, &txb, 1);
+    return 0;
+}
+
+static int npu_finish_q6_top48_single(npu_ctx_t *npu, q4_top_ent_t *out_top) {
+    q4_npu_resp_t resp = npu_dq_wait(npu);
     if (resp.status != 0) return -2;
     memcpy(out_top, npu->io_buf + Q4_NPU_IO_Y_OFF, Q4_LM_TOPK * sizeof(q4_top_ent_t));
     cpu_top48_sort_desc(out_top, Q4_LM_TOPK);
     return 0;
+}
+
+static int npu_run_q6_top48_single(npu_ctx_t *npu, const qmat_t *mat, const float *x, q4_top_ent_t *out_top) {
+    if (!out_top || npu_submit_q6_top48_single(npu, mat, x) != 0) return -1;
+    return npu_finish_q6_top48_single(npu, out_top);
 }
 #endif
 

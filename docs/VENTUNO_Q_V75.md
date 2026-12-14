@@ -367,6 +367,25 @@ Physical VENTUNO Q A/B results (`Dual-BF16`, `T1=1169` at `--cache-mb 2040 --t2-
 | Stock `k=8` `en` / `zh` (`--prewarm`) | `8.97 / 9.31 tok/s` | **`10.07 / 10.59 tok/s`** | **`+12.0% / +13.7%`** | `10.3→2.1` / `8.9→1.6 ms`, `verify -13.8%` |
 | 2K Prefill (`k=4+Eq.4`, SDOT + DSP `l2fetch`) | `36.25 tok/s` (`56.50 s`) | **`36.40 tok/s`** (`56.26 s`) | **`+0.4%`** | `Gen IDs = [11751,13,561,6511]` bit-exact |
 
+#### Decode Breakthrough: HVX Vector Stores, Shared-Expert Overlap, Single-Read `v75_dot4`, Dual-Chip Attention Row-Split & Shortlist Split (`13.39 → 15.39 tok/s`, up to `17.17` JSON / `18.27` Turbo)
+
+Guided by [VENTUNO_Q_DECODE.md](VENTUNO_Q_DECODE.md), six single-variable A/B-verified decode optimizations were shipped on physical VENTUNO Q (`test_v75_verify` `failures=0`, `Q4_PREFILL_HMX=check` `mismatches=0`, zero extra RAM/IOVA, zero router bias):
+1. **Draft Head Metadata Prefetch (`src/qwen4_skel.c`)**: Added bounded `S`/`B` `hex_l2fetch` (16 rows ahead) + `W` lookahead `8→12` in `exec_q6p_argmax`, cutting draft latency `17–18%` (`13.39 → 13.62 tok/s`, 4/4 bit-exact).
+2. **32-Row Full-HVX Output Reductions & 128B Vector Stores (`src/qwen4_skel.c`)**: Replaced scalar `hvx_store8_sf` / `hvx_add4_sf` extractions with 32-row HVX pair-sum trees, `hvx_load_64_bf16_as_2sf` dual loads, and aligned 128B stores in `exec_hc_up_batch_b2/b3/b4`, `exec_moe_b_down`, and `exec_q4_g64` (`13.62 → 13.78 tok/s`, 4/4 bit-exact).
+3. **Shared-Expert Overlap Behind CPU Routing (`src/q4_npu_cmd.h`, `src/qwen4_skel.c`, `src/qwen4_batch.h`)**: On `Q4_OP_HC_COLLAPSE_BATCH` for `mlp_hc`, retains `x_in` in VTCM, replies immediately to unblock CPU routing, and asynchronously computes `JOB_QUANT_Q4_B` + unweighted `shared_expert` `gate/up` on DSP (`moe_npu -0.9 to -1.2 ms/tok`, `+2.9%` decode, 0 extra IPC, 100% bit-exact).
+4. **4-Core Long-Context QSA Selection & Balanced `B=3` Full Attention (`src/qwen4_batch.h`)**: Partitions QSA block scoring across all 4 Cortex-A78C cores for `B<=4` and splits `B=3` Full Attention into 12 balanced `g4` jobs instead of 6 `g8` jobs (100% bit-exact; 16K Needle decode **`8.03 → 9.77 tok/s` (`+21.7%`)** with exact `849271.`, `logit=23.5103`).
+5. **Single-Read `v75_dot4` (`B=2..4`) + Dual-Chip Attention Row-Split (`src/qwen4_batch.h`)**: Replaced the outer-`b` loop in `ventuno_g64_rows` and single-token `gemm_q8_slice` tail (which previously read/unpacked weights `3×` on `B=3`) with shared-weight `v75_small_batch_rows` (`+0.34 tok/s`, 100% bit-exact), then row-split `la_out`/`fa_o` (`70%` NPU), `fa_q` (`75%` NPU), and `la_qkv` (`85%` NPU) concurrently across NPU and 4×A78C (`la_proj + fa_proj -25%`, lifting 4-task mean to **`15.03 tok/s`**).
+6. **Zero-Overhead Dual-Chip MTP Draft Shortlist (`src/qwen4_engine.c`, `src/qwen4_mtp.h`)**: Places `55%` (`36,096` rows) of the 65,536-token shortlist at the start of NPU `lm_head_lo` (Q6P) and `45%` (`29,440` rows) at the start of CPU `lm_head_cpu` (Q6S), running both chips concurrently in `mtp_draft_argmax` and `mtp_draft_top48` (`draft -19%`, 0 extra RAM/IOVA, 4/4 bit-exact vs `100% NPU`).
+- **Hexagon v75 User DMA Probe (`Q4_OP_DMA_PROBE` in `test_v75_verify`)**: Verified `.bss` 64B-aligned descriptors achieve **`47.06 GB/s`** DDR→VTCM (`93.4 µs` for 4.5 MiB, `dm_st=0x0, mis=0`, zero first-access corruption), while confirming streaming DMA in decode kernels is net slower (`-0.7%`) because `l2fetch` already saturates HVX ALU and `srcbypass=1` contends with concurrent CPU GEMMs (reverted per A/B discipline).
+
+| Workload (Physical VENTUNO Q, Dual-BF16, `T1=1225–1226`, `T2=4096`, `--prewarm`, `--mtp 2`) | Baseline (`dac4d85`) | **Current Production** | Gain |
+| --- | ---: | ---: | ---: |
+| Fast `json` / `c` / `en` / `zh` (`k=4+Eq.4`, `rb=0`, 2-rep mean) | `14.84 / 13.88 / 13.04 / 11.79` | **`17.08 / 16.24 / 13.95 / 14.28 tok/s`** *(peaks 17.17 / 16.54)* | **`+15.1% / +17.0% / +7.0% / +21.1%`** |
+| **Fast 4-Task Mean (`rb=0`)** | **`13.39 tok/s`** | **`15.39 tok/s`** | **`+2.00 tok/s (+14.9%)`** |
+| **Turbo Low-IO (`--router-bias 0.15`) JSON / ZH** | `14.79–15.14 / 13.58` | **`18.27 / 15.57 tok/s`** (`55 / 64 ms/tok`) | **`+20.7% / +14.7%`** |
+| **Stock Full `k=8` (`rb=0`) EN / ZH** | `10.07 / 10.59` | **`12.17 / 11.20 tok/s`** | **`+20.9% / +5.8%`** |
+| **16K Needle (`pos=8192`, QSA active)** | `51.72` pref / `8.03` dec | **`53.75` pref / `9.77 tok/s` dec** (`849271.`, `logit 23.51`) | **`+21.7%` decode** |
+
 #### Prefill Breakthrough: Split Rebalancing, 4-Head `FA_SDOT` & Generalized Pure-HVX-Packed HMX (`36.25 → 51.75 tok/s`)
 
 Building on the SDOT baseline (`36.25 tok/s` 2K `k=4+Eq.4`, `30.45 tok/s` 2K `k=8`), three progressive prefill stages were implemented and verified on physical VENTUNO Q (`test_v75_verify` `failures=0`, `Q4_PREFILL_HMX=check` `0` bit mismatches across `1,635,674,112` FP32 outputs):
@@ -431,7 +450,7 @@ Measured back-to-back on physical VENTUNO Q (`af2c3f8`, Dual-BF16, `--npu --thre
 | Workload | Context / Needle Pos | Prefill Speed | Decode Speed | Exact Recall | HMX Fallbacks |
 | --- | --- | ---: | ---: | :---: | ---: |
 | **4K Needle** | `4,096` tok (`pos=2,048`) | **`56.71 tok/s`** (`72.23 s`) | **`10.30 tok/s`** (`mtp=0`) | **`849271.`** (logit `20.94`) | `0` |
-| **16K Needle (QSA active)** | `16,384` tok (`pos=8,192`) | **`51.72 tok/s`** (`316.79 s`) | **`8.03 tok/s`** | **`849271.`** (logit `23.51`) | `0` (`68,992` calls) |
+| **16K Needle (QSA active)** | `16,384` tok (`pos=8,192`) | **`53.75 tok/s`** (`304.83 s`) | **`9.77 tok/s`** *(was 8.03)* | **`849271.`** (logit `23.51`) | `0` (`68,992` calls) |
 | **32K Needle + `.kvswap` stress** | `32,768` tok (`pos=16,384`, `--kvswap-test 128`) | **`48.44 tok/s`** (`676.49 s`) | **`6.28 tok/s`** | **`849271.`** (logit `23.16`) | `0` (`~138K` calls) |
 
 - **17-Minute Continuous Thermal & Clock Telemetry (`1,024 s` uninterrupted HMX + A78C + NVMe load)**:
