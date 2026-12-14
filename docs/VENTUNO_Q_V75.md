@@ -1,6 +1,10 @@
 # Hexagon v75 & Arduino VENTUNO Q (QCS8275 Linux aarch64) Port
 
+See the [optimization roadmap in Chinese](VENTUNO_Q_OPTIMIZATION_ZH.md) for the latency analysis, hardware limits, and validation plan for future changes.
+
 > **Upstream Credit**: This port builds directly on [**afsozer/hexagon-qwen4**](https://github.com/afsozer/hexagon-qwen4) by [@afsozer](https://github.com/afsozer), originally engineered for Snapdragon 8 Elite (Hexagon v79, 6×HVX-128B, Android). All core bare-metal DSP kernels, Dual-Chip prefill, Asymmetric `g64` 128K KV, native 4-bit MTP, and zero-LoRA `Q4LP` recurrent depth originate from upstream.
+
+[Prefill-only update and HMX probe (中文)](VENTUNO_Q_PREFILL_ZH.md) documents the opt-out switch, matched comparisons and both the standalone FastRPC probe and the opt-in HMX model build.
 
 ## Target Hardware
 
@@ -316,6 +320,26 @@ Three additional NVMe/MoE/speculative optimizations were implemented and measure
 | Unseen Long zh (`k=8`, `--prewarm`) | `--router-bias 0.30` | `15.71 tok/s` | **`9.39 tok/s` (`+7.6%`)** | **`7.6 ms` (`-67.8%`)** | **`95.7%`** (`2,112`, `-58%`) |
 
    - All three JSON runs (`0.00 / 0.15 / 0.30`) produced **100% identical valid JSON**, and all Chinese runs remained fluent. `./qwen4-serve` enables `--prewarm --save-hot` automatically when `qwen4_hot_experts.bin` is present and defaults to `--router-bias 0.0` (strictly lossless) with `[r]` hotkey cycling `0.00 / 0.15 / 0.30`.
+
+#### Hexagon v75 P1+P2+P3 DSP Kernel Optimization (`S/B` `l2fetch`, Stack-Bounce Elimination, Dedicated `B=4` Kernels & `--lm-split 40`)
+
+Guided by [VENTUNO_Q_OPTIMIZATION_ZH.md](VENTUNO_Q_OPTIMIZATION_ZH.md) and `hexagon-llvm-objdump` analysis of `libqwen4_skel.so`:
+1. **P1 (`--lm-split 40` default on Linux v75)**: Sweeping `--lm-split 35..70` showed 50/50 overloaded 4×HVX vs 4×A78C `Q6S` and borderline consumed FastRPC IOVA (`1,057` vs `1,208` Tier-1 slots). Setting `g_lm_split_pct = 40` on `Q4_LINUX_NPU` balances both chips and reliably preserves `1,208` Tier-1 slots.
+2. **P2 (`B=1/2/3` Dense, MoE, LM Head & Prefill/ViT `l2fetch` + Macro Extract)**: Added amortized `hex_l2fetch` for the separate BF16 `S` (scale) and `B` (bias) DDR streams plus deeper `W` lookahead across `exec_q4_gemm_b2/b3`, `exec_hc_down_batch_b2/b3`, `exec_hc_up_batch_b2/b3`, `exec_q6p_top48_b1/b2/b3`, `exec_moe_b_gu`, `exec_moe_b_down`, `exec_q4_g64`, `exec_hc_down`/`up`, `exec_q4_gemm_large_*`, and `exec_q8_gemm_large`, and replaced `out4`/`out8` stack store-to-load bounces with pure `#define` `hvx_extract_f32` macros (`0` calls, `0` spills in `exec_moe_b_down` and `exec_q6p_top48_b1..b4`).
+3. **P3 (Dedicated Weight-Sharing `B=4` Kernels)**: Implemented `exec_q4_gemm_b4`, `exec_hc_down_batch_b4`, `exec_hc_up_batch_b4` (`0` spills), and `exec_q6p_top48_b4` (`0` spills) so `--mtp 3` unpacks weights once per row instead of falling back to `*_gen` (4× unpack).
+
+Interleaved on-board A/B results (`Dual-BF16`, `T1=1208`, `T2=2368`, `--spec-p 2`, `test_v75_verify` `failures=0`, **4/4 `K=2` tasks 100% BIT-EXACT**):
+
+| Task / Mode | Baseline (`84a37f3`) | **New (`K=2`)** | **New (`K=3`)** | Speedup (`K=2`) | `dense` / `moe_npu` / `lm_head` |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Fast `json` (`k=4+Eq.4, rb=0`) | `12.72 tok/s` | **`14.13 tok/s`** | `13.72 tok/s` | **`+11.1%`** | `37.7→32.8` / `6.8→4.4` (`-35%`) / `7.1→6.4 ms` |
+| Fast `c` (`k=4+Eq.4, rb=0`) | `10.33 tok/s` | **`11.57 tok/s`** | **`12.35 tok/s`** | **`+12.0%`** *(K=3: +19.6%)* | `47.9→41.6` / `9.8→6.3` (`-36%`) / `9.4→8.3 ms` |
+| Fast `en` (`k=4+Eq.4, rb=0`) | `11.41 tok/s` | **`12.69 tok/s`** | `11.65 tok/s` | **`+11.2%`** | `43.9→38.3` / `8.9→5.6` (`-37%`) / `8.7→7.7 ms` |
+| Fast `zh` (`k=4+Eq.4, rb=0`) | `11.33 tok/s` | **`12.82 tok/s`** | `12.72 tok/s` | **`+13.2%`** | `43.5→37.2` / `9.8→6.4` (`-35%`) / `8.5→7.5 ms` |
+| **Fast 4-Task Mean** | **`11.45 tok/s`** | **`12.80 tok/s`** | `12.61 tok/s` | **`+11.8%`** | **4/4 `BIT-EXACT MATCH`** |
+| Turbo `json` / `zh` (`--prewarm --router-bias 0.15`) | `13.39 / 11.48 tok/s` | **`15.14 / 12.94 tok/s`** | `14.60 tok/s` (json) | **`+13.1% / +12.7%`** | Breaks **15 tok/s** on VENTUNO Q |
+| Stock `zh` / `en` (`k=8, --prewarm`) | `9.38–9.69 tok/s` | **`10.29 / 10.22 tok/s`** | — | **`+6% to +10%`** | Stock `k=8` breaks **10 tok/s** |
+| 2K Prefill (`k=4+Eq.4`, SDOT + DSP `l2fetch`) | `28.15 tok/s` | **`36.25 tok/s`** (`56.50 s`) | — | **`+28.8%`** | `Gen IDs = [11751,13,561,6511]` bit-exact |
 
 To check the ARM kernels and I/O with the same toolchain as the engine, compile the following from the repository root inside the build container and run the resulting binary on the board with cores 0–7 available.
 

@@ -265,12 +265,23 @@ int main(void) {
     uint32_t *in = rpcmem_alloc(25, 1, 64), *out = rpcmem_alloc(25, 1, 64);
     in[0] = (uint32_t)(qid & 0xffffffffu); in[1] = (uint32_t)(qid >> 32);
     in[2] = (uint32_t)io_fd; in[3] = Q4_NPU_IO_TOTAL;
+#ifdef Q4_EXPERIMENTAL_HMX
+    in[4] = Q4_HMX_CHECK;
+#else
+    in[4] = 0;
+#endif
     remote_arg pa[2] = { {.buf = {in, 32}}, {.buf = {out, 32}} };
     h_invoke(h, REMOTE_SCALARS_MAKE(2, 1, 1), pa);
     printf("  [INIT] threads=%u vtcm=%.1fMB pwr_rc=0x%x dq_rc=0x%x io_va=0x%08x\n",
            out[0], out[1] / (1024.0 * 1024.0), out[2], out[3], out[4]);
     if (out[0] != 4 || out[1] < 8u * 1024u * 1024u || out[2] != 0 || out[3] != 0) g_failures++;
 
+#ifdef Q4_EXPERIMENTAL_HMX
+    if (out[5] != Q4_HMX_CHECK) {
+        fprintf(stderr, "HMX verification unavailable (status=%x)\n", out[5]);
+        g_failures++;
+    }
+#endif
     /* Map 64 MB workspace */
     size_t wsz = 64ULL * 1024 * 1024;
     uint8_t *wbuf = rpcmem_alloc(25, 1, (int)wsz);
@@ -335,7 +346,9 @@ int main(void) {
     memset(&cmd, 0, sizeof(cmd)); cmd.hdr.op = Q4_OP_NOP;
     dq_call_bufs(q, &cmd, &flw, 1);
 
-    uint32_t desc_off = Q4_NPU_IO_X_OFF + 65536u;
+    /* The next macro test reuses all 16 inputs. Descriptors inside
+     * those floats could turn a DSP address into a NaN activation. */
+    uint32_t desc_off = Q4_NPU_IO_X_OFF + 16u * K * sizeof(float);
     q4_moe_batch_exp_t *descs = (q4_moe_batch_exp_t *)(io_buf + desc_off);
     memset(ref, 0, 3 * 2048 * 4);
     for (int e = 0; e < 12; e++) {
@@ -381,6 +394,38 @@ int main(void) {
     dt_ms = (now_us() - t0) / 1000.0;
     check_rel("Q4_OP_MOE_Q4_MACRO B=16", ref, (float *)(io_buf + Q4_NPU_IO_Y_OFF), 16 * 2048, 2.5f);
     printf("    MOE_Q4_MACRO 1-exp B=16: wall=%.2f ms dsp=%.2f ms\n", dt_ms, resp.dsp_us / 1000.0);
+
+#ifdef Q4_EXPERIMENTAL_HMX
+    /* Exercise all supported batches, one-token tails and the HVX-only boundary.
+     * Vary scale and bias across rows and groups to catch layout errors. */
+    {
+        enum { rows = 8192, cols = 2048, groups = cols/64, scales = rows*cols/2,
+               biases = scales+rows*groups*2, yoff = 64*cols*4 };
+        uint16_t *s = (uint16_t *)(wbuf + scales), *z = (uint16_t *)(wbuf + biases);
+        for (int i = 0; i < rows*groups; i++) {
+            s[i] = f32_to_bf16(0.001f * (1+i%23));
+            z[i] = f32_to_bf16(-0.005f * (i%31));
+        }
+        for (int i = 0; i < 64*cols; i++)
+            x_all[i] = i < cols ? 0.f : i < 2*cols ? -1.f : sinf(0.017f*i);
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.hdr.op = Q4_OP_NOP;
+        dq_call_bufs(q, &cmd, &flw, 1);
+        cmd.gemv.op = Q4_OP_Q4_GEMM_LARGE;
+        cmd.gemv.in_dim = cols;
+        cmd.gemv.group_size = 64;
+        cmd.gemv.n_mats = 1;
+        cmd.gemv.mats[0] = (q4_mat_desc_t){wva, wva+scales, wva+biases, rows, yoff};
+        for (int b = 31; b <= 64; b++) {
+            cmd.gemv.batch = b;
+            resp = dq_call(q, &cmd, io_fd, 0, b*cols*4);
+            printf("  [HMX] B=%d dsp_us=%u hmx_us=%u mismatches=%d\n",
+                   b, resp.dsp_us, resp.reserved, resp.status);
+            if (!resp.dsp_us || resp.status || (resp.reserved != 0) != (b == 32 || b >= 44))
+                g_failures++;
+        }
+    }
+#endif
 
     /* 4. Multi-chunk 256 MiB HAP_mmap2 IOVA ceiling probe */
     printf("\n=== VENTUNO Q Multi-Chunk 256 MiB FastRPC + HAP_mmap2 Capacity Probe ===\n");

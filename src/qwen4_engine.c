@@ -317,6 +317,9 @@ typedef struct {
 typedef struct {
     int enabled;
     int dense_npu;
+#ifdef Q4_EXPERIMENTAL_HMX
+    uint32_t hmx_mode;
+#endif
     void *lib;
     remote_handle64 handle;
     dspqueue_t dq;
@@ -486,10 +489,23 @@ static int npu_init(npu_ctx_t *npu, const char *skel_dir) {
     npu->ctrl_in[1] = (uint32_t)(qid >> 32);
     npu->ctrl_in[2] = (uint32_t)npu->io_fd;
     npu->ctrl_in[3] = Q4_NPU_IO_TOTAL;
+#ifdef Q4_EXPERIMENTAL_HMX
+    npu->hmx_mode = 0;
+    const char *hmx = getenv("Q4_PREFILL_HMX");
+    if (hmx && !strcmp(hmx, "check")) npu->hmx_mode = Q4_HMX_CHECK;
+    if (hmx && !strcmp(hmx, "on")) npu->hmx_mode = Q4_HMX_RUN;
+    npu->ctrl_in[4] = npu->hmx_mode;
+#endif
     remote_arg pa[2] = { {.buf = {npu->ctrl_in, 32}}, {.buf = {npu->ctrl_out, 32}} };
     if (npu->h_invoke(npu->handle, REMOTE_SCALARS_MAKE(2, 1, 1), pa) != 0) return -8;
     if (npu->ctrl_out[3] != 0 || npu->ctrl_out[4] == 0) return -9;
     npu->io_va = npu->ctrl_out[4];
+#ifdef Q4_EXPERIMENTAL_HMX
+    if (npu->hmx_mode && npu->ctrl_out[5] != npu->hmx_mode) {
+        fprintf(stderr, "[HMX] unavailable, using HVX (status=%x)\n", npu->ctrl_out[5]);
+        npu->hmx_mode = 0;
+    }
+#endif
     HEXA_LOG("[NPU] Hexagon DSP v2.5 ready: threads=%u vtcm=%.1fMB pwr=0x%x dq=0x%x io_va=0x%08x (skel=%s)",
              npu->ctrl_out[0], npu->ctrl_out[1] / (1024.0 * 1024.0),
              npu->ctrl_out[2], npu->ctrl_out[3], npu->io_va, skel_dir ? skel_dir : "");
@@ -563,7 +579,11 @@ typedef struct {
     int lm_cpu_row_base;
 } dense_file_t;
 
+#if defined(Q4_LINUX_NPU)
+static int g_lm_split_pct = 40; /* % of lm_head rows on Hexagon v75 (40/60 balances 4xHVX vs 4xA78C Q6S & preserves T1=1208 slots) */
+#else
 static int g_lm_split_pct = 50; /* % of lm_head rows on Hexagon v79 (50% = 1 rpcmem chunk + 50% Oryon Q6S!) */
+#endif
 static int g_spec_p = 2;        /* F2a-2: x_proxy speculative UFS prefetch width (0..4, SM8750 warm+cold optimum = 2) */
 static int g_t2_npu_mode = 0;   /* 0=in-place CPU Tier-2 (fastest on Ventuno Q), 1..3=experimental Wave-2 NPU miss_buf staging */
 static int g_moe_active_k = Q4_TOP_K; /* active routed MoE experts per token (1..8, e.g. --top-k 4) */
@@ -4743,6 +4763,11 @@ int main(int argc, char **argv) {
             perror("Ventuno compute affinity");
         } else {
             g_ventuno_fast = 1;
+#if defined(Q4_HAS_ARM_DOT) && !defined(__ARM_FEATURE_MATMUL_INT8)
+            const char *sdot = getenv("Q4_PREFILL_SDOT");
+            g_v75_prefill_sdot = !sdot || strcmp(sdot, "0") != 0;
+            fprintf(stderr, "[V75] prefill SDOT=%d\n", g_v75_prefill_sdot);
+#endif
             fprintf(stderr, "[V75] compute=0-3 io=4-7 threads=4 (extended spin waits)\n");
         }
     }

@@ -34,6 +34,17 @@ enum q4_npu_op {
 
 #define Q4_GEMM_L_MAX_B 64
 
+#ifdef Q4_EXPERIMENTAL_HMX
+/* ctrl_in[4] and ctrl_out[5]. The queue packet layout is unchanged. */
+#define Q4_HMX_RUN   0x484d5801u
+#define Q4_HMX_CHECK 0x484d5802u
+/* v75 uses 32 columns per HMX tile. The second tile only pays for
+ * itself above ~42 tokens on 2048 x 8192 Q4 g64 (see the batch sweep). */
+static inline int q4_hmx_batch(uint32_t b) {
+    return b == 32 || (b >= 44 && b <= Q4_GEMM_L_MAX_B);
+}
+#endif
+
 #define Q4_LM_TOPK 48
 
 typedef struct {

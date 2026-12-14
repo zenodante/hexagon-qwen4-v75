@@ -72,6 +72,45 @@ static int check_io(void) {
     return 0;
 }
 
+#if defined(Q4_LINUX_NPU) && defined(Q4_HAS_ARM_DOT) && !defined(__ARM_FEATURE_MATMUL_INT8)
+static int check_prefill(void) {
+    enum { M = 257, BMAX = 128 };
+    static uint32_t w[M * Q4_CD / 8];
+    static uint16_t s[M * Q4_CD / 64], z[M * Q4_CD / 64];
+    static float x[BMAX * Q4_CD], y[2][BMAX * M];
+    static xq_cpu_t q[BMAX];
+    int batches[] = { 5, 6, 7, 8, 16, 31, 32, 57, 64, 100, 128 };
+    for (int i = 0; i < M * Q4_CD / 8; ++i) w[i] = sample_u32();
+    for (int i = 0; i < M * Q4_CD / 64; ++i) {
+        s[i] = sample_bf16();
+        z[i] = sample_bf16();
+    }
+    for (int i = 0; i < BMAX * Q4_CD; ++i) x[i] = (int32_t)sample_u32() * 0x1p-30f;
+    g_ventuno_fast = 1;
+    int failures = 0;
+    for (int K = 256; K <= Q4_CD; K *= 2) {
+        qmat_t m = { w, s, z, 0,0,0, M, K, 4, 64 };
+        quantize_x_batch(x, BMAX, K, 64, q);
+        for (size_t j = 0; j < sizeof(batches)/sizeof(*batches); ++j) {
+            int B = batches[j];
+            double us[2];
+            for (int opt = 0; opt < 2; opt++) {
+                g_v75_prefill_sdot = opt;
+                gemm_ctx_t c = { &m, x, q, NULL, B, y[opt] };
+                double t0 = now_s();
+                for (int rep = 0; rep < 3; rep++)
+                    for (int t = 0; t < 4; t++) gemm_q4_g64_slice(t, 4, &c);
+                us[opt] = (now_s() - t0) * 1e6 / 3;
+            }
+            int bad = memcmp(y[0], y[1], B * M * sizeof(float)) != 0;
+            failures += bad;
+            printf("prefill K=%d B=%d %.1f -> %.1f us %s\n", K, B, us[0], us[1], bad ? "FAIL" : "exact");
+        }
+    }
+    return failures;
+}
+#endif
+
 int main(void) {
     enum { M = 513 };
     static uint32_t w[M * Q4_D / 8];
@@ -113,5 +152,8 @@ int main(void) {
             }
         }
     }
+#if defined(Q4_LINUX_NPU) && defined(Q4_HAS_ARM_DOT) && !defined(__ARM_FEATURE_MATMUL_INT8)
+    failures += check_prefill();
+#endif
     return failures != 0 || check_io();
 }

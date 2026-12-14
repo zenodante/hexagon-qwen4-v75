@@ -4,7 +4,9 @@ set -euo pipefail
 # Build hexagon-qwen4 for Arduino VENTUNO Q (QCS8275, Ubuntu 24.04 aarch64, Hexagon v75 4xHVX-128B)
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-OUT_DIR="${1:-$REPO_DIR/build-ventuno-v75}"
+DEFAULT_OUT="$REPO_DIR/build-ventuno-v75"
+if [[ ${Q4_BUILD_HMX:-0} == 1 ]]; then DEFAULT_OUT="$DEFAULT_OUT/hmx-dense"; fi
+OUT_DIR="${1:-$DEFAULT_OUT}"
 DOCKER_IMAGE="${HEXAGON_DOCKER_IMAGE:-ghcr.io/snapdragon-toolchain/arm64-linux:v0.7}"
 
 mkdir -p "$OUT_DIR"
@@ -13,16 +15,23 @@ echo "[build-ventuno-v75] Repo:  $REPO_DIR"
 echo "[build-ventuno-v75] Out:   $OUT_DIR"
 echo "[build-ventuno-v75] Image: $DOCKER_IMAGE"
 
-docker run --rm --platform linux/amd64 \
+docker run --rm --platform linux/amd64 -e Q4_BUILD_HMX="${Q4_BUILD_HMX:-0}" \
   -v "$REPO_DIR:/src:ro" \
   -v "$OUT_DIR:/out" \
   "$DOCKER_IMAGE" bash -c '
 set -euo pipefail
 HEX_BIN=/opt/hexagon/6.6.0.0/tools/HEXAGON_Tools/19.0.07/Tools/bin
 
+dsp_extra=()
+host_extra=()
+if [[ $Q4_BUILD_HMX == 1 ]]; then
+  dsp_extra=(-mhmx -DQ4_EXPERIMENTAL_HMX -I/opt/hexagon/6.6.0.0/incs -I/opt/hexagon/6.6.0.0/incs/stddef)
+  host_extra=(-DQ4_EXPERIMENTAL_HMX)
+fi
+
 echo "=== 1. Hexagon v75 DSP skeleton (4xHVX-128B, IEEE FP32) ==="
 "$HEX_BIN/hexagon-clang" \
-  -mv75 -mhvx -mhvx-length=128b -mhvx-ieee-fp -DN_HVX_THREADS=4 \
+  -mv75 -mhvx -mhvx-length=128b -mhvx-ieee-fp -DN_HVX_THREADS=4 "${dsp_extra[@]}" \
   -O3 -fPIC -ffreestanding -fno-builtin -Wall -Wextra \
   -c /src/src/qwen4_skel.c -o /tmp/qwen4_skel_v75.o
 
@@ -31,7 +40,7 @@ echo "=== 1. Hexagon v75 DSP skeleton (4xHVX-128B, IEEE FP32) ==="
   -o /out/libqwen4_skel.so /tmp/qwen4_skel_v75.o
 
 echo "=== 2. Linux aarch64 Engine (Cortex-A78C/A55 ARMv8.2-A + FP16 + DOTPROD + Hexagon v75 NPU) ==="
-aarch64-linux-gnu-gcc -O3 -DQ4_LINUX_NPU -march=armv8.2-a+fp16+dotprod \
+aarch64-linux-gnu-gcc -O3 -DQ4_LINUX_NPU "${host_extra[@]}" -march=armv8.2-a+fp16+dotprod \
   -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-format-truncation \
   /src/src/qwen4_engine.c -lm -ldl -lpthread -o /out/qwen4_ventuno
 
@@ -51,11 +60,12 @@ fi
 
 if [ -f /src/src/test_v75_verify.c ]; then
   aarch64-linux-gnu-gcc -O3 -march=armv8.2-a+fp16+dotprod \
-    /src/src/test_v75_verify.c -lm -ldl -lpthread -o /out/test_v75_verify
+    "${host_extra[@]}" /src/src/test_v75_verify.c -lm -ldl -lpthread -o /out/test_v75_verify
 fi
 
 '
-# Copy Python entry points on the host so repeated builds work on bind mounts.
+# Copy launchers and the paired benchmark on the host for repeat builds.
+cp "$REPO_DIR/tests/bench_v75_prefill.sh" "$OUT_DIR/bench_v75_prefill.sh"
 cp "$SCRIPT_DIR/qwen4_launcher.py" "$OUT_DIR/qwen4-serve"
 chmod +x "$OUT_DIR/qwen4-serve"
 cp "$SCRIPT_DIR/ventuno_zh_shortlist.py" "$OUT_DIR/ventuno_zh_shortlist.py"

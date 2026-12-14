@@ -6,11 +6,15 @@
 
 Full port details, hardware verification (`test_v75_verify`), and step-by-step reproduction guide: **[docs/VENTUNO_Q_V75.md](docs/VENTUNO_Q_V75.md)**
 
-| **11.77 tok/s** *(up to 13.39)* | **9.39–9.69 tok/s** | **12.99 tok/s** (`temp=0.6`) | **29.21 tok/s** | **3.83 s ViT (`3.93×`)** | **100% 4K Recall** |
+[中文优化路线图与性能上限分析](docs/VENTUNO_Q_OPTIMIZATION_ZH.md) covers measured bottlenecks, bandwidth estimates, and proposed experiments for the v75 port.
+
+| **12.80 tok/s** *(up to 15.14)* | **10.22–10.29 tok/s** | **12.99 tok/s** (`temp=0.6`) | **36.25 tok/s** *(37.82 HMX)* | **3.83 s ViT (`3.93×`)** | **100% 4K Recall** |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| `k=4 + Eq. 4` + Dual-BF16 + MTP | Stock `k=8` + Dual-BF16 + MTP | Leviathan Lossless Sampling (`+36%`) | 2K Dual-Chip Prefill | Dual-Chip Lossless Q8 ViT | `849271` @ 4K (`28.1 tok/s`) |
+| `k=4 + Eq. 4` + Dual-BF16 + P2/P3 | Stock `k=8` + Dual-BF16 + P2/P3 | Leviathan Lossless Sampling (`+36%`) | 2K Dual-Chip Prefill | Dual-Chip Lossless Q8 ViT | `849271` @ 4K (`28.1 tok/s`) |
 
 The default `fast` preset uses all eight CPU cores alongside Hexagon v75 (`4×A78C` compute + `4×A55` async NVMe I/O & cache transfers; leave CPUs `0–7` unpinned), bilingual EN/ZH MTP shortlist, Dual-BF16 NVMe offload (`0 MB` extra RAM), and automatic Tier-1 hot-expert pre-warm.
+
+[Prefill experiment and HMX validation (中文)](docs/VENTUNO_Q_PREFILL_ZH.md) — On a 2,048-token synthetic prompt, the v75 ARM SDOT path raised prefill from 28.15 to 36.18 tok/s. A separate matched test with 1,057 Tier-1 slots reached 37.82 tok/s with opt-in HMX on Q4 attention projections, up from 36.11 tok/s with SDOT and HVX.
 
 ### Current VENTUNO Q Progress & Measured Benchmarks
 
@@ -18,8 +22,10 @@ All numbers below were measured on physical **Arduino VENTUNO Q** (`QCS8275`, `4
 
 | Capability / Optimization | Configuration | Physical Board Result | Key Gain / Status |
 | --- | --- | --- | --- |
-| **4-Task Greedy Decode (Mean)** | `k=4 + Eq. 4`, Dual-BF16, `--mtp 2` | **`11.77 tok/s`** (`json 13.00 / c 11.15 / en 11.32 / zh 11.60`) | `+10.7%` over prior `10.63 tok/s`; `K=2` beats `K=3` (`11.14 tok/s`) on 4×HVX |
-| **Stock Full `k=8` Decode** | `k=8`, Dual-BF16, `--mtp 2` | **`9.39–9.69 tok/s`** (8-Q factual mean `9.69`; unseen `9.39` @ `rb=0.30`) | Up from `6.47 tok/s` (`+45–50%`) |
+| **4-Task Greedy Decode (Mean)** | `k=4 + Eq. 4`, Dual-BF16, `--mtp 2`, P1+P2+P3 DSP | **`12.80 tok/s`** (`json 14.13 / c 11.57 [K=3: 12.35] / en 12.69 / zh 12.82`) | **`+11.8%`** bit-exact over `11.45` (`moe_npu -35.7%`, `dense -13.4%`, `lm_head -11.2%`) |
+| **Turbo Low-IO Decode** | `k=4 + Eq. 4`, Dual-BF16, `--prewarm --router-bias 0.15` | JSON **`15.14 tok/s`** / zh **`12.94 tok/s`** | Breaks `15 tok/s`; `-45% to -50%` NVMe `moe_io`, 100% identical valid JSON |
+| **Stock Full `k=8` Decode** | `k=8`, Dual-BF16, `--prewarm`, `--mtp 2` | **`10.22–10.29 tok/s`** (`zh 10.29 / en 10.22`) | Up from `6.47 tok/s` (`+59%`), 8/8 Math pass@1 |
+| **2K Dual-Chip Prefill** | 4-token interleaved ARM SDOT + DSP `l2fetch` (opt. HMX) | **`36.25 tok/s`** (`56.50 s`) / **`37.82 tok/s`** (exp. HMX) | **`+28.8%`** (`+34.4%` HMX) bit-exact over `28.15 tok/s` |
 | **Sampling (`temp=0.6`) in `--serve`** | Leviathan rejection sampling, `--mtp 2` | JSON **`12.99 tok/s`** / zh **`9.55 tok/s`** | **`+36.0%`** JSON / **`+6.9%`** zh vs `--mtp 0` (`9.55 / 8.93 tok/s`), mathematically lossless |
 | **Dual-BF16 NVMe Offload** | `qwen4_embed_bf16.bin` (1.02 GB) + `qwen4_engram_bf16.bin` (40.96 GB) | **`11.14 tok/s`** zh (`ple_io = 0.0 ms`, `0 MB` extra RAM) | `0.00%` embed/Engram quantization error (was `0.74%` / `8.13%`), `28.37 tok/s` 2K prefill |
 | **Hot-Expert Tier-1 Pre-Warm** | `--prewarm --save-hot` (`qwen4_hot_experts.bin`, 40 KB) | Unseen zh **`11.13–11.81 tok/s`** (`0.20–1.36 s` warm-up for 2.04 GB) | Turn-1 decode **`+9.4% to +11.7%`**, prefill **`+7.6% to +31.4%`**, lossless |
