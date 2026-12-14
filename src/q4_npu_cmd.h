@@ -69,6 +69,8 @@ enum q4_npu_op {
 #define Q4_HMX_RUN   0x484d5801u
 #define Q4_HMX_CHECK 0x484d5802u
 #define Q4_HMX_FP16  0x484d5803u
+/* ctrl_out[6] advertises support for Q4_FA_F_QSA_MASK. */
+#define Q4_HMX_QSA_MASK_CAP 0x51534131u
 /* v75 uses 32 columns per HMX tile. With pure-HVX balanced-base-7 X-packing,
  * 1-tile HMX (B=20..32) and 2-tile HMX (B=33..64) both beat HVX across Q4 g64 shapes. */
 static inline int q4_hmx_batch(uint32_t b) {

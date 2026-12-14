@@ -319,6 +319,7 @@ typedef struct {
     int dense_npu;
 #ifdef Q4_EXPERIMENTAL_HMX
     uint32_t hmx_mode;
+    int hmx_qsa_mask;
 #endif
     void *lib;
     remote_handle64 handle;
@@ -505,19 +506,28 @@ static int npu_init(npu_ctx_t *npu, const char *skel_dir) {
     npu->ctrl_in[2] = (uint32_t)npu->io_fd;
     npu->ctrl_in[3] = Q4_NPU_IO_TOTAL;
 #ifdef Q4_EXPERIMENTAL_HMX
-    npu->hmx_mode = Q4_HMX_RUN;
     const char *hmx = getenv("Q4_PREFILL_HMX");
+    npu->hmx_mode = Q4_HMX_RUN;
+#ifdef Q4_LINUX_NPU
+    if (!hmx || !*hmx) npu->hmx_mode = Q4_HMX_FP16;
+#endif
     if (hmx && (!strcmp(hmx, "off") || !strcmp(hmx, "0"))) npu->hmx_mode = 0;
     else if (hmx && !strcmp(hmx, "check")) npu->hmx_mode = Q4_HMX_CHECK;
     else if (hmx && !strcmp(hmx, "fp16"))  npu->hmx_mode = Q4_HMX_FP16;
     else if (hmx && (!strcmp(hmx, "exact") || !strcmp(hmx, "on") || !strcmp(hmx, "1"))) npu->hmx_mode = Q4_HMX_RUN;
     npu->ctrl_in[4] = npu->hmx_mode;
+    npu->ctrl_out[6] = 0;
 #endif
     remote_arg pa[2] = { {.buf = {npu->ctrl_in, 32}}, {.buf = {npu->ctrl_out, 32}} };
     if (npu->h_invoke(npu->handle, REMOTE_SCALARS_MAKE(2, 1, 1), pa) != 0) return -8;
     if (npu->ctrl_out[3] != 0 || npu->ctrl_out[4] == 0) return -9;
     npu->io_va = npu->ctrl_out[4];
 #ifdef Q4_EXPERIMENTAL_HMX
+    npu->hmx_qsa_mask = npu->ctrl_out[6] == Q4_HMX_QSA_MASK_CAP;
+    if (npu->hmx_mode == Q4_HMX_FP16 && !npu->hmx_qsa_mask) {
+        fprintf(stderr, "[HMX] DSP library lacks sparse QSA mask support. Using CPU sparse attention. "
+                        "Update libqwen4_skel.so from the matching build.\n");
+    }
     if (npu->hmx_mode && npu->ctrl_out[5] != npu->hmx_mode) {
         fprintf(stderr, "[HMX] unavailable, using HVX (status=%x)\n", npu->ctrl_out[5]);
         npu->hmx_mode = 0;

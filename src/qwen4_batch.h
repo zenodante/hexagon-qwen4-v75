@@ -1572,7 +1572,11 @@ static int g_pf_env_inited  = 0;
 #ifdef Q4_EXPERIMENTAL_HMX
 static uint32_t g_pf_hmx_dma;
 static int g_pf_moe_list = 1;
+#ifdef Q4_LINUX_NPU
+static int g_pf_qsa_hmx = 1;
+#else
 static int g_pf_qsa_hmx;
+#endif
 #endif
 
 typedef struct {
@@ -1616,7 +1620,7 @@ static inline void q4_pf_env_init(int hmx_active) {
 #ifdef Q4_EXPERIMENTAL_HMX
     if ((e = getenv("Q4_PF_HMX_DMA")) && !strcmp(e, "1")) g_pf_hmx_dma = Q4_HMX_F_USE_DMA;
     if ((e = getenv("Q4_PF_MOE_LIST")) && !strcmp(e, "0")) g_pf_moe_list = 0;
-    if ((e = getenv("Q4_PF_QSA_HMX"))) {
+    if ((e = getenv("Q4_PF_QSA_HMX")) && *e) {
         g_pf_qsa_hmx = !strcmp(e, "check") ? 2 : !strcmp(e, "1");
     }
 #endif
@@ -5797,7 +5801,7 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
     const int hmx_fa_supported = sn == NULL && !skip_out_proj && B >= 16 && B <= Q4_HMX_FP16_MAX_B &&
         m->npu.enabled && m->npu.hmx_mode == Q4_HMX_FP16 && m->experts.miss_buf &&
         m->experts.miss_va && npu_q4_gemm_large_supported(m, &lw->fa_o);
-    const int use_hmx_qsa = g_pf_qsa_hmx && hmx_fa_supported && !fa_dense_ok &&
+    const int use_hmx_qsa = g_pf_qsa_hmx && m->npu.hmx_qsa_mask && hmx_fa_supported && !fa_dense_ok &&
         base_pos + B <= (int)Q4_FA_QSA_MAX_KV && !pos3d;
     if (hmx_fa_supported && fa_dense_ok && base_pos + B <= 2048 &&
         (base_pos == 0 || (g_hmx_fa_layer == l && g_hmx_fa_len == base_pos && !g_hmx_fa_sparse))) {

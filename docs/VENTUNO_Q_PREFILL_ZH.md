@@ -232,7 +232,7 @@ bash bench_v75_prefill.sh . ~/ventuno-q-qwen4/models/qwen4-packed repeat-2k 2048
 
 ## Direct FP16 HMX 预填充
 
-Linux v75 构建可用 `Q4_PREFILL_HMX=fp16` 启用。Q4、Q8 和 BF16 投影共用单平面 FP16 HMX 内核，按 token 缩放激活，并在一个提交中处理最多 128 个 token。Macro-MoE 在首个预填块可合批提交最多四个专家切片，后续块使用单切片提交。DeltaNet 的两个 64-token WY 块共用 VTCM 中的状态，离开 DSP 路径前将状态写回。密集 FlashAttention 在连续的前 2,048 个 token 内使用 HMX 和 HVX。稀疏 QSA 默认走 CPU，可用 `Q4_PF_QSA_HMX=1` 启用 DSP 稀疏注意力。FP16 舍入可能改变 logits 和专家路由。默认的 `Q4_PREFILL_HMX=on` 使用原有整数重建 HMX 路径。
+VENTUNO Q 的 Linux v75 HMX 构建默认使用 Direct FP16（`Q4_PREFILL_HMX=fp16`）。Q4、Q8 和 BF16 投影共用单平面 FP16 HMX 内核，按 token 缩放激活，并在一个提交中处理最多 128 个 token。Macro-MoE 在首个预填块可合批提交最多四个专家切片，后续块使用单切片提交。DeltaNet 的两个 64-token WY 块共用 VTCM 中的状态，离开 DSP 路径前将状态写回。密集 FlashAttention 在连续的前 2,048 个 token 内使用 HMX 和 HVX，符合条件的稀疏 QSA 批次也默认使用 HMX。用 `Q4_PF_QSA_HMX=0` 可切回 CPU 稀疏注意力。FP16 舍入可能改变 logits 和专家路由。用 `Q4_PREFILL_HMX=on` 可选择原有整数重建路径，用 `Q4_PREFILL_HMX=off` 可关闭 HMX 预填充。
 
 板端使用 Q4 dense、BF16 embedding 和 Engram、四个 A78C 计算线程、`--cache-mb 1792 --t2-mb 4096 --router-bias 0 --mtp 0`。下表的 2K 速度取自最终构建，每轮启动新进程，关闭诊断。
 
@@ -249,7 +249,7 @@ Fast 的 FlashAttention 阶段为 0.57 s，DeltaNet 状态更新为 1.39–1.40 
 
 ### 稀疏 QSA 的 HMX 加速
 
-CPU 继续为每个 query 选出 top-512 个块。DSP 按 64 个 key 读取 FP16 K/V，用 HMX 计算 QKᵀ 和 PV，并由 HVX 在 online softmax 中应用选块掩码和因果掩码。结果在 DSP 上直接进入 `fa_o`。该路径覆盖 4,096 个 token 以内符合批次条件的文本预填。
+CPU 继续为每个 query 选出 top-512 个块。DSP 按 64 个 key 读取 FP16 K/V，用 HMX 计算 QKᵀ 和 PV，并由 HVX 在 online softmax 中应用选块掩码和因果掩码。结果在 DSP 上直接进入 `fa_o`。该路径覆盖 4,096 个 token 以内符合批次条件的文本预填。DSP 库在初始化时报告掩码支持情况。旧库走 CPU 稀疏注意力，启动时会提示更新配套的 `libqwen4_skel.so`。
 
 | VENTUNO Q 用例 | CPU 稀疏注意力 | HMX 稀疏注意力 | 第二段 2K 的注意力 |
 | --- | ---: | ---: | ---: |
@@ -272,7 +272,7 @@ CPU 继续为每个 query 选出 top-512 个块。DSP 按 64 个 key 读取 FP16
 
 ```bash
 export ADSP_LIBRARY_PATH="$Q4_BIN;/usr/lib/rfsa/adsp;/dsp/cdsp"
-Q4_PREFILL_HMX=fp16 "$Q4_BIN/qwen4_ventuno" \
+"$Q4_BIN/qwen4_ventuno" \
     --dir "$QWEN4_PACKED_DIR" --dense qwen4_dense_q4.bin \
     --embed qwen4_embed_bf16.bin --engram qwen4_engram_bf16.bin \
     --npu --threads 4 --cache-mb 1792 --t2-mb 4096 \

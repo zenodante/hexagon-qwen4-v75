@@ -284,6 +284,7 @@ int main(void) {
     in[2] = (uint32_t)io_fd; in[3] = Q4_NPU_IO_TOTAL;
 #ifdef Q4_EXPERIMENTAL_HMX
     in[4] = Q4_HMX_CHECK;
+    out[6] = 0;
 #else
     in[4] = 0;
 #endif
@@ -296,6 +297,10 @@ int main(void) {
 #ifdef Q4_EXPERIMENTAL_HMX
     if (out[5] != Q4_HMX_CHECK) {
         fprintf(stderr, "HMX verification unavailable (status=%x)\n", out[5]);
+        g_failures++;
+    }
+    if (out[6] != Q4_HMX_QSA_MASK_CAP) {
+        fprintf(stderr, "DSP skeleton did not advertise sparse QSA masks\n");
         g_failures++;
     }
 #endif

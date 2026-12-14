@@ -6130,6 +6130,7 @@ static int do_init(uint32_t sc, remote_arg *pra) {
     out[4] = (uint32_t)(uintptr_t)g_io_base;
 #ifdef Q4_EXPERIMENTAL_HMX
     out[5] = g_hmx_mode;
+    if (pra[1].buf.nLen >= 28) out[6] = Q4_HMX_QSA_MASK_CAP;
 #else
     out[5] = 0;
 #endif

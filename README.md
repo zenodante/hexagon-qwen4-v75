@@ -12,13 +12,13 @@ Full port details, hardware verification (`test_v75_verify`), and step-by-step r
 
 | **15.39 tok/s** *(17.17 JSON / 18.27 Turbo)* | **11.20–12.17 tok/s** | **12.99 tok/s** (`temp=0.6`) | **166.45–167.14 tok/s** *(144.49–144.83 `k=8`)* | **2.37 s Q4 HMX ViT (`6.36×`)** | **100% 16K Recall** |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| `k=4 + Eq. 4` + Dual-BF16 + Dual-Chip Decode | Stock `k=8` + Dual-BF16 + Dual-Chip Decode | Leviathan Lossless Sampling (`+36%`) | 2K Direct FP16 HMX Prefill (opt-in) | Q4 HMX (`2.37 s`) / Q8 (`3.83 s`) | `849271` @ 16K (`9.77 tok/s` dec) |
+| `k=4 + Eq. 4` + Dual-BF16 + Dual-Chip Decode | Stock `k=8` + Dual-BF16 + Dual-Chip Decode | Leviathan Lossless Sampling (`+36%`) | 2K Direct FP16 HMX Prefill | Q4 HMX (`2.37 s`) / Q8 (`3.83 s`) | `849271` @ 16K (`9.77 tok/s` dec) |
 
-The default `fast` preset uses all eight CPU cores alongside Hexagon v75 (`4×A78C` compute + `4×A55` async NVMe I/O & cache transfers; leave CPUs `0–7` unpinned), default-on generalized balanced-base-7 FP16 HMX prefill & Q4 ViT (`Q4_PREFILL_HMX=off` disables), 55/45 `lm_head` split (`1,225` Tier-1 slots / `2,067 MB`), bilingual EN/ZH MTP shortlist, Dual-BF16 NVMe offload (`0 MB` extra RAM), and automatic Tier-1 hot-expert pre-warm.
+The default `fast` preset uses all eight CPU cores alongside Hexagon v75 (`4×A78C` compute + `4×A55` async NVMe I/O & cache transfers; leave CPUs `0–7` unpinned), Direct FP16 HMX prefill and Q4 ViT, a 55/45 `lm_head` split, the bilingual EN/ZH MTP shortlist, Dual-BF16 NVMe offload (`0 MB` extra RAM), and automatic Tier-1 hot-expert pre-warm.
 
-Set `Q4_PREFILL_HMX=fp16` to enable Direct FP16 HMX prefill. The default `Q4_PREFILL_HMX=on` uses balanced-base-7 integer reconstruction and measured 60.51 tok/s in the 2K Fast control with hidden-state checks enabled. Direct FP16 rounding can change logits and expert routing. [Board results and reproduction guide (中文)](docs/VENTUNO_Q_PREFILL_ZH.md#direct-fp16-hmx-预填充)
+The VENTUNO Q HMX build defaults to Direct FP16 prefill (`Q4_PREFILL_HMX=fp16`). Set `Q4_PREFILL_HMX=on` to use balanced-base-7 integer reconstruction, or `Q4_PREFILL_HMX=off` to disable HMX prefill. The balanced-base-7 2K Fast control measured 60.51 tok/s with hidden-state checks enabled. Direct FP16 rounding can change logits and expert routing. [Board results and reproduction guide (中文)](docs/VENTUNO_Q_PREFILL_ZH.md#direct-fp16-hmx-预填充)
 
-With Direct FP16 enabled, set `Q4_PF_QSA_HMX=1` to run QSA-selected sparse attention on the DSP for eligible text prefill batches through 4,096 tokens. The CPU uses the existing top-512 block selector. Batches beyond the 4K limit use CPU sparse attention. [Sparse QSA board tests (中文)](docs/VENTUNO_Q_PREFILL_ZH.md#稀疏-qsa-的-hmx-加速)
+Direct FP16 uses HMX sparse QSA by default for eligible text prefill batches through 4,096 tokens. The CPU uses the existing top-512 block selector. Set `Q4_PF_QSA_HMX=0` to use CPU sparse attention. The engine also uses CPU sparse attention beyond the 4K limit. If the DSP library lacks mask support, startup reports the CPU fallback and asks for the matching `libqwen4_skel.so`. [Sparse QSA board tests (中文)](docs/VENTUNO_Q_PREFILL_ZH.md#稀疏-qsa-的-hmx-加速)
 
 ### Current VENTUNO Q Progress & Measured Benchmarks
 
@@ -45,7 +45,7 @@ All results were measured on physical **Arduino VENTUNO Q** (`QCS8275`, `4×A78C
 
 ### What Changed for Hexagon v75 + VENTUNO Q
 
-- **Direct FP16 HMX Prefill** converts Q4, Q8 and BF16 weights into FP16 tiles and reuses them across up to 128 tokens per submission. It runs chunked Gated DeltaNet and dense causal FlashAttention on the DSP. The opt-in sparse QSA path applies the CPU-selected block masks in the HVX softmax and runs QKᵀ and PV on HMX. The first macro batch can group up to four MoE expert slices per command. Later batches submit expert slices individually. [Projection and MoE kernels](src/qwen4_hmx_fp16.h), [DeltaNet and attention kernels](src/qwen4_hmx_dn_fa.h)
+- **Direct FP16 HMX Prefill** converts Q4, Q8 and BF16 weights into FP16 tiles and reuses them across up to 128 tokens per submission. It runs chunked Gated DeltaNet and dense causal FlashAttention on the DSP. The sparse QSA path applies the CPU-selected block masks in the HVX softmax and runs QKᵀ and PV on HMX. The first macro batch can group up to four MoE expert slices per command. Later batches submit expert slices individually. [Projection and MoE kernels](src/qwen4_hmx_fp16.h), [DeltaNet and attention kernels](src/qwen4_hmx_dn_fa.h)
 - **Hexagon v75 `4×HVX-128B` + Stack-Overflow Fix** ([`src/qwen4_skel.c`](src/qwen4_skel.c)): Auto-sets `N_HVX_THREADS=4` when `__HEXAGON_ARCH__ < 79`, fixes the `y_acc[352] → [512]` 4-thread stack overflow in `exec_moe_down` / `exec_moe_b_down` (`MOE_Q4` error `118.6% → 1.63%`), and expands HVX worker stacks to `32 KiB`.
 - **Linux FastRPC, 8-Core A78C+A55 Scheduling & 6 GiB Tier-2 Cache** ([`src/qwen4_engine.c`](src/qwen4_engine.c), [`src/qwen4_batch.h`](src/qwen4_batch.h)): Decouples `Q4_HAS_HEXAGON_NPU` from Android, loads `libcdsprpc.so.1`, maps up to `3.31 GiB` contiguous FastRPC IOVA (`1,208` Tier-1 NPU slots at `--cache-mb 2100`), expands elastic Host-RAM Tier-2 up to `6 GiB` (`--t2-mb 4096`), pins 4 compute threads on A78C (`0–3`) and 4 striped async I/O workers on A55 (`4–7`), and fixes CLI/serve Chinese stability via unified Qwen4 chat templates ([`src/qwen4_tok.h`](src/qwen4_tok.h)) plus deterministic parallel MoE reduction.
 - **Cortex-A78C ARMv8.2-A `DOTPROD` (`vdotq_s32`)** ([`src/qwen4_engine.c`](src/qwen4_engine.c), [`src/qwen4_batch.h`](src/qwen4_batch.h), [`src/qwen4_vision.h`](src/qwen4_vision.h)): Adds `Q4_HAS_ARM_DOT` for CPUs without `i8mm` (**`12.76×` Q4 / `10.41×` Q8** speedup over scalar FP32).
@@ -94,7 +94,7 @@ To reproduce 2K Fast Direct FP16 prefill on the board, use the matching host exe
 
 ```bash
 ADSP_LIBRARY_PATH="$PWD;/usr/lib/rfsa/adsp;/dsp/cdsp" \
-Q4_PREFILL_HMX=fp16 ./qwen4_ventuno \
+./qwen4_ventuno \
   --dir "$QWEN4_PACKED_DIR" --dense qwen4_dense_q4.bin \
   --embed qwen4_embed_bf16.bin --engram qwen4_engram_bf16.bin \
   --npu --threads 4 --cache-mb 1792 --t2-mb 4096 \
@@ -104,6 +104,8 @@ Q4_PREFILL_HMX=fp16 ./qwen4_ventuno \
 For the 4K Fast QSA A/B, add `Q4_PF_MOE_LIST=0 Q4_PF_PROF=1 Q4_PREFILL_CHECK=1`, run with `Q4_PF_QSA_HMX=0` and `1`, and replace `--gen 4 --prefill-bench 2048` with `--gen 8 --needle-bench 4096 --needle-pos 2048`. For the 4,225-token Stock test, use `--top-k 8` without `--eq4` and `--needle-bench 4225 --needle-pos 3073`.
 
 The v75 verifier reported `failures=0`, including the masked attention check at 0.152% peak-normalized maximum error against FP32. Against the CPU attention path on the board, the sampled batches had relative L2 errors of 0.283–0.458% at 4K and 0.300–0.483% in the 25-query tail. The generated IDs matched. Rounding changed the hidden and recurrent hashes in the HMX sparse chunk. The final 129 tokens in the Stock test used CPU attention.
+
+With the prefill mode variables unset and default MoE scheduling, the board measured 156.12 tok/s for 4K Fast and 130.41 tok/s for 4,225-token Stock. Setting only `Q4_PF_QSA_HMX=0` measured 122.68 tok/s in the 4K Fast control with matching generated IDs.
 
 A separate 2K experiment fused expert weighting and writes into the HMX down projection and summed router ranks on DSP. Hidden and recurrent hashes and generated IDs matched the control across three cache states. Whole-prefill times stayed within 0.06 s of the control, including 11.51 s for the CPU control and 11.56 s for DSP reduction when expert reads reached zero.
 
