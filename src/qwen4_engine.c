@@ -2687,8 +2687,13 @@ static inline void qmat_gemv1(q4_model_t *m, const qmat_t *mat, const float *x, 
 }
 
 #ifdef Q4_HAS_HEXAGON_NPU
-static void npu_submit_gemv1(npu_ctx_t *npu, const qmat_t *mat, const float *x) {
+static void npu_submit_gemv1_ex(npu_ctx_t *npu, const qmat_t *mat, const float *x, int stream_weights) {
     uint32_t op = (mat->bits == 4) ? Q4_OP_Q4_GEMV : Q4_OP_Q8_GEMV;
+#if defined(Q4_LINUX_NPU) && defined(Q4_EXPERIMENTAL_HMX)
+    if (stream_weights && op == Q4_OP_Q4_GEMV && mat->group_size == 64) op = Q4_OP_Q4_GEMV_DMA;
+#else
+    (void)stream_weights;
+#endif
     memcpy(npu->io_buf + Q4_NPU_IO_X_OFF, x, (size_t)mat->in_dim * sizeof(float));
     q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
     cmd.gemv.op = op;
@@ -2700,6 +2705,10 @@ static void npu_submit_gemv1(npu_ctx_t *npu, const qmat_t *mat, const float *x) 
     struct q4_dq_buffer txb = { (uint32_t)npu->io_fd, (uint32_t)(mat->in_dim * 4), Q4_NPU_IO_X_OFF,
                                 Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
     npu_dq_submit(npu, &cmd, &txb, 1);
+}
+
+static void npu_submit_gemv1(npu_ctx_t *npu, const qmat_t *mat, const float *x) {
+    npu_submit_gemv1_ex(npu, mat, x, 0);
 }
 
 static void npu_finish_gemv1(npu_ctx_t *npu, int out_dim, float *y) {
@@ -3421,7 +3430,7 @@ static void run_linear_attn_ex(q4_model_t *m, int l, const float *x, float *out,
 #ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->npu.dense_npu && lw->la_qkv.w_va) {
         /* Dual-Chip Concurrent Projection: Hexagon v79 computes la_qkv (8MB) while Oryon CPU computes la_z (4MB)+a+b! */
-        npu_submit_gemv1(&m->npu, &lw->la_qkv, x);
+        npu_submit_gemv1_ex(&m->npu, &lw->la_qkv, x, 1);
         xq_cpu_t xq;
 #if defined(Q4_HAS_ARM_DOT)
         quantize_x_cpu(x, Q4_D, 64, &xq);

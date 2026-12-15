@@ -5426,6 +5426,66 @@ static void ensure_hvx_pool(int prio) {
     g_pool_up = 1;
 }
 
+#ifdef Q4_EXPERIMENTAL_HMX
+enum { Q4_DMA_ROWS = 2048, Q4_DMA_W_BYTES = 1024, Q4_DMA_SB_BYTES = 64 };
+/* Each slab ends with a vector of padding for the unaligned BF16 loader. */
+#define Q4_DMA_SLAB_BYTES (Q4_DMA_ROWS * (Q4_DMA_W_BYTES + 2u * Q4_DMA_SB_BYTES) + 128u)
+
+static void start_q4_gemv_slab(unsigned slot, uint8_t *dst, const q4_mat_desc_t *mat, uint32_t row) {
+    hvx_dma_desc0_t *desc = g_dma_bss_descs[slot];
+    const uint32_t w_size = Q4_DMA_ROWS * Q4_DMA_W_BYTES;
+    const uint32_t sb_size = Q4_DMA_ROWS * Q4_DMA_SB_BYTES;
+    const void *w = (const void *)(uintptr_t)(mat->w_va + row * Q4_DMA_W_BYTES);
+    const void *s = (const void *)(uintptr_t)(mat->s_va + row * Q4_DMA_SB_BYTES);
+    const void *b = (const void *)(uintptr_t)(mat->b_va + row * Q4_DMA_SB_BYTES);
+
+    hmx_dma_fill_link(&desc[2], 0, b, dst + w_size + sb_size, sb_size, 1u);
+    hmx_dma_fill_link(&desc[1], &desc[2], s, dst + w_size, sb_size, 1u);
+    hmx_dma_fill_link(&desc[0], &desc[1], w, dst, w_size, 1u);
+    Q6_dmstart_A(&desc[0].d);
+}
+
+/* Keep compressed weights in DDR and overlap the next slab transfer with HVX on the current slab. */
+static int run_q4_gemv_dma(const q4_cmd_gemv_t *original) {
+    size_t scratch_size = 0;
+    uint8_t *scratch = vtcm_dma_scratch(&scratch_size);
+    if (scratch_size < 2u * Q4_DMA_SLAB_BYTES || original->in_dim != 2048u ||
+        original->group_size != 64u || original->batch > 1u || original->n_mats < 1u || original->n_mats > 2u)
+        return 0;
+    for (uint32_t mat = 0; mat < original->n_mats; mat++) {
+        uint32_t rows = original->mats[mat].out_dim;
+        if (!rows || rows % Q4_DMA_ROWS != 0) return 0;
+    }
+
+    unsigned slot = 0;
+    uint32_t mat = 0, row = 0;
+    g_cur_gemv = *original;
+    start_q4_gemv_slab(slot, scratch, &original->mats[mat], row);
+    g_quant_x = (const float *)(g_io_base + original->x_off);
+    g_quant_K = (int)original->in_dim;
+    dispatch_hvx(JOB_QUANT_Q4);
+    g_cur_gemv.n_mats = 1;
+
+    while (mat < original->n_mats) {
+        if (Q6_R_dmwait() != 0) return 0;
+        const q4_mat_desc_t *current = &original->mats[mat];
+        const uint32_t va = (uint32_t)(uintptr_t)(scratch + slot * Q4_DMA_SLAB_BYTES);
+        g_cur_gemv.mats[0] = (q4_mat_desc_t){
+            va, va + Q4_DMA_ROWS * Q4_DMA_W_BYTES, va + Q4_DMA_ROWS * (Q4_DMA_W_BYTES + Q4_DMA_SB_BYTES),
+            Q4_DMA_ROWS, current->y_off + row * sizeof(float)
+        };
+
+        row += Q4_DMA_ROWS;
+        if (row == current->out_dim) { mat++; row = 0; }
+        slot ^= 1u;
+        if (mat < original->n_mats)
+            start_q4_gemv_slab(slot, scratch + slot * Q4_DMA_SLAB_BYTES, &original->mats[mat], row);
+        dispatch_hvx(JOB_Q4_G64);
+    }
+    return 1;
+}
+#endif
+
 /* ---------------- Main dspqueue Command Dispatch Loop ---------------- */
 static void dsp_queue_loop(void *arg) {
     (void)arg;
@@ -5481,16 +5541,21 @@ static void dsp_queue_loop(void *arg) {
             tx_bufs[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
             tx_bufs[0].address = 0;
             n_tx_bufs = 1;
-        } else if (cmd.hdr.op == Q4_OP_Q4_GEMV && g_io_base) {
+        } else if ((cmd.hdr.op == Q4_OP_Q4_GEMV || cmd.hdr.op == Q4_OP_Q4_GEMV_DMA) && g_io_base) {
+#ifdef Q4_EXPERIMENTAL_HMX
+            resp.reserved = cmd.hdr.op == Q4_OP_Q4_GEMV_DMA && run_q4_gemv_dma(&cmd.gemv);
+#endif
             g_cur_gemv = cmd.gemv;
-            const float *x = (const float *)(g_io_base + g_cur_gemv.x_off);
-            if (g_cur_gemv.in_dim >= 2048u) {
-                g_quant_x = x; g_quant_K = (int)g_cur_gemv.in_dim;
-                dispatch_hvx(JOB_QUANT_Q4);
-            } else {
-                quantize_x_deinterleaved_g64(x, (int)g_cur_gemv.in_dim, g_sc->xev, g_sc->xod, g_sc->xsc, g_sc->xsx);
+            if (!resp.reserved) {
+                const float *x = (const float *)(g_io_base + g_cur_gemv.x_off);
+                if (g_cur_gemv.in_dim >= 2048u) {
+                    g_quant_x = x; g_quant_K = (int)g_cur_gemv.in_dim;
+                    dispatch_hvx(JOB_QUANT_Q4);
+                } else {
+                    quantize_x_deinterleaved_g64(x, (int)g_cur_gemv.in_dim, g_sc->xev, g_sc->xod, g_sc->xsc, g_sc->xsx);
+                }
+                dispatch_hvx(JOB_Q4_G64);
             }
-            dispatch_hvx(JOB_Q4_G64);
             uint32_t y_start = g_cur_gemv.mats[0].y_off;
             uint32_t last_m  = (g_cur_gemv.n_mats > 0 && g_cur_gemv.n_mats <= 4) ? (g_cur_gemv.n_mats - 1u) : 0u;
             uint32_t y_end   = g_cur_gemv.mats[last_m].y_off + g_cur_gemv.mats[last_m].out_dim * 4u;
