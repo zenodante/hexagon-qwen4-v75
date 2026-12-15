@@ -5128,6 +5128,7 @@ static int npu_run_q6_top48_single(npu_ctx_t *npu, const qmat_t *mat, const floa
 #endif
 
 static void x_proxy_prefetch_start(q4_model_t *m, int l, const float *H_all, int B);
+static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B, float *out_all, const float *H_post_attn);
 static void run_moe_mlp_batch(q4_model_t *m, int l, const float *x_all, int B, float *out_all);
 
 /* Single-layer step helper for single-token decode & commit_p1 shadow loop passes.
@@ -5178,7 +5179,7 @@ static void q4_run_layer_tok_ex(q4_model_t *m, int l, float *H, float *Hn, float
     m->dense_compute_s += now_s() - td0;
 
     /* Unified B=1 MoE path: consumes x_proxy hits, folds shared_expert into NPU, LBA-sorted pure-IO + Tier-2->1 promotion! */
-    run_moe_mlp_batch(m, l, x_in, 1, y_sub);
+    run_moe_mlp_batch_ex(m, l, x_in, 1, y_sub, (la_mode == 0) ? H : NULL);
 
     for (int s = 0; s < Q4_C; s++) {
         float w = inj[s];
