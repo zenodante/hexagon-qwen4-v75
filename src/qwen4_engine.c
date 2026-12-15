@@ -667,13 +667,15 @@ typedef struct {
     uint8_t *lm_cpu_buf;
     qmat_t lm_head_cpu;
     int lm_cpu_row_base;
+    int lm_tile32_enabled;
 } dense_file_t;
 
 #if defined(Q4_LINUX_NPU)
-static int g_lm_split_pct = 55; /* % of lm_head rows on Hexagon v75 (55/45 minimizes lm_head 7.1 ms/tok with T1=1225 slots) */
+static int g_lm_split_pct = 55; /* % of lm_head rows on Hexagon v75 (55/45 legacy; 80/20 with Q6_TILE32_DMA!) */
 #else
 static int g_lm_split_pct = 50; /* % of lm_head rows on Hexagon v79 (50% = 1 rpcmem chunk + 50% Oryon Q6S!) */
 #endif
+static int g_lm_split_user = 0;
 static int g_spec_p = 2;        /* F2a-2: x_proxy speculative UFS prefetch width (0..4, SM8750 warm+cold optimum = 2) */
 static int g_t2_npu_mode = 0;   /* 0=in-place CPU Tier-2 (fastest on Ventuno Q), 1..3=experimental Wave-2 NPU miss_buf staging */
 static int g_moe_active_k = Q4_TOP_K; /* active routed MoE experts per token (1..8, e.g. --top-k 4) */
@@ -939,6 +941,7 @@ typedef struct {
     uint8_t *lo_w, *lo_s, *lo_b;
     uint8_t *hi_w, *hi_s, *hi_b;
     uint8_t *cpu_w, *cpu_s, *cpu_b;
+    int q6_tile32;
 } lm_scatter_repack_t;
 
 static void lm_scatter_repack_worker(int tid, int nt, void *vctx) {
@@ -952,14 +955,24 @@ static void lm_scatter_repack_worker(int tid, int nt, void *vctx) {
         const uint8_t  *ss = c->stage_s + (size_t)i * 64u;
         const uint8_t  *sb = c->stage_b + (size_t)i * 64u;
         if (r < c->lo_rows) {
-            repack_q6p_row(sw, (uint32_t *)(c->lo_w + (size_t)r * 1536u));
-            memcpy(c->lo_s + (size_t)r * 64u, ss, 64u);
-            memcpy(c->lo_b + (size_t)r * 64u, sb, 64u);
+            if (c->q6_tile32) {
+                uint8_t *td = c->lo_w + (size_t)(r >> 5) * 32u * Q6_T32_GRP_BYTES;
+                q6_tile32_pack_row(sw, (const uint16_t *)ss, (const uint16_t *)sb, Q4_D, (uint32_t)(r & 31), td);
+            } else {
+                repack_q6p_row(sw, (uint32_t *)(c->lo_w + (size_t)r * 1536u));
+                memcpy(c->lo_s + (size_t)r * 64u, ss, 64u);
+                memcpy(c->lo_b + (size_t)r * 64u, sb, 64u);
+            }
         } else if (r < c->npu_rows) {
             int lr = r - c->lo_rows;
-            repack_q6p_row(sw, (uint32_t *)(c->hi_w + (size_t)lr * 1536u));
-            memcpy(c->hi_s + (size_t)lr * 64u, ss, 64u);
-            memcpy(c->hi_b + (size_t)lr * 64u, sb, 64u);
+            if (c->q6_tile32) {
+                uint8_t *td = c->hi_w + (size_t)(lr >> 5) * 32u * Q6_T32_GRP_BYTES;
+                q6_tile32_pack_row(sw, (const uint16_t *)ss, (const uint16_t *)sb, Q4_D, (uint32_t)(lr & 31), td);
+            } else {
+                repack_q6p_row(sw, (uint32_t *)(c->hi_w + (size_t)lr * 1536u));
+                memcpy(c->hi_s + (size_t)lr * 64u, ss, 64u);
+                memcpy(c->hi_b + (size_t)lr * 64u, sb, 64u);
+            }
         } else {
             int lr = r - c->npu_rows;
             repack_q6s_row(sw, c->cpu_w + (size_t)lr * 1536u);
@@ -1082,7 +1095,18 @@ static int dense_load_npu(dense_file_t *df, const char *dir, const char *path, n
     int is = dense_find_idx(df, "language_model.lm_head.scales");
     int ib = dense_find_idx(df, "language_model.lm_head.biases");
 
+    int use_q6_t32 = 0;
+#if defined(Q4_LINUX_NPU) && defined(Q4_EXPERIMENTAL_HMX)
+    {
+        const char *ev = getenv("Q4_LM_TILE32");
+        use_q6_t32 = (direct_fp16 && (!ev || atoi(ev) != 0)) ? 1 : 0;
+    }
+#endif
     int pct = g_lm_split_pct;
+    if (use_q6_t32 && !g_lm_split_user) {
+        const char *es = getenv("Q4_LM_SPLIT");
+        pct = es ? atoi(es) : 100;
+    }
     if (pct < 50) pct = 50;
     if (pct > 100) pct = 100;
     const int lo_rows = Q4_VOCAB_HALF; /* 124,160 >= 65,536 shortlist */
@@ -1091,17 +1115,24 @@ static int dense_load_npu(dense_file_t *df, const char *dir, const char *path, n
     if (npu_rows > Q4_VOCAB) npu_rows = Q4_VOCAB;
     const int hi_npu_rows = npu_rows - lo_rows;
     const int cpu_rows    = Q4_VOCAB - npu_rows;
-    load_lm_permutation(df, dir, npu_rows, cpu_rows);
+    /* When Q6_TILE32_DMA is active, put 100% of 65K shortlist contiguously in lo [0..65535]! */
+    load_lm_permutation(df, dir, npu_rows, use_q6_t32 ? 0 : cpu_rows);
 
     const size_t lo_w_sz  = (size_t)lo_rows * 1536ULL,     lo_sb_sz  = (size_t)lo_rows * 64ULL;
     const size_t lo_off_s = (lo_w_sz + 127ULL) & ~127ULL;
     const size_t lo_off_b = lo_off_s + ((lo_sb_sz + 127ULL) & ~127ULL);
-    const size_t lo_chk   = ((lo_off_b + lo_sb_sz + 4096ULL) + 0xfffffull) & ~0xfffffull;
+    const size_t lo_chk   = use_q6_t32
+        ? (((q6_tile32_mat_bytes((uint32_t)lo_rows, Q4_D) + 4096ULL) + 0xfffffull) & ~0xfffffull)
+        : (((lo_off_b + lo_sb_sz + 4096ULL) + 0xfffffull) & ~0xfffffull);
 
     const size_t hi_w_sz  = (size_t)hi_npu_rows * 1536ULL, hi_sb_sz  = (size_t)hi_npu_rows * 64ULL;
     const size_t hi_off_s = (hi_w_sz + 127ULL) & ~127ULL;
     const size_t hi_off_b = hi_off_s + ((hi_sb_sz + 127ULL) & ~127ULL);
-    const size_t hi_chk   = (hi_npu_rows > 0) ? (((hi_off_b + hi_sb_sz + 4096ULL) + 0xfffffull) & ~0xfffffull) : 0ULL;
+    const size_t hi_chk   = (hi_npu_rows > 0)
+        ? (use_q6_t32
+            ? (((q6_tile32_mat_bytes((uint32_t)hi_npu_rows, Q4_D) + 4096ULL) + 0xfffffull) & ~0xfffffull)
+            : (((hi_off_b + hi_sb_sz + 4096ULL) + 0xfffffull) & ~0xfffffull))
+        : 0ULL;
 
     const size_t cpu_w_sz  = (size_t)cpu_rows * 1536ULL,   cpu_sb_sz = (size_t)cpu_rows * 64ULL;
     const size_t cpu_off_s = (cpu_w_sz + 127ULL) & ~127ULL;
@@ -1131,7 +1162,8 @@ static int dense_load_npu(dense_file_t *df, const char *dir, const char *path, n
                         sw, ss, sb, v0, cnt, df->lm_inv_perm, lo_rows, npu_rows,
                         c0.host, c0.host + lo_off_s, c0.host + lo_off_b,
                         hi_npu_rows ? c1.host : NULL, hi_npu_rows ? (c1.host + hi_off_s) : NULL, hi_npu_rows ? (c1.host + hi_off_b) : NULL,
-                        cpu_rows ? cbuf : NULL, cpu_rows ? (cbuf + cpu_off_s) : NULL, cpu_rows ? (cbuf + cpu_off_b) : NULL
+                        cpu_rows ? cbuf : NULL, cpu_rows ? (cbuf + cpu_off_s) : NULL, cpu_rows ? (cbuf + cpu_off_b) : NULL,
+                        use_q6_t32
                     };
                     cpu_pool_run(pool, lm_scatter_repack_worker, &sc);
                 }
@@ -1139,15 +1171,25 @@ static int dense_load_npu(dense_file_t *df, const char *dir, const char *path, n
                 if (hi_npu_rows > 0) npu_flush_chunk_to_dsp(npu, &c1);
 
                 df->lm_head_lo = (qmat_t){
-                    (const uint32_t *)c0.host, (const uint16_t *)(c0.host + lo_off_s), (const uint16_t *)(c0.host + lo_off_b),
-                    c0.dsp_va, c0.dsp_va + (uint32_t)lo_off_s, c0.dsp_va + (uint32_t)lo_off_b,
-                    lo_rows, Q4_D, 6, 64
+                    (const uint32_t *)c0.host,
+                    use_q6_t32 ? NULL : (const uint16_t *)(c0.host + lo_off_s),
+                    use_q6_t32 ? NULL : (const uint16_t *)(c0.host + lo_off_b),
+                    c0.dsp_va,
+                    use_q6_t32 ? 0u : (c0.dsp_va + (uint32_t)lo_off_s),
+                    use_q6_t32 ? 0u : (c0.dsp_va + (uint32_t)lo_off_b),
+                    lo_rows, Q4_D, 6, 64,
+                    use_q6_t32 ? c0.dsp_va : 0u
                 };
                 if (hi_npu_rows > 0) {
                     df->lm_head_hi = (qmat_t){
-                        (const uint32_t *)c1.host, (const uint16_t *)(c1.host + hi_off_s), (const uint16_t *)(c1.host + hi_off_b),
-                        c1.dsp_va, c1.dsp_va + (uint32_t)hi_off_s, c1.dsp_va + (uint32_t)hi_off_b,
-                        hi_npu_rows, Q4_D, 6, 64
+                        (const uint32_t *)c1.host,
+                        use_q6_t32 ? NULL : (const uint16_t *)(c1.host + hi_off_s),
+                        use_q6_t32 ? NULL : (const uint16_t *)(c1.host + hi_off_b),
+                        c1.dsp_va,
+                        use_q6_t32 ? (uint32_t)lo_rows : (c1.dsp_va + (uint32_t)hi_off_s),
+                        use_q6_t32 ? 0u : (c1.dsp_va + (uint32_t)hi_off_b),
+                        hi_npu_rows, Q4_D, 6, 64,
+                        use_q6_t32 ? c1.dsp_va : 0u
                     };
                 } else {
                     memset(&df->lm_head_hi, 0, sizeof(df->lm_head_hi));
@@ -1157,15 +1199,17 @@ static int dense_load_npu(dense_file_t *df, const char *dir, const char *path, n
                 if (cpu_rows > 0) {
                     df->lm_head_cpu = (qmat_t){
                         (const uint32_t *)cbuf, (const uint16_t *)(cbuf + cpu_off_s), (const uint16_t *)(cbuf + cpu_off_b),
-                        0u, 0u, 0u, cpu_rows, Q4_D, 6, 64
+                        0u, 0u, 0u, cpu_rows, Q4_D, 6, 64, 0u
                     };
                 } else {
                     memset(&df->lm_head_cpu, 0, sizeof(df->lm_head_cpu));
                 }
                 df->lm_head_npu_split = 1;
+                df->lm_tile32_enabled = use_q6_t32;
                 lm_ok = 1;
-                HEXA_LOG("[NPU-LM] Row-Split %d%%: NPU=%d (lo=%d [shortlist=%d] + hi=%d, %.0f MB rpcmem) | CPU=%d (%.0f MB Q6S)",
-                         pct, npu_rows, lo_rows, df->lm_permuted ? df->lm_shortlist_n : 0, hi_npu_rows,
+                HEXA_LOG("[NPU-LM%s] Row-Split %d%%: NPU=%d (lo=%d [shortlist=%d] + hi=%d, %.0f MB rpcmem) | CPU=%d (%.0f MB Q6S)",
+                         use_q6_t32 ? "-T32" : "", pct, npu_rows, lo_rows,
+                         df->lm_permuted ? df->lm_shortlist_n : 0, hi_npu_rows,
                          (double)(lo_chk + hi_chk) / (1024.0 * 1024.0), cpu_rows,
                          (double)cpu_total_sz / (1024.0 * 1024.0));
                 posix_fadvise(df->fd, 0, 0, POSIX_FADV_DONTNEED);
@@ -2781,6 +2825,7 @@ typedef struct {
     int kvswap_test_pages;
     char kvswap_dir[256];
     int has_top48;
+    int lm_topk_hint; /* 2 for greedy CLI, Q4_LM_TOPK (48) for server sampling/rep-penalty */
     q4_top_ent_t last_top48[4][Q4_LM_TOPK];
     /* DFlash-2 target-model hidden tap capture (active only when df2_n_taps > 0) */
     int df2_n_taps;
@@ -3229,6 +3274,7 @@ static int q4_model_load(q4_model_t *m, const char *dir, const char *dense_name,
     memset(m, 0, sizeof(*m));
     m->npu_hc = 1;       /* Verified winner on Hexagon v79: faster + cooler CPU */
     m->npu_gemm_out = 1; /* Single-read Hexagon v79 Q4_OP_Q4_GEMM for B=2..4 la_out/fa_o */
+    m->lm_topk_hint = 2; /* Greedy default (CLI); server sets Q4_LM_TOPK (48) for sampling */
     char path[512];
 
     snprintf(path, sizeof(path), "%s/qwen4_tok.bin", dir);
@@ -4816,9 +4862,20 @@ static void run_lm_head_top48_npu(q4_model_t *m, const float *x_all, int B) {
     struct q4_dq_buffer txb = { (uint32_t)m->npu.io_fd, (uint32_t)x_bytes, Q4_NPU_IO_X_OFF,
                                 Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
     q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
-    cmd.gemv.op         = Q4_OP_Q6_TOP48;
+    uint32_t k_hint = 0u;
+    if (m->dense.lm_tile32_enabled) {
+        static int s_k_ov = -1;
+        if (s_k_ov < 0) {
+            const char *ev = getenv("Q4_LM_TOPK_REQ");
+            s_k_ov = ev ? atoi(ev) : 0;
+        }
+        int k_use = (s_k_ov >= 1 && s_k_ov <= Q4_LM_TOPK) ? s_k_ov :
+                    ((m->lm_topk_hint >= 1 && m->lm_topk_hint <= Q4_LM_TOPK) ? m->lm_topk_hint : Q4_LM_TOPK);
+        k_hint = (uint32_t)k_use;
+    }
+    cmd.gemv.op         = m->dense.lm_tile32_enabled ? Q4_OP_Q6_TILE32_DMA : Q4_OP_Q6_TOP48;
     cmd.gemv.in_dim     = Q4_D;
-    cmd.gemv.group_size = 64;
+    cmd.gemv.group_size = 64u | (k_hint << 8);
     cmd.gemv.x_off      = Q4_NPU_IO_X_OFF;
     cmd.gemv.batch      = (uint32_t)B;
     cmd.gemv.mats[0]    = (q4_mat_desc_t){ m->dense.lm_head_lo.w_va, m->dense.lm_head_lo.s_va,
@@ -4906,14 +4963,16 @@ static void run_shortlist_batch_top48(q4_model_t *m, const float *x_all, int B,
         struct q4_dq_buffer txb = { (uint32_t)m->npu.io_fd, (uint32_t)x_bytes, Q4_NPU_IO_X_OFF,
                                     Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
         q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
-        cmd.gemv.op         = Q4_OP_Q6_TOP48;
+        cmd.gemv.op         = m->dense.lm_tile32_enabled ? Q4_OP_Q6_TILE32_DMA : Q4_OP_Q6_TOP48;
         cmd.gemv.in_dim     = Q4_D;
         cmd.gemv.group_size = 64;
         cmd.gemv.x_off      = Q4_NPU_IO_X_OFF;
         cmd.gemv.batch      = (uint32_t)cb;
         cmd.gemv.n_mats     = 1;
         cmd.gemv.mats[0]    = (q4_mat_desc_t){ m->dense.lm_head_lo.w_va, m->dense.lm_head_lo.s_va,
-                                               m->dense.lm_head_lo.b_va, (uint32_t)sl_npu, Q4_NPU_IO_Y_OFF };
+                                               m->dense.lm_head_lo.b_va,
+                                               (uint32_t)(m->dense.lm_tile32_enabled ? (sl_npu & ~31) : sl_npu),
+                                               Q4_NPU_IO_Y_OFF };
         npu_dq_submit(&m->npu, &cmd, &txb, 1);
 
         lm_cpu_q6s_ctx_t cctx;
@@ -5007,6 +5066,28 @@ static int npu_finish_q6_argmax(npu_ctx_t *npu, int32_t *id1_out, int32_t *id2_o
 
 static int npu_run_q6_argmax(npu_ctx_t *npu, const qmat_t *mat, const float *x,
                              int32_t *id1_out, int32_t *id2_out, float *v1_out, float *v2_out) {
+    if (mat->tile32_va) {
+        if (!npu->enabled) return -1;
+        memcpy(npu->io_buf + Q4_NPU_IO_X_OFF, x, (size_t)mat->in_dim * sizeof(float));
+        struct q4_dq_buffer txb = { (uint32_t)npu->io_fd, (uint32_t)mat->in_dim * 4u, Q4_NPU_IO_X_OFF,
+                                    Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+        q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+        cmd.gemv.op         = Q4_OP_Q6_TILE32_DMA;
+        cmd.gemv.in_dim     = (uint32_t)mat->in_dim;
+        cmd.gemv.group_size = 64u | (2u << 8);
+        cmd.gemv.n_mats     = 1;
+        cmd.gemv.batch      = 1;
+        cmd.gemv.x_off      = Q4_NPU_IO_X_OFF;
+        cmd.gemv.mats[0]    = (q4_mat_desc_t){ mat->tile32_va, 0u, 0u, (uint32_t)(mat->out_dim & ~31), Q4_NPU_IO_Y_OFF };
+        q4_npu_resp_t resp  = npu_dq_call(npu, &cmd, &txb, 1);
+        if (resp.status != 0) return -2;
+        const q4_top_ent_t *res = (const q4_top_ent_t *)(npu->io_buf + Q4_NPU_IO_Y_OFF);
+        if (id1_out) *id1_out = res[0].id;
+        if (id2_out) *id2_out = res[1].id;
+        if (v1_out)  *v1_out  = res[0].val;
+        if (v2_out)  *v2_out  = res[1].val;
+        return 0;
+    }
     if (npu_submit_q6_argmax(npu, mat, x) != 0) return -1;
     return npu_finish_q6_argmax(npu, id1_out, id2_out, v1_out, v2_out);
 }
@@ -5017,13 +5098,17 @@ static int npu_submit_q6_top48_single(npu_ctx_t *npu, const qmat_t *mat, const f
     struct q4_dq_buffer txb = { (uint32_t)npu->io_fd, (uint32_t)mat->in_dim * 4u, Q4_NPU_IO_X_OFF,
                                 Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
     q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
-    cmd.gemv.op         = Q4_OP_Q6_TOP48;
+    cmd.gemv.op         = mat->tile32_va ? Q4_OP_Q6_TILE32_DMA : Q4_OP_Q6_TOP48;
     cmd.gemv.in_dim     = (uint32_t)mat->in_dim;
     cmd.gemv.group_size = 64;
     cmd.gemv.n_mats     = 1;
     cmd.gemv.batch      = 1;
     cmd.gemv.x_off      = Q4_NPU_IO_X_OFF;
-    cmd.gemv.mats[0]    = (q4_mat_desc_t){ mat->w_va, mat->s_va, mat->b_va, (uint32_t)mat->out_dim, Q4_NPU_IO_Y_OFF };
+    cmd.gemv.mats[0]    = (q4_mat_desc_t){ mat->tile32_va ? mat->tile32_va : mat->w_va,
+                                           mat->tile32_va ? 0u : mat->s_va,
+                                           mat->tile32_va ? 0u : mat->b_va,
+                                           (uint32_t)(mat->tile32_va ? (mat->out_dim & ~31) : mat->out_dim),
+                                           Q4_NPU_IO_Y_OFF };
     npu_dq_submit(npu, &cmd, &txb, 1);
     return 0;
 }
@@ -5518,7 +5603,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--cpu-hc") == 0) npu_hc = 0;
         else if (strcmp(argv[i], "--npu-gemm-out") == 0) npu_gemm_out = 1;
         else if (strcmp(argv[i], "--cpu-gemm-out") == 0) npu_gemm_out = 0;
-        else if (strcmp(argv[i], "--lm-split") == 0 && i + 1 < argc) g_lm_split_pct = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--lm-split") == 0 && i + 1 < argc) { g_lm_split_pct = atoi(argv[++i]); g_lm_split_user = 1; }
         else if (strcmp(argv[i], "--spec-p") == 0 && i + 1 < argc) g_spec_p = atoi(argv[++i]);
         else if (strcmp(argv[i], "--t2-npu") == 0 && i + 1 < argc) g_t2_npu_mode = atoi(argv[++i]);
         else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) {

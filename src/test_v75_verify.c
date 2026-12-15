@@ -724,6 +724,163 @@ int main(int argc, char **argv) {
                 for (int i = 0; i < 8192 && (b * 2048 + i) < 65536; i++)
                     x_all[b * 2048 + i] = sinf((float)(b * 131 + i) * 0.11f) * 0.5f;
         }
+
+        /* 1e. Q4_OP_Q6_TILE32_DMA (Step 2B): Exact 6-bit 32-row lane-parallel VTCM DMA + Top-K */
+        {
+            const uint32_t V_TOT  = 16384u;
+            const uint32_t V_HALF = 8192u;
+            const uint32_t mat_sz = (uint32_t)q6_tile32_mat_bytes(V_HALF, 2048u); /* 13,631,488 B */
+            const uint32_t w0_off = 32u * 1024u * 1024u;
+            const uint32_t w1_off = (w0_off + mat_sz + 127u) & ~127u;
+            const uint32_t end_off = (w1_off + mat_sz + 127u) & ~127u; /* ~58 MB < 64 MB */
+
+            float *x_q6t   = (float *)malloc(4u * 2048u * sizeof(float));
+            float *ref_lgt = (float *)malloc(4u * (size_t)V_TOT * sizeof(float));
+            for (int b = 0; b < 4; b++) {
+                double ss = 0.0;
+                for (int k = 0; k < 2048; k++) {
+                    float v = sinf(0.037f * (float)(b * 521 + k)) + 0.4f * cosf(0.113f * (float)(k * 3 + b * 17));
+                    x_q6t[b * 2048 + k] = v;
+                    ss += (double)v * (double)v;
+                }
+                float sc = 45.0f / (float)sqrt(ss);
+                for (int k = 0; k < 2048; k++) x_q6t[b * 2048 + k] *= sc;
+            }
+
+            uint32_t rng = 0x12345678u;
+            uint32_t w_row[384];
+            uint16_t s_row[32], b_row[32];
+            for (uint32_t r = 0; r < V_TOT; r++) {
+                int half = (r >= V_HALF) ? 1 : 0;
+                uint32_t lr = half ? (r - V_HALF) : r;
+                uint8_t *td = (half ? (wbuf + w1_off) : (wbuf + w0_off)) + (size_t)(lr >> 5) * 32u * Q6_T32_GRP_BYTES;
+
+                int spike_b = -1;
+                float spike_amp = 0.0f;
+                if (r < 256u) {
+                    spike_b = (int)(r & 3u);
+                    spike_amp = 0.008f + 0.00025f * (float)(r >> 2); /* frequent shortlist prefix! */
+                } else if (r >= V_TOT - 64u) {
+                    spike_b = (int)(r & 3u);
+                    spike_amp = 0.018f + 0.0006f * (float)((r - (V_TOT - 64u)) >> 2); /* strong tail rows */
+                }
+
+                double dot[4] = { 0.0, 0.0, 0.0, 0.0 };
+                for (int g = 0; g < 32; g++) {
+                    float w_tgt[64], wmin = 1e30f, wmax = -1e30f;
+                    for (int k = 0; k < 64; k++) {
+                        rng = rng * 1664525u + 1013904223u;
+                        float rnd = ((float)((int32_t)(rng >> 8) - 8388608) / 8388608.0f) * 0.038f;
+                        float wv = rnd + (spike_b >= 0 ? spike_amp * x_q6t[spike_b * 2048 + g * 64 + k] : 0.0f);
+                        w_tgt[k] = wv;
+                        if (wv < wmin) wmin = wv;
+                        if (wv > wmax) wmax = wv;
+                    }
+                    float s6_f = (wmax - wmin) / 63.0f;
+                    if (s6_f < 1e-6f) s6_f = 1e-6f;
+                    s_row[g] = f32_to_bf16(s6_f);
+                    b_row[g] = f32_to_bf16(wmin);
+                    float s6 = bf16_to_f32(s_row[g]), b6 = bf16_to_f32(b_row[g]);
+                    uint8_t q6[64];
+                    for (int k = 0; k < 64; k++) {
+                        int qv = (int)lroundf((w_tgt[k] - b6) / s6);
+                        if (qv < 0) qv = 0;
+                        if (qv > 63) qv = 63;
+                        q6[k] = (uint8_t)qv;
+                        float w_ex = (float)qv * s6 + b6;
+                        for (int b = 0; b < 4; b++) dot[b] += (double)w_ex * (double)x_q6t[b * 2048 + g * 64 + k];
+                    }
+                    uint32_t *wg = w_row + (size_t)g * 12u;
+                    for (int k = 0; k < 4; k++) {
+                        const uint8_t *q = q6 + k * 16;
+                        wg[3 * k + 0] = (uint32_t)q[0] | ((uint32_t)q[1] << 6) | ((uint32_t)q[2] << 12) |
+                                        ((uint32_t)q[3] << 18) | ((uint32_t)q[4] << 24) | ((uint32_t)(q[5] & 3u) << 30);
+                        wg[3 * k + 1] = (uint32_t)(q[5] >> 2) | ((uint32_t)q[6] << 4) | ((uint32_t)q[7] << 10) |
+                                        ((uint32_t)q[8] << 16) | ((uint32_t)q[9] << 22) | ((uint32_t)(q[10] & 15u) << 28);
+                        wg[3 * k + 2] = (uint32_t)(q[10] >> 4) | ((uint32_t)q[11] << 2) | ((uint32_t)q[12] << 8) |
+                                        ((uint32_t)q[13] << 14) | ((uint32_t)q[14] << 20) | ((uint32_t)q[15] << 26);
+                    }
+                }
+                q6_tile32_pack_row(w_row, s_row, b_row, 2048u, lr & 31u, td);
+                for (int b = 0; b < 4; b++) ref_lgt[(size_t)b * V_TOT + r] = (float)dot[b];
+            }
+
+            struct q4_dq_buffer flq6 = { (uint32_t)wfd, end_off - w0_off, w0_off,
+                                         Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+            memset(&cmd, 0, sizeof(cmd)); cmd.hdr.op = Q4_OP_NOP;
+            dq_call_bufs(q, &cmd, &flq6, 1);
+
+            int32_t ref_top_id[4][48];
+            float   ref_top_val[4][48];
+            for (int b = 0; b < 4; b++) {
+                for (int k = 0; k < 48; k++) { ref_top_id[b][k] = -1; ref_top_val[b][k] = -1e30f; }
+                const float *rl = ref_lgt + (size_t)b * V_TOT;
+                for (uint32_t r = 0; r < V_TOT; r++) {
+                    float v = rl[r];
+                    if (v > ref_top_val[b][47]) {
+                        int pos = 47;
+                        while (pos > 0 && v > ref_top_val[b][pos - 1]) {
+                            ref_top_val[b][pos] = ref_top_val[b][pos - 1];
+                            ref_top_id[b][pos]  = ref_top_id[b][pos - 1];
+                            pos--;
+                        }
+                        ref_top_val[b][pos] = v;
+                        ref_top_id[b][pos]  = (int32_t)r;
+                    }
+                }
+            }
+
+            const uint32_t test_ks[2] = { 2u, 48u };
+            for (int ki = 0; ki < 2; ki++) {
+                uint32_t Ktop = test_ks[ki];
+                for (uint32_t B = 1u; B <= 4u; B++) {
+                    memcpy(io_buf + Q4_NPU_IO_X_OFF, x_q6t, (size_t)B * 2048u * sizeof(float));
+                    memset(&cmd, 0, sizeof(cmd));
+                    cmd.gemv.op         = Q4_OP_Q6_TILE32_DMA;
+                    cmd.gemv.in_dim     = 2048u;
+                    cmd.gemv.group_size = 64u | (Ktop << 8);
+                    cmd.gemv.batch      = B;
+                    cmd.gemv.n_mats     = 2u;
+                    cmd.gemv.x_off      = Q4_NPU_IO_X_OFF;
+                    cmd.gemv.mats[0]    = (q4_mat_desc_t){ wva + w0_off, 0u,     0u, V_HALF, Q4_NPU_IO_Y_OFF };
+                    cmd.gemv.mats[1]    = (q4_mat_desc_t){ wva + w1_off, V_HALF, 0u, V_HALF, Q4_NPU_IO_Y_OFF };
+                    q4_npu_resp_t r = dq_call(q, &cmd, io_fd, Q4_NPU_IO_X_OFF, B * 2048u * 4u);
+                    const q4_top_ent_t *got = (const q4_top_ent_t *)(io_buf + Q4_NPU_IO_Y_OFF);
+                    int bad = (r.status != 0 || r.reserved != 1u);
+                    float max_err = 0.0f, max_ref = 1e-6f;
+                    for (uint32_t b = 0; b < B && !bad; b++) {
+                        const q4_top_ent_t *gb = got + (size_t)b * Q4_LM_TOPK;
+                        if (gb[0].id != ref_top_id[b][0]) {
+                            printf("  [FAIL] Q6_T32 K=%u B=%u b=%u top1 got=(%d,%.4f) ref=(%d,%.4f)\n",
+                                   Ktop, B, b, gb[0].id, gb[0].val, ref_top_id[b][0], ref_top_val[b][0]);
+                            bad = 1;
+                        }
+                        for (uint32_t k = 0; k < Ktop; k++) {
+                            int32_t gid = gb[k].id;
+                            if (gid < 0 || (uint32_t)gid >= V_TOT) { bad = 1; break; }
+                            float rv = ref_lgt[(size_t)b * V_TOT + (uint32_t)gid];
+                            float e = fabsf(gb[k].val - rv);
+                            if (e > max_err) max_err = e;
+                            if (fabsf(rv) > max_ref) max_ref = fabsf(rv);
+                        }
+                    }
+                    double rel = 100.0 * (double)max_err / (double)max_ref;
+                    double gb_s = (r.dsp_us > 0) ? ((double)(2u * mat_sz) / 1e9) / ((double)r.dsp_us * 1e-6) : 0.0;
+                    if (bad || rel > 1.0) {
+                        printf("  [FAIL] Q4_OP_Q6_TILE32_DMA K=%2u B=%u status=%d dsp=%u us rel=%.3f%%\n",
+                               Ktop, B, r.status, r.dsp_us, rel);
+                        g_failures++;
+                    } else {
+                        printf("  [PASS] Q4_OP_Q6_TILE32_DMA K=%2u B=%u: dsp=%4u us (%.1f GB/s) top1=EXACT max_err=%.4f rel=%.3f%%\n",
+                               Ktop, B, r.dsp_us, gb_s, max_err, rel);
+                    }
+                }
+            }
+            free(x_q6t); free(ref_lgt);
+            for (int b = 0; b < 16; b++)
+                for (int i = 0; i < 8192 && (b * 2048 + i) < 65536; i++)
+                    x_all[b * 2048 + i] = sinf((float)(b * 131 + i) * 0.11f) * 0.5f;
+        }
     }
 
     /* 2. MOE_Q4_BATCH (B=3, 12 unique experts -> tests y_acc[4][512] fix!) */

@@ -40,6 +40,7 @@ enum q4_npu_op {
     Q4_OP_Q4_TILE32_DMA    = 25, /* 32-row lane-parallel Q4 g64 GEMV/GEMM (B=1..8+) with double-buffered VTCM DMA */
     Q4_OP_HC_TILE32_DMA    = 26, /* Fused mHC (B=1..4) using 32-row lane-parallel VTCM DMA down/up + inject + collapse */
     Q4_OP_PRELOAD_VTCM     = 27, /* Async non-blocking DMA preload of a contiguous tile32 matrix into VTCM scratch */
+    Q4_OP_Q6_TILE32_DMA    = 28, /* Exact 6-bit g64 32-row lane-parallel VTCM DMA + Top-K (lm_head & 65K shortlist) */
     Q4_OP_STOP              = 99
 };
 
