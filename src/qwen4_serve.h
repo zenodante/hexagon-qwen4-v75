@@ -1352,6 +1352,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
         }
     }
     q4_model_t *m = &g_srv.model;
+    m->lm_topk_hint = Q4_LM_TOPK;
     if (reset) {
         q4_state_reset(&m->state, m->layers);
         q4_mtp_reset(&g_srv.mtp);

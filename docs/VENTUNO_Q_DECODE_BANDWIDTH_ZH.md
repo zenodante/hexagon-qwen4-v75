@@ -162,4 +162,37 @@ VENTUNO Q 实机全模型 A/B（`qwen4_dense_q4.bin`，`--cache-mb 2048 --t2-mb 
 | MTP `K=2` ZH（96 tok） | `13.37 tok/s` (`dense 32.9 ms/tok`) | **`15.12 tok/s`** (`dense 23.1 ms/tok`) | `dense -29.8%`, **`+13.1%`** |
 | MTP `K=2` JSON（96 tok） | `13.34 tok/s` (`dense 31.1 ms/tok`) | **`15.51 tok/s`** (`dense 20.8 ms/tok`) | `dense -33.1%`, **`+16.3%`** |
 
-实测同时暴露出下一步最大收益点：当 `hc + la_proj` 缩短约 `15 ms/round` 后，同层 `x_proxy` 预取窗口同步缩窄，导致 `moe_iow` 显露增加 `+4~6 ms/tok`。后续 Step 2B（Certified `lm_head` 筛选）与 Step 3（`L+1` 跨层专家 I/O 调度与 piece-wise 计算）将直接消除这两大剩余瓶颈。
+实测同时暴露出下一步最大收益点：当 `hc + la_proj` 缩短约 `15 ms/round` 后，同层 `x_proxy` 预取窗口同步缩窄，导致 `moe_iow` 显露增加 `+4~6 ms/tok`。后续 Step 2B（全精确 6-bit Tile32 DMA `lm_head`）与 Step 3（`L+1` 跨层专家 I/O 调度与 piece-wise 计算）将直接消除这两大剩余瓶颈。
+
+## 05 精确 6-bit Tile32 DMA 输出头与 100% NPU 满带宽（Step 2B）
+
+### 实测发现：为何放弃 4-bit Cauchy-Schwarz 认证筛选而转向精确 6-bit Tile32 DMA
+
+我们在 VENTUNO Q 实机上先完整实现了 4-bit 高半字节 Tile32 + 精确残差 L2 认证筛选（`Q4_OP_Q4_LM_SCREEN`），并在合成 16K 单测中跑出 `42.9 GB/s` 与 `0.06%` 候选率（`max_err = 3.81e-6`）。但在真实 Qwen4-35B-A3B 上实测揭示了一个关键架构特性：
+
+- Qwen4 最终层 `hc_norm.weight` 4 条 stream 的权重中位数高达 `2.39~3.45`（非稀疏 outlier），导致 `final_hc` 输出的隐状态 `||x||_2` 实测常年高达 **`97~137`**（普通 RMSNorm 仅 `45.25`）。
+- 即使不计激活量化误差，4-bit 截断残差（中位 `||w_exact - w_hi||_2 = 0.0872`）的全局 Cauchy-Schwarz 半径也高达 `0.0872 × 120 ≈ 10.5`（上下界宽 `21.0`），超过真实 Top-1 logit 与底噪的间隔，导致 100% 候选溢出。
+
+相反，**直接做精确 6-bit 32 行并行 User DMA 内核 `Q4_OP_Q6_TILE32_DMA`**（[q4_tile32.h](../src/q4_tile32.h)、[qwen4_skel.c](../src/qwen4_skel.c)、[qwen4_engine.c](../src/qwen4_engine.c)）彻底根除截断误差、零溢出风险、零 Host 候选重算，且跑出了接近 LPDDR5 物理极限的带宽：
+
+- **零膨胀 Q6 Tile32 布局**：每组 `(32 行 × 64 列)` 恰好 `13 × 128B = 1664 B`（`8` 向量高 4-bit `wp[0..7]` + `4` 向量低 2-bit `lp[0..3]` + `1` 向量 BF16 `S6[32]/B6[32]`），直接复用 `JOB_QUANT_T32`，计算 `d6 = (dh << 2) + dl` 精确还原 6-bit 整数点积；
+- **双缓冲 VTCM User DMA + 脏标志全局阈值剪枝**：每 slab `512` 行（`832 KiB`，双缓冲 `1.66 MiB`），单测 `K=2` 达到 **`46.9 GB/s`（LPDDR5 51.2 GB/s 理论峰值 91.6%！）**，且 `B=1 -> B=3` 耗时几乎零增长（`593 -> 581 us`）；`K=48` 采样模式通过首 slab 零扫描填充 + 脏标志节流同步达 **`44.3 GB/s`（B=1）/ `39.9 GB/s`（B=2）/ `35.9 GB/s`（B=3）**；
+- **实机切分比扫描结论（`split = 75 / 80 / 85 / 100`）**：当单 Hexagon User DMA 独自就能打满 `46.9 GB/s` 时，CPU 并发扫 Q6S 反而争抢 DDR bank 并污染 L2/L3 缓存；默认设为 **`100% NPU`（`396 MB rpcmem`）** 后：
+  - **完整保留全部 `1,208` 个 Tier-1 专家槽位**（`--cache-mb 2048` 零损失）；
+  - **净省 `177 MB` Host RAM**（CPU Q6S 缓冲区归零）；
+  - 65K MTP shortlist 100% 连续驻留在 `lm_head_lo` 头部（`[65536N+0C]`），自动走 `Q4_OP_Q6_TILE32_DMA`；
+  - 支持自适应 `lm_topk_hint`（CLI 贪心默认 `K=2`，HTTP/OpenAI 服务自动切 `K=48` 保障采样与重复惩罚完全无损，支持 `Q4_LM_TILE32=0` 与 `Q4_LM_TOPK_REQ` 一键 A/B）。
+
+VENTUNO Q 实机全模型 A/B（`qwen4_dense_q4.bin`，`--cache-mb 2048 --t2-mb 2048 --top-k 4 --eq4 --prewarm`，`Q4_LM_TILE32=0` vs `1`，日志归档于 `results/2026-12-14/step2b-q6-tile32/`）：
+
+| 测试场景 | Step 2A (`lm_t32=0`, 55/45) | Step 2B (`lm_t32=1`, 100% NPU) | `lm_head` / 变化 |
+| --- | ---: | ---: | ---: |
+| `test_v75_verify` (`K=2 / K=48`, `B=1..4`) | `failures=0` | **`failures=0`** (`46.9 / 44.3 GB/s`) | `top1=EXACT`, `rel=0.030%` |
+| 2K Direct FP16 HMX Prefill（`--prefill-bench 2048`） | `144.76 tok/s` (`14.15s`) | **`145.04 tok/s`** (`14.12s`, `fallback=0`) | 零回退（`B=1 lm=9.5ms`, `43.5 GB/s`） |
+| MTP `K=2` EN（96 tok, `K=2`） | `13.95 tok/s` (`lm 7.9ms`, `verify 119.7ms/r`) | **`14.84 tok/s`** (`lm 5.6ms`, `verify 106.2ms/r`) | `lm_head -29.1%`, **`+6.4%`** |
+| MTP `K=2` EN（96 tok, `K=48` 采样模式） | `13.95 tok/s` (`lm 7.9ms`) | **`15.04 tok/s`** (`lm 5.9ms`, `verify 101.5ms/r`) | `lm_head -25.3%`, **`+7.8%`** |
+| MTP `K=2` ZH（96 tok） | `14.73 tok/s` (`lm 8.1ms`, `verify 106.8ms/r`) | **`14.95 tok/s`** (`lm 5.7ms`, `verify 103.3ms/r`) | `lm_head -29.6%`, `+1.5%` |
+| MTP `K=2` JSON（96 tok） | `14.95 tok/s` (`lm 7.7ms`) | **`19.74 tok/s`** (`lm 3.9ms`, `51 ms/tok`) | `lm_head -49.4%`, **`+32.0%`** |
+| MTP `K=2` C（96 tok） | `16.28 tok/s` (`lm 6.5ms`, `verify 131.0ms/r`) | **`18.47 tok/s`** (`lm 3.9ms`, `verify 121.4ms/r`) | `lm_head -40.0%`, **`+13.5%`** |
+
+至此，Step 1 + Step 2A + Step 2B 已将全部稠密矩阵与 248K `lm_head` 全部推上 **42~47 GB/s（82~92% LPDDR5 峰值）**，JSON/C 解码已突破 **18.5~19.7 tok/s**。剩余最大瓶颈已完全聚焦于 `moe_iow`（`12~16 ms/tok`，即 Step 3 跨层专家 I/O 调度）与 `MTP K=2` 批验证深度天花板（即 Step 4 NPU DFlash-2 + 动态验证长度 `B=4..6`）。
