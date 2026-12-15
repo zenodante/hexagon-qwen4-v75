@@ -458,6 +458,7 @@ enum {
     JOB_DMA_PROBE    = 39,
     JOB_Q4_TILE32    = 40,
     JOB_QUANT_T32    = 41,
+    JOB_HC_INJ_T32   = 42,
 #ifdef Q4_EXPERIMENTAL_HMX
     JOB_HMX_PACK, JOB_HMX_PIPE,
     JOB_HMX_F16_XSCALE, JOB_HMX_F16_PACKX, JOB_HMX_F16_PIPE,
@@ -5318,6 +5319,7 @@ static void exec_dma_probe(int tid) {
 
 static void exec_q4_tile32(int tid);
 static void exec_quant_t32(int tid);
+static void exec_hc_inj_t32(int tid);
 
 static void run_job_slice(int tid) {
     switch (g_job_type) {
@@ -5360,6 +5362,7 @@ static void run_job_slice(int tid) {
         case JOB_QUANT_Q8_L:   exec_quant_q8_large(tid);   break;
         case JOB_Q4_TILE32:    exec_q4_tile32(tid);        break;
         case JOB_QUANT_T32:    exec_quant_t32(tid);        break;
+        case JOB_HC_INJ_T32:   exec_hc_inj_t32(tid);       break;
 #ifdef Q4_EXPERIMENTAL_HMX
         case JOB_HMX_PACK:        hmx_pack_x(tid);            break;
         case JOB_HMX_PIPE:        hmx_pipeline(tid);          break;
@@ -5509,8 +5512,20 @@ typedef struct {
 
 static q4_t32_xgrp_t g_t32_xg[128 * 8] __attribute__((aligned(64)));
 
+static uint32_t g_vtcm_pre_va    = 0u;
+static uint32_t g_vtcm_pre_bytes = 0u;
+
+static inline void vtcm_preload_drain(void) {
+    if (g_vtcm_pre_va) {
+        (void)Q6_R_dmwait();
+        g_vtcm_pre_va    = 0u;
+        g_vtcm_pre_bytes = 0u;
+    }
+}
+
 static struct {
     const uint8_t *slab_ptr;
+    const float   *x_override;
     float         *y_base;
     int            tile_off;
     int            n_tiles;
@@ -5520,6 +5535,7 @@ static struct {
     int            b0;
     int            nb;
     int            no_dma;
+    int            also_linear;
 } g_t32;
 
 static void exec_quant_t32(int tid) {
@@ -5527,10 +5543,11 @@ static void exec_quant_t32(int tid) {
     const int n4 = K >> 8;
     const int b0 = g_t32.b0;
     const int nb = g_t32.nb;
+    const int also_lin = g_t32.also_linear;
     const int total = nb * n4;
     const int j0 = (total * tid) / N_HVX_THREADS;
     const int j1 = (total * (tid + 1)) / N_HVX_THREADS;
-    const float *x_all = (const float *)(g_io_base + g_cur_gemv.x_off);
+    const float *x_all = g_t32.x_override ? g_t32.x_override : (const float *)(g_io_base + g_cur_gemv.x_off);
     int32_t ev_buf[32] __attribute__((aligned(128)));
     int32_t od_buf[32] __attribute__((aligned(128)));
     float   sc_buf[4], sx_buf[4];
@@ -5541,13 +5558,24 @@ static void exec_quant_t32(int tid) {
         int g0 = c * 4;
         const float *xb = x_all + (size_t)(b0 + i) * (size_t)K;
         HVX_Vector ev[4], od[4];
+        HVX_Vector ql[4], qh[4];
         for (int k = 0; k < 4; k++) {
             HVX_Vector q0, q1;
             hvx_quant_group64(xb + (g0 + k) * 64, &q0, &q1, &sc_buf[k], &sx_buf[k]);
+            if (also_lin) {
+                ql[k] = Q6_Vh_vpacke_VwVw(q1, q0);
+                g_sc->xsc_b[b0 + i][g0 + k] = sc_buf[k];
+                g_sc->xsx_b[b0 + i][g0 + k] = sx_buf[k];
+            }
             HVX_VectorPair eo = Q6_W_vdeal_VVR(q1, q0, -4);
             ev[k] = Q6_V_lo_W(eo);
             od[k] = Q6_V_hi_W(eo);
         }
+        if (also_lin) {
+            *(HVX_Vector *)(g_sc->xq_b[b0 + i] + c * 256)       = Q6_Vb_vpacke_VhVh(ql[1], ql[0]);
+            *(HVX_Vector *)(g_sc->xq_b[b0 + i] + c * 256 + 128) = Q6_Vb_vpacke_VhVh(ql[3], ql[2]);
+        }
+        (void)qh;
         *(HVX_Vector *)ev_buf = Q6_Vb_vpacke_VhVh(Q6_Vh_vpacke_VwVw(ev[3], ev[2]), Q6_Vh_vpacke_VwVw(ev[1], ev[0]));
         *(HVX_Vector *)od_buf = Q6_Vb_vpacke_VhVh(Q6_Vh_vpacke_VwVw(od[3], od[2]), Q6_Vh_vpacke_VwVw(od[1], od[0]));
         for (int k = 0; k < 4; k++) {
@@ -5559,6 +5587,28 @@ static void exec_quant_t32(int tid) {
             dst->xsc = *(const q4_i32a_t *)&sc_buf[k];
             dst->xsx = *(const q4_i32a_t *)&sx_buf[k];
         }
+    }
+}
+
+static void exec_hc_inj_t32(int tid) {
+    if (!g_cur_hc.inj_w_va || tid >= 4) return;
+    const int B = (int)g_cur_hc.batch;
+    const HVX_Vector *pw = (const HVX_Vector *)((const uint8_t *)(uintptr_t)g_cur_hc.inj_w_va + (size_t)tid * 8192u);
+    const uint16_t *si = (const uint16_t *)(uintptr_t)g_cur_hc.inj_s_va + (size_t)tid * 128u;
+    const uint16_t *bi = (const uint16_t *)(uintptr_t)g_cur_hc.inj_b_va + (size_t)tid * 128u;
+    float *Y_inj = (float *)(g_io_base + g_cur_hc.y_off + (size_t)B * Q4_D * 4u);
+    for (int b = 0; b < B; b++) {
+        const HVX_Vector *px = (const HVX_Vector *)g_sc->xq_b[b];
+        HVX_Vector acc = Q6_V_vzero();
+        for (int c = 0; c < 4; c++) {
+            HVX_Vector s_sf = hvx_load_32_bf16_as_sf(si + c * 32);
+            HVX_Vector b_sf = hvx_load_32_bf16_as_sf(bi + c * 32);
+            HVX_Vector d_sf = Q6_Vsf_equals_Vw(q8_reduce_32groups(pw + c * 16, px + c * 16));
+            acc = Q6_Vsf_vadd_VsfVsf(acc, Q6_Vsf_vadd_VsfVsf(
+                Q6_Vsf_vmpy_VsfVsf(d_sf, Q6_Vsf_vmpy_VsfVsf(s_sf, *(const HVX_Vector *)(g_sc->xsc_b[b] + c * 32))),
+                Q6_Vsf_vmpy_VsfVsf(b_sf, *(const HVX_Vector *)(g_sc->xsx_b[b] + c * 32))));
+        }
+        Y_inj[b * 4 + tid] = 2.0f * fast_sigmoid(hvx_reduce_sf32(acc) * 0.25f);
     }
 }
 
@@ -5670,8 +5720,11 @@ static int run_q4_tile32_dma(const q4_cmd_gemv_t *original) {
     g_cur_gemv.batch = B;
     g_t32.K = (int)K;
     g_t32.B = (int)B;
+    g_t32.x_override = 0;
+    g_t32.also_linear = 0;
 
     if (no_dma) {
+        vtcm_preload_drain();
         g_t32.no_dma = 1;
         for (int b0 = 0; b0 < (int)B; b0 += 8) {
             int nb = ((int)B - b0 > 8) ? 8 : ((int)B - b0);
@@ -5692,6 +5745,44 @@ static int run_q4_tile32_dma(const q4_cmd_gemv_t *original) {
 
     size_t scratch_size = 0;
     uint8_t *scratch = vtcm_dma_scratch(&scratch_size);
+    if (!scratch) { vtcm_preload_drain(); return 0; }
+
+    /* Fast path: entire single matrix was already preloaded asynchronously into VTCM (e.g. la_out/fa_o)! */
+    if (original->n_mats == 1u && g_vtcm_pre_va == original->mats[0].w_va) {
+        const uint32_t mat_tiles = original->mats[0].out_dim >> 5;
+        const uint32_t mat_bytes = mat_tiles * tile_bytes;
+        if (mat_bytes <= g_vtcm_pre_bytes && mat_bytes <= (uint32_t)scratch_size) {
+            g_t32.no_dma = 0;
+            g_t32.slab_ptr = scratch;
+            g_t32.y_base   = (float *)(g_io_base + original->mats[0].y_off);
+            g_t32.tile_off = 0;
+            g_t32.n_tiles  = (int)mat_tiles;
+            g_t32.M        = (int)original->mats[0].out_dim;
+            if (B <= 8u) {
+                g_t32.b0 = 0;
+                g_t32.nb = (int)B;
+                dispatch_hvx(JOB_QUANT_T32);
+                uint32_t wst = Q6_R_dmwait();
+                g_vtcm_pre_va = 0u; g_vtcm_pre_bytes = 0u;
+                if (wst != 0u) return 0;
+                dispatch_hvx(JOB_Q4_TILE32);
+                return 2;
+            } else {
+                uint32_t wst = Q6_R_dmwait();
+                g_vtcm_pre_va = 0u; g_vtcm_pre_bytes = 0u;
+                if (wst != 0u) return 0;
+                for (int b0 = 0; b0 < (int)B; b0 += 8) {
+                    int nb = ((int)B - b0 > 8) ? 8 : ((int)B - b0);
+                    g_t32.b0 = b0; g_t32.nb = nb;
+                    dispatch_hvx(JOB_QUANT_T32);
+                    dispatch_hvx(JOB_Q4_TILE32);
+                }
+                return 2;
+            }
+        }
+    }
+    vtcm_preload_drain();
+
     uint32_t max_slab_tiles = (uint32_t)((scratch_size / 2u) / tile_bytes);
     max_slab_tiles &= ~(uint32_t)(N_HVX_THREADS - 1u);
     if (!scratch || max_slab_tiles < (uint32_t)N_HVX_THREADS) return 0;
@@ -5767,6 +5858,121 @@ static int run_q4_tile32_dma(const q4_cmd_gemv_t *original) {
     return 1;
 }
 
+/* Vectorized HVX SiLU(0.25*z) + direct L1D g_t32_xg quantizer for K=256 (B=1..4) during hc.up DMA! */
+static inline void hvx_hc_silu_quant_t32(int B) {
+    const HVX_Vector vsign  = Q6_V_vsplat_R((int32_t)0x80000000u);
+    const HVX_Vector v_half = Q6_V_vsplat_R((int32_t)0x3f000000u);
+    const HVX_Vector v_q    = Q6_V_vsplat_R((int32_t)0x3e800000u);
+    const HVX_Vector v_p127 = Q6_V_vsplat_R(127);
+    const HVX_Vector v_m127 = Q6_V_vsplat_R(-127);
+    int32_t ev_buf[32] __attribute__((aligned(128)));
+    int32_t od_buf[32] __attribute__((aligned(128)));
+    float   sc_buf[4], sx_buf[4];
+
+    for (int b = 0; b < B; b++) {
+        const float *z = g_sc->hc_z_b[b];
+        HVX_Vector ev[4], od[4];
+        for (int k = 0; k < 4; k++) {
+            HVX_Vector z0 = Q6_Vsf_vmpy_VsfVsf(*(const HVX_Vector *)(z + k * 64 +  0), v_q);
+            HVX_Vector z1 = Q6_Vsf_vmpy_VsfVsf(*(const HVX_Vector *)(z + k * 64 + 32), v_q);
+            HVX_Vector f0 = Q6_Vsf_vmpy_VsfVsf(z0, hvx_fast_sigmoid_sf(z0));
+            HVX_Vector f1 = Q6_Vsf_vmpy_VsfVsf(z1, hvx_fast_sigmoid_sf(z1));
+
+            float sum_x = hvx_reduce_sf32(Q6_Vsf_vadd_VsfVsf(f0, f1));
+            float max_a = hvx_reduce_max_sf32(Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vabs_Vsf(f0), Q6_Vsf_vabs_Vsf(f1)));
+            float sc  = (max_a > 1e-12f) ? (max_a / 127.0f) : 1.0f;
+            float inv = (max_a > 1e-12f) ? (127.0f / max_a) : 0.0f;
+            sc_buf[k] = sc;
+            sx_buf[k] = sum_x;
+
+            union { float f; int32_t i; } u; u.f = inv;
+            HVX_Vector vinv = Q6_V_vsplat_R(u.i);
+            HVX_Vector s0 = Q6_Vsf_vmpy_VsfVsf(f0, vinv);
+            HVX_Vector s1 = Q6_Vsf_vmpy_VsfVsf(f1, vinv);
+            HVX_Vector i0 = Q6_Vw_equals_Vsf(Q6_Vsf_vadd_VsfVsf(s0, Q6_V_vor_VV(Q6_V_vand_VV(s0, vsign), v_half)));
+            HVX_Vector i1 = Q6_Vw_equals_Vsf(Q6_Vsf_vadd_VsfVsf(s1, Q6_V_vor_VV(Q6_V_vand_VV(s1, vsign), v_half)));
+            i0 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(i0, v_p127), v_m127);
+            i1 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(i1, v_p127), v_m127);
+            HVX_VectorPair eo = Q6_W_vdeal_VVR(i1, i0, -4);
+            ev[k] = Q6_V_lo_W(eo);
+            od[k] = Q6_V_hi_W(eo);
+        }
+        *(HVX_Vector *)ev_buf = Q6_Vb_vpacke_VhVh(Q6_Vh_vpacke_VwVw(ev[3], ev[2]), Q6_Vh_vpacke_VwVw(ev[1], ev[0]));
+        *(HVX_Vector *)od_buf = Q6_Vb_vpacke_VhVh(Q6_Vh_vpacke_VwVw(od[3], od[2]), Q6_Vh_vpacke_VwVw(od[1], od[0]));
+        for (int k = 0; k < 4; k++) {
+            q4_t32_xgrp_t *dst = &g_t32_xg[k * B + b];
+            for (int p = 0; p < 8; p++) {
+                dst->xe[p] = ev_buf[k * 8 + p];
+                dst->xo[p] = od_buf[k * 8 + p];
+            }
+            dst->xsc = *(const q4_i32a_t *)&sc_buf[k];
+            dst->xsx = *(const q4_i32a_t *)&sx_buf[k];
+        }
+    }
+}
+
+/* Fused mHC Collapse (B=1..4) with both hc.down (1.125 MiB) and hc.up (1.125 MiB) streamed
+ * via single-descriptor User DMA into VTCM, overlapping DMA with quantization, inject, and down+SiLU! */
+static int run_hc_tile32_dma(const q4_cmd_hc_t *hc) {
+    const uint32_t B = hc->batch ? hc->batch : 1u;
+    if (B < 1u || B > 4u || !hc->down_w_va || !hc->up_w_va) return 0;
+    const uint32_t down_bytes = 8u * 128u * Q4_T32_GRP_BYTES;  /* 256 x 8192 = 1,179,648 B */
+    const uint32_t up_bytes   = 256u * 4u * Q4_T32_GRP_BYTES;  /* 8192 x 256 = 1,179,648 B */
+    const uint32_t up_off     = (down_bytes + 127u) & ~127u;
+    size_t scratch_size = 0;
+    uint8_t *scratch = vtcm_dma_scratch(&scratch_size);
+    if (!scratch || scratch_size < (size_t)up_off + (size_t)up_bytes) return 0;
+
+    vtcm_preload_drain();
+    g_cur_hc = *hc;
+    g_cur_hc.batch = B;
+
+    /* 1. Start hc.down (1.125 MiB) DMA into scratch[0] BEFORE quantizing Hn[B][8192]! */
+    dma_fill_desc0(&g_dma_bss_descs[0][0], (const void *)(uintptr_t)hc->down_w_va, scratch, down_bytes, 1u);
+    Q6_dmstart_A(&g_dma_bss_descs[0][0].d);
+
+    /* 2. Quantize Hn[B][8192] directly into L1D g_t32_xg (+ linear xq_b if inject needed) || hc.down DMA */
+    g_t32.K           = 8192;
+    g_t32.B           = (int)B;
+    g_t32.b0          = 0;
+    g_t32.nb          = (int)B;
+    g_t32.no_dma      = 0;
+    g_t32.also_linear = (hc->inj_w_va != 0u) ? 1 : 0;
+    g_t32.x_override  = (const float *)(g_io_base + hc->x_off);
+    dispatch_hvx(JOB_QUANT_T32);
+    if (hc->inj_w_va) dispatch_hvx(JOB_HC_INJ_T32);
+
+    /* 3. Wait hc.down DMA, IMMEDIATELY kick off hc.up (1.125 MiB) DMA into scratch[up_off]! */
+    if (Q6_R_dmwait() != 0u) return 0;
+    dma_fill_desc0(&g_dma_bss_descs[0][1], (const void *)(uintptr_t)hc->up_w_va, scratch + up_off, up_bytes, 1u);
+    Q6_dmstart_A(&g_dma_bss_descs[0][1].d);
+
+    /* 4. Compute hc.down (256 x 8192) + vectorized HVX SiLU(0.25*z) + direct L1D quant || hc.up DMA! */
+    g_t32.slab_ptr = scratch;
+    g_t32.y_base   = &g_sc->hc_z_b[0][0];
+    g_t32.tile_off = 0;
+    g_t32.n_tiles  = 8;
+    g_t32.M        = 256;
+    dispatch_hvx(JOB_Q4_TILE32);
+
+    hvx_hc_silu_quant_t32((int)B);
+    g_t32.K           = 256;
+    g_t32.also_linear = 0;
+    g_t32.x_override  = 0;
+
+    /* 5. Wait hc.up DMA, compute hc.up (8192 x 256) in VTCM, then collapse! */
+    if (Q6_R_dmwait() != 0u) return 0;
+    g_t32.slab_ptr = scratch + up_off;
+    g_t32.y_base   = &g_sc->hc_mv_b[0][0];
+    g_t32.tile_off = 0;
+    g_t32.n_tiles  = 256;
+    g_t32.M        = 8192;
+    dispatch_hvx(JOB_Q4_TILE32);
+
+    dispatch_hvx(JOB_HC_COLL_B);
+    return 1;
+}
+
 /* ---------------- Main dspqueue Command Dispatch Loop ---------------- */
 static void dsp_queue_loop(void *arg) {
     (void)arg;
@@ -5803,6 +6009,9 @@ static void dsp_queue_loop(void *arg) {
         int      post_sh_B  = 0;
 
         if (cmd.hdr.op != Q4_OP_MOE_Q4_BATCH) g_sh_pre_valid = 0;
+        if (g_vtcm_pre_va && cmd.hdr.op != Q4_OP_Q4_TILE32_DMA && cmd.hdr.op != Q4_OP_PRELOAD_VTCM) {
+            vtcm_preload_drain();
+        }
 
         if (cmd.hdr.op == Q4_OP_STOP) {
             dspqueue_write(g_dq, Q4_DQ_PKT_MESSAGE, 0, 0, sizeof(resp), (const uint8_t *)&resp, Q4_DQ_TIMEOUT_NONE);
@@ -5848,7 +6057,7 @@ static void dsp_queue_loop(void *arg) {
             n_tx_bufs = 1;
         } else if (cmd.hdr.op == Q4_OP_Q4_TILE32_DMA && g_io_base) {
             int ok = run_q4_tile32_dma(&cmd.gemv);
-            resp.reserved = ok ? 1u : 0u;
+            resp.reserved = (uint32_t)ok;
             resp.status   = ok ? 0 : -1;
             if (ok) {
                 uint32_t y_start = g_cur_gemv.mats[0].y_off;
@@ -5861,6 +6070,39 @@ static void dsp_queue_loop(void *arg) {
                 tx_bufs[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
                 tx_bufs[0].address = 0;
                 n_tx_bufs = 1;
+            }
+        } else if (cmd.hdr.op == Q4_OP_HC_TILE32_DMA && g_io_base) {
+            int ok = run_hc_tile32_dma(&cmd.hc);
+            resp.reserved = ok ? 1u : 0u;
+            resp.status   = ok ? 0 : -1;
+            if (ok) {
+                uint32_t B = g_cur_hc.batch;
+                tx_bufs[0].fd      = g_io_fd;
+                tx_bufs[0].offset  = g_cur_hc.y_off;
+                tx_bufs[0].size    = B * Q4_D * 4u + 64u;
+                tx_bufs[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                tx_bufs[0].address = 0;
+                n_tx_bufs = 1;
+                if (g_cur_hc.sh_exp_va && B >= 2u && B <= 4u) {
+                    post_sh_va = g_cur_hc.sh_exp_va;
+                    post_sh_B  = (int)B;
+                }
+            }
+        } else if (cmd.hdr.op == Q4_OP_PRELOAD_VTCM) {
+            size_t scratch_size = 0;
+            uint8_t *scratch = vtcm_dma_scratch(&scratch_size);
+            vtcm_preload_drain();
+            if (scratch && cmd.preload.src_va && cmd.preload.bytes > 0u &&
+                cmd.preload.bytes <= (uint32_t)scratch_size) {
+                dma_fill_desc0(&g_dma_bss_descs[0][0],
+                               (const void *)(uintptr_t)cmd.preload.src_va,
+                               scratch, cmd.preload.bytes, 1u);
+                Q6_dmstart_A(&g_dma_bss_descs[0][0].d);
+                g_vtcm_pre_va    = cmd.preload.src_va;
+                g_vtcm_pre_bytes = cmd.preload.bytes;
+                resp.reserved    = 1u;
+            } else {
+                resp.reserved = 0u;
             }
         } else if (cmd.hdr.op == Q4_OP_HC_COLLAPSE && g_io_base) {
             g_cur_hc = cmd.hc;

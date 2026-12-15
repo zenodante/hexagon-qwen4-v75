@@ -60,6 +60,7 @@ typedef struct {
     int hc_fuse;    /* 1 = fused hc_up (256->8192) + sigmoid*Hn collapse */
     int hc_hn_fp16; /* 1 if hc_hn is __fp16[B][8192], else float[B][8192] */
     int y_tile_major; /* 1 if y_is_fp16 writes tile-major [ntiles][B][32] (0 L2 conflicts!) */
+    int w_tile32;   /* 1 if Q4 weights use 32-row interleaved tile32 layout (s_base==0 && z_base==0) */
 } hmx_f16_job_t;
 
 static hmx_f16_job_t g_hmx_f16_job;
@@ -618,6 +619,62 @@ static void hmx_f16_pack_w_bf16(const uint8_t *w_ptr, int row_vecs, int ng_here,
     }
 }
 
+/* Dequantize one 32-row tile (ng_here groups) from tile32 layout [tile][group][1152B] into HMX FP16 slot_w.
+ * Bit-identical to hmx_f16_pack_w_q4 on the same Q4 matrix! */
+static inline void hmx_f16_emit_4rows_t32(uint16_t *slot_g, HVX_Vector v4, int r0,
+                                          const uint32_t *s_p, const uint32_t *b_p, HVX_Vector mask0f) {
+    HVX_Vector vrot = Q6_V_vror_VR(v4, 32);
+    HVX_VectorPair d = Q6_W_vshuff_VVR(vrot, v4, -1);
+    HVX_VectorPair u0 = Q6_Wuh_vunpack_Vub(Q6_V_lo_W(d));
+    HVX_VectorPair u1 = Q6_Wuh_vunpack_Vub(Q6_V_hi_W(d));
+    int q0 = r0 >> 1;
+    hmx_f16_store_w_q4(slot_g + r0 * 32,       Q6_V_lo_W(u0), Q6_V_vsplat_R((int32_t)s_p[q0]),     Q6_V_vsplat_R((int32_t)b_p[q0]),     mask0f);
+    hmx_f16_store_w_q4(slot_g + (r0 + 2) * 32, Q6_V_lo_W(u1), Q6_V_vsplat_R((int32_t)s_p[q0 + 1]), Q6_V_vsplat_R((int32_t)b_p[q0 + 1]), mask0f);
+}
+
+static void hmx_f16_pack_w_q4_tile32(const uint8_t *t32_ptr, int ng_here, int do_l2f, uint16_t (*slot_w)[2048]) {
+    const HVX_Vector mask0f = Q6_V_vsplat_R(0x000f000f);
+    const HVX_Vector vboost = Q6_V_vsplat_R((int32_t)0x41800000u); /* 16.0f */
+    uint32_t sb_u32[32] __attribute__((aligned(128)));
+    if (do_l2f) {
+        uint32_t sz = (uint32_t)ng_here * Q4_T32_GRP_BYTES;
+        if (sz > 65535u) sz = 65535u;
+        hex_l2fetch(t32_ptr, sz, sz, 1u);
+    }
+    for (int g = 0; g < ng_here; g++) {
+        const HVX_Vector *wp = (const HVX_Vector *)(t32_ptr + (size_t)g * Q4_T32_GRP_BYTES);
+        HVX_VectorPair up = Q6_Wuw_vunpack_Vuh(wp[8]);
+        HVX_Vector s_sf = Q6_Vsf_vmpy_VsfVsf(Q6_Vw_vasl_VwR(Q6_V_lo_W(up), 16), vboost);
+        HVX_Vector b_sf = Q6_Vsf_vmpy_VsfVsf(Q6_Vw_vasl_VwR(Q6_V_hi_W(up), 16), vboost);
+        *(HVX_Vector *)sb_u32 = hvx_f32_to_f16(s_sf, b_sf);
+        const uint32_t *s_p = sb_u32;
+        const uint32_t *b_p = sb_u32 + 16;
+
+        HVX_VectorPair a0 = Q6_W_vshuff_VVR(wp[1], wp[0], -4);
+        HVX_VectorPair a1 = Q6_W_vshuff_VVR(wp[3], wp[2], -4);
+        HVX_VectorPair a2 = Q6_W_vshuff_VVR(wp[5], wp[4], -4);
+        HVX_VectorPair a3 = Q6_W_vshuff_VVR(wp[7], wp[6], -4);
+
+        HVX_VectorPair b0 = Q6_W_vshuff_VVR(Q6_V_lo_W(a1), Q6_V_lo_W(a0), -8);
+        HVX_VectorPair b1 = Q6_W_vshuff_VVR(Q6_V_lo_W(a3), Q6_V_lo_W(a2), -8);
+        HVX_VectorPair c0 = Q6_W_vshuff_VVR(Q6_V_lo_W(b1), Q6_V_lo_W(b0), -16);
+        HVX_VectorPair c1 = Q6_W_vshuff_VVR(Q6_V_hi_W(b1), Q6_V_hi_W(b0), -16);
+        hmx_f16_emit_4rows_t32(slot_w[g], Q6_V_lo_W(c0),  0, s_p, b_p, mask0f);
+        hmx_f16_emit_4rows_t32(slot_w[g], Q6_V_hi_W(c0),  4, s_p, b_p, mask0f);
+        hmx_f16_emit_4rows_t32(slot_w[g], Q6_V_lo_W(c1),  8, s_p, b_p, mask0f);
+        hmx_f16_emit_4rows_t32(slot_w[g], Q6_V_hi_W(c1), 12, s_p, b_p, mask0f);
+
+        HVX_VectorPair b2 = Q6_W_vshuff_VVR(Q6_V_hi_W(a1), Q6_V_hi_W(a0), -8);
+        HVX_VectorPair b3 = Q6_W_vshuff_VVR(Q6_V_hi_W(a3), Q6_V_hi_W(a2), -8);
+        HVX_VectorPair c2 = Q6_W_vshuff_VVR(Q6_V_lo_W(b3), Q6_V_lo_W(b2), -16);
+        HVX_VectorPair c3 = Q6_W_vshuff_VVR(Q6_V_hi_W(b3), Q6_V_hi_W(b2), -16);
+        hmx_f16_emit_4rows_t32(slot_w[g], Q6_V_lo_W(c2), 16, s_p, b_p, mask0f);
+        hmx_f16_emit_4rows_t32(slot_w[g], Q6_V_hi_W(c2), 20, s_p, b_p, mask0f);
+        hmx_f16_emit_4rows_t32(slot_w[g], Q6_V_lo_W(c3), 24, s_p, b_p, mask0f);
+        hmx_f16_emit_4rows_t32(slot_w[g], Q6_V_hi_W(c3), 28, s_p, b_p, mask0f);
+    }
+}
+
 /* Kick off async User DMA for a single-chunk full 32-row tile into dma_raw[worker][buf]. */
 static hvx_dma_desc0_t *hmx_f16_dma_start_tile(int worker, int buf, int tile) {
     hmx_f16_scratch_t *sc = hmx_f16_sc();
@@ -628,6 +685,13 @@ static hvx_dma_desc0_t *hmx_f16_dma_start_tile(int worker, int buf, int tile) {
     uint8_t *dst     = sc->dma_raw[worker][buf];
     hvx_dma_desc0_t *d = g_hmx_dma_descs[worker][buf];
 
+    if (w_bits == 4 && g_hmx_f16_job.w_tile32) {
+        uint32_t t_sz = (uint32_t)ng_tot * Q4_T32_GRP_BYTES;
+        const uint8_t *src = g_hmx_f16_job.w_base + (size_t)tile * t_sz;
+        hmx_dma_fill_link(&d[0], 0, src, dst, t_sz, 1u);
+        Q6_dmstart_A(&d[0].d);
+        return &d[0];
+    }
     if (w_bits == 16) {
         uint32_t w_sz = 32u * (uint32_t)K * 2u;
         const uint8_t *src_w = g_hmx_f16_job.w_base + (size_t)tile * w_sz;
@@ -664,7 +728,9 @@ static void hmx_f16_pack_w_tile(int tile, int c, const uint8_t *dma_buf, uint16_
     if (r_lim > 32) r_lim = 32;
 
     if (dma_buf) {
-        if (w_bits == 4) {
+        if (w_bits == 4 && g_hmx_f16_job.w_tile32) {
+            hmx_f16_pack_w_q4_tile32(dma_buf, ng_here, 0, slot_w);
+        } else if (w_bits == 4) {
             uint32_t w_sz = 32u * (uint32_t)(K >> 1);
             uint32_t sb_sz = 32u * (uint32_t)ng_tot * 2u;
             uint32_t s_off = (w_sz + 127u) & ~127u;
@@ -685,7 +751,14 @@ static void hmx_f16_pack_w_tile(int tile, int c, const uint8_t *dma_buf, uint16_
         return;
     }
 
-    if (w_bits == 4) {
+    if (w_bits == 4 && g_hmx_f16_job.w_tile32) {
+        if (hc_fuse && !g_hmx_f16_job.hc_hn_fp16) {
+            hex_l2fetch((const float *)g_hmx_f16_job.hc_hn + (size_t)c * Q4_D + (size_t)(tile << 5),
+                        128u, 32768u, (uint32_t)g_hmx_f16_job.B);
+        }
+        const uint8_t *tp = g_hmx_f16_job.w_base + ((size_t)w_tile * (size_t)ng_tot + (size_t)g0) * Q4_T32_GRP_BYTES;
+        hmx_f16_pack_w_q4_tile32(tp, ng_here, 1, slot_w);
+    } else if (w_bits == 4) {
         if (hc_fuse && !g_hmx_f16_job.hc_hn_fp16) {
             hex_l2fetch((const float *)g_hmx_f16_job.hc_hn + (size_t)c * Q4_D + (size_t)(tile << 5),
                         128u, 32768u, (uint32_t)g_hmx_f16_job.B);
@@ -1019,6 +1092,7 @@ static void hmx_f16_run_mat_ex(const void *x_base, const uint16_t *x_idx,
     g_hmx_f16_job.hc_fuse    = 0;
     g_hmx_f16_job.hc_hn_fp16 = 0;
     g_hmx_f16_job.y_tile_major = 0;
+    g_hmx_f16_job.w_tile32   = (w_bits == 4 && !s_base && !z_base) ? 1 : 0;
 
     for (int i = 0; i < HMX_SLOTS; i++) {
         atomic_store_explicit(&hmx_ready[i], 0, memory_order_relaxed);
@@ -1092,6 +1166,7 @@ static int hmx_f16_gemm_cmd(q4_npu_resp_t *resp) {
         g_hmx_f16_job.hc_fuse    = 0;
         g_hmx_f16_job.hc_hn_fp16 = 0;
         g_hmx_f16_job.y_tile_major = y_tmaj;
+        g_hmx_f16_job.w_tile32   = (w_bits == 4 && m->s_va == 0u && m->b_va == 0u) ? 1 : 0;
         for (int i = 0; i < HMX_SLOTS; i++) {
             atomic_store_explicit(&hmx_ready[i], 0, memory_order_relaxed);
             atomic_store_explicit(&hmx_done[i], 0, memory_order_relaxed);
@@ -1403,6 +1478,7 @@ static int hmx_f16_hc_collapse_cmd(q4_npu_resp_t *resp) {
     g_hmx_f16_job.gs         = 64;
     g_hmx_f16_job.x_is_fp16  = 0;
     g_hmx_f16_job.y_is_fp16  = y_fp16;
+    g_hmx_f16_job.w_tile32   = (g_cur_hc.up_s_va == 0u && g_cur_hc.up_b_va == 0u) ? 1 : 0;
     g_hmx_f16_job.x_even_odd = 1;
     g_hmx_f16_job.use_dma    = 0;
     g_hmx_f16_job.hc_fuse    = 1;

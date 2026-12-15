@@ -138,3 +138,28 @@ export ADSP_LIBRARY_PATH="$PWD;/usr/lib/rfsa/adsp;/dsp/cdsp"
 | `8` | 90.594 ms (4.69 GB/s) | — | **25.105 ms** | **23.857 ms** | **16.92 / 17.80 GB/s** | **3.61×** |
 
 从 `B=1` 到 `B=3`（3 倍验证列），DSP 耗时仅增加 **0.38 ms**（`9.646 → 10.024 ms`），在三列验证下正式跨过 **40 GB/s（DSP 42.37 GB/s）** 门槛。原始日志保存在 `results/2026-12-14/step1-tile32-dma/`。
+
+## 04 全模型 Dense 原地 Tile32 接入与 Fused HC DMA（Step 2A）
+
+将全模型 7 类 Q4 g64 稠密矩阵（`in_proj_qkv`、`in_proj_z`、`out_proj`、`q_proj`、`o_proj`、`input_mix_weight_down`、`input_mix_weight_up`，共 **272 个矩阵 / 857.2 MiB**）在 `dense_load_npu` 加载阶段由 4×A78C **原地并行重排**为 Tile32 布局（耗时 ~250 ms，**0 额外 RAM / 0 额外 FastRPC IOVA**，完整保留全部 Tier-1 专家槽位），并打通全链路：
+
+- **DSP 解码内核**（[qwen4_skel.c](../src/qwen4_skel.c)）：
+  - `Q4_OP_HC_TILE32_DMA`（`B=1..4`）：`hc.down`（1.125 MiB）与 `hc.up`（1.125 MiB）均走单描述符 User DMA 入 VTCM，与激活量化、`hc.inject`、全 HVX 向量化 `hvx_hc_silu_quant_t32` 重叠；单层实测 **`B=1: 74 us`**、**`B=3: 106 us`**（`cos=1.000000`）；
+  - `Q4_OP_Q4_TILE32_DMA`：在 `B=1..15` 上合并提交 `la_qkv + la_z`（单次 DSP 满带宽读取，消除 CPU/DSP LPDDR5 总线竞争），同时支持 `la_out` / `fa_q` / `fa_o`；
+  - `Q4_OP_PRELOAD_VTCM`：提供 VTCM 异步预加载能力（默认关闭，可通过 `Q4_VTCM_PRELOAD=1` 开关验证；实测因同步 RPC 与 DeltaNet 总线竞争反而增加 `la_state` 耗时，故默认走双缓冲流式读取）。
+- **Direct FP16 HMX Prefill 原生 Tile32 支持**（[qwen4_hmx_fp16.h](../src/qwen4_hmx_fp16.h)、[qwen4_batch.h](../src/qwen4_batch.h)）：
+  - DSP 侧自动识别 `w_bits==4 && s_va==0 && b_va==0` 走 3 级 `vshuff` 转置解量化（与原行主序 HMX 输出 **0-bit diff，`max_err=0.00000`**，且 HMX 总耗时略降 ~1%）；
+  - CPU 侧新增 tile-outer + 4 行连续 NEON 转置 `gemm_q4_tile32_slice`（与 `hc_npu=112`、`fa_q=104` 平衡切分），2K Prefill 无回退（`144.76 tok/s` vs 基线 `145.02 tok/s`，`fallback=0`，`Gen IDs=[11751,13,561,6511]` 完全一致）。
+
+VENTUNO Q 实机全模型 A/B（`qwen4_dense_q4.bin`，`--cache-mb 2048 --t2-mb 2048 --top-k 4 --eq4 --prewarm`，`Q4_TILE32_DENSE=0` vs `1`，日志归档于 `results/2026-12-14/step2a-dense-tile32/`）：
+
+| 测试场景 | 基线 (`t32=0`) | Step 2A (`t32=1`) | 变化 |
+| --- | ---: | ---: | ---: |
+| `test_v75_verify`（全算子 + HMX Tile32 0-diff） | `failures=0` | `failures=0` | 全部通过 |
+| 2K Direct FP16 HMX Prefill（`--prefill-bench 2048`） | `145.02 tok/s` (`14.12s`, `dsp=8963ms`) | **`144.76 tok/s`** (`14.15s`, `dsp=8873ms`) | 零回退（`hc`/`la` 更快） |
+| 2K 后 `B=1` 纯解码 `dense`（`hc / la_proj / fa_proj`） | `60.8 ms/tok` (`19.9 / 20.6 / 6.8`) | **`43.5 ms/tok`** (`12.1 / 13.7 / 4.7`) | **`-28.5%`** |
+| MTP `K=2` EN（96 tok） | `13.91 tok/s` (`dense 31.4 ms/tok`) | **`14.90 tok/s`** (`dense 23.0 ms/tok`) | `dense -26.8%`, `+7.1%` |
+| MTP `K=2` ZH（96 tok） | `13.37 tok/s` (`dense 32.9 ms/tok`) | **`15.12 tok/s`** (`dense 23.1 ms/tok`) | `dense -29.8%`, **`+13.1%`** |
+| MTP `K=2` JSON（96 tok） | `13.34 tok/s` (`dense 31.1 ms/tok`) | **`15.51 tok/s`** (`dense 20.8 ms/tok`) | `dense -33.1%`, **`+16.3%`** |
+
+实测同时暴露出下一步最大收益点：当 `hc + la_proj` 缩短约 `15 ms/round` 后，同层 `x_proxy` 预取窗口同步缩窄，导致 `moe_iow` 显露增加 `+4~6 ms/tok`。后续 Step 2B（Certified `lm_head` 筛选）与 Step 3（`L+1` 跨层专家 I/O 调度与 piece-wise 计算）将直接消除这两大剩余瓶颈。

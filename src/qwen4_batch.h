@@ -1198,6 +1198,135 @@ static void quantize_x_batch(const float *x_all, int B, int K, int gs, xq_cpu_t 
 
 static void qmat_gemm_cpu(cpu_pool_t *pool, const qmat_t *m, const float *x_all, int B, float *y_all);
 
+static void gemm_q4_tile32_slice(int tid, int nt, void *vctx) {
+    const gemm_ctx_t *c = (const gemm_ctx_t *)vctx;
+    const qmat_t *m = c->m;
+    const int M = m->out_dim, K = m->in_dim, ng = K >> 6, B = c->B;
+    const int t_start = c->row_start >> 5;
+    const int t_end   = c->row_end >> 5;
+    const int n_tiles = t_end - t_start;
+    const int t0 = t_start + (n_tiles * tid) / nt;
+    const int t1 = t_start + (n_tiles * (tid + 1)) / nt;
+    const uint8_t *base = (const uint8_t *)m->w;
+    const xq_cpu_t *xqs = c->xqs;
+
+    /* Tile-outer, group-middle, 4-row-contiguous NEON transpose:
+     * Reads each 1152B tile-group ONCE sequentially (zero L1D thrash across ng=128!) */
+    for (int t = t0; t < t1; t++) {
+        const uint8_t *tbase = base + (size_t)t * (size_t)ng * Q4_T32_GRP_BYTES;
+        for (int b0 = 0; b0 < B; b0 += 32) {
+            const int nb = (B - b0 > 32) ? 32 : (B - b0);
+            float acc[32][32];
+            memset(acc, 0, sizeof(acc));
+#if defined(Q4_HAS_ARM_DOT)
+            const uint8x16_t mask0f = vdupq_n_u8(0x0f);
+            for (int g = 0; g < ng; g++) {
+                const uint8_t *grp = tbase + (size_t)g * Q4_T32_GRP_BYTES;
+                const uint16_t *sb = (const uint16_t *)(grp + Q4_T32_W_PER_GRP);
+                const int g_off = g * 64;
+                for (int r4 = 0; r4 < 32; r4 += 4) {
+                    /* Load 4 consecutive rows x 32 bytes via 8 contiguous 16B loads + two 4x4 u32 transposes */
+                    uint32x4_t p0 = vld1q_u32((const uint32_t *)(grp + 0u * 128u + (size_t)r4 * 4u));
+                    uint32x4_t p1 = vld1q_u32((const uint32_t *)(grp + 1u * 128u + (size_t)r4 * 4u));
+                    uint32x4_t p2 = vld1q_u32((const uint32_t *)(grp + 2u * 128u + (size_t)r4 * 4u));
+                    uint32x4_t p3 = vld1q_u32((const uint32_t *)(grp + 3u * 128u + (size_t)r4 * 4u));
+                    uint32x4_t a0 = vtrn1q_u32(p0, p1), a1 = vtrn2q_u32(p0, p1);
+                    uint32x4_t a2 = vtrn1q_u32(p2, p3), a3 = vtrn2q_u32(p2, p3);
+                    uint8x16_t lo_w[4] = {
+                        vreinterpretq_u8_u64(vtrn1q_u64(vreinterpretq_u64_u32(a0), vreinterpretq_u64_u32(a2))),
+                        vreinterpretq_u8_u64(vtrn1q_u64(vreinterpretq_u64_u32(a1), vreinterpretq_u64_u32(a3))),
+                        vreinterpretq_u8_u64(vtrn2q_u64(vreinterpretq_u64_u32(a0), vreinterpretq_u64_u32(a2))),
+                        vreinterpretq_u8_u64(vtrn2q_u64(vreinterpretq_u64_u32(a1), vreinterpretq_u64_u32(a3)))
+                    };
+                    uint32x4_t p4 = vld1q_u32((const uint32_t *)(grp + 4u * 128u + (size_t)r4 * 4u));
+                    uint32x4_t p5 = vld1q_u32((const uint32_t *)(grp + 5u * 128u + (size_t)r4 * 4u));
+                    uint32x4_t p6 = vld1q_u32((const uint32_t *)(grp + 6u * 128u + (size_t)r4 * 4u));
+                    uint32x4_t p7 = vld1q_u32((const uint32_t *)(grp + 7u * 128u + (size_t)r4 * 4u));
+                    uint32x4_t b0v = vtrn1q_u32(p4, p5), b1v = vtrn2q_u32(p4, p5);
+                    uint32x4_t b2v = vtrn1q_u32(p6, p7), b3v = vtrn2q_u32(p6, p7);
+                    uint8x16_t hi_w[4] = {
+                        vreinterpretq_u8_u64(vtrn1q_u64(vreinterpretq_u64_u32(b0v), vreinterpretq_u64_u32(b2v))),
+                        vreinterpretq_u8_u64(vtrn1q_u64(vreinterpretq_u64_u32(b1v), vreinterpretq_u64_u32(b3v))),
+                        vreinterpretq_u8_u64(vtrn2q_u64(vreinterpretq_u64_u32(b0v), vreinterpretq_u64_u32(b2v))),
+                        vreinterpretq_u8_u64(vtrn2q_u64(vreinterpretq_u64_u32(b1v), vreinterpretq_u64_u32(b3v)))
+                    };
+                    for (int ri = 0; ri < 4; ri++) {
+                        const int r = r4 + ri;
+                        const float fs = bf16_to_f32(sb[r]);
+                        const float fb = bf16_to_f32(sb[32 + r]);
+                        uint8x16x2_t z0 = vzipq_u8(vandq_u8(lo_w[ri], mask0f), vshrq_n_u8(lo_w[ri], 4));
+                        uint8x16x2_t z1 = vzipq_u8(vandq_u8(hi_w[ri], mask0f), vshrq_n_u8(hi_w[ri], 4));
+                        float *ar = acc[r];
+                        int b = 0;
+                        for (; b + 3 < nb; b += 4) {
+                            const xq_cpu_t *q0 = &xqs[b0 + b + 0], *q1 = &xqs[b0 + b + 1];
+                            const xq_cpu_t *q2 = &xqs[b0 + b + 2], *q3 = &xqs[b0 + b + 3];
+                            const int8_t *x0 = q0->q + g_off, *x1 = q1->q + g_off;
+                            const int8_t *x2 = q2->q + g_off, *x3 = q3->q + g_off;
+                            int32x4_t d0 = q4_usdot_u4_6(vdupq_n_s32(0), z0.val[0], vld1q_s8(x0 +  0));
+                            int32x4_t d1 = q4_usdot_u4_6(vdupq_n_s32(0), z0.val[0], vld1q_s8(x1 +  0));
+                            int32x4_t d2 = q4_usdot_u4_6(vdupq_n_s32(0), z0.val[0], vld1q_s8(x2 +  0));
+                            int32x4_t d3 = q4_usdot_u4_6(vdupq_n_s32(0), z0.val[0], vld1q_s8(x3 +  0));
+                            d0 = q4_usdot_u4_6(d0, z0.val[1], vld1q_s8(x0 + 16));
+                            d1 = q4_usdot_u4_6(d1, z0.val[1], vld1q_s8(x1 + 16));
+                            d2 = q4_usdot_u4_6(d2, z0.val[1], vld1q_s8(x2 + 16));
+                            d3 = q4_usdot_u4_6(d3, z0.val[1], vld1q_s8(x3 + 16));
+                            d0 = q4_usdot_u4_6(d0, z1.val[0], vld1q_s8(x0 + 32));
+                            d1 = q4_usdot_u4_6(d1, z1.val[0], vld1q_s8(x1 + 32));
+                            d2 = q4_usdot_u4_6(d2, z1.val[0], vld1q_s8(x2 + 32));
+                            d3 = q4_usdot_u4_6(d3, z1.val[0], vld1q_s8(x3 + 32));
+                            d0 = q4_usdot_u4_6(d0, z1.val[1], vld1q_s8(x0 + 48));
+                            d1 = q4_usdot_u4_6(d1, z1.val[1], vld1q_s8(x1 + 48));
+                            d2 = q4_usdot_u4_6(d2, z1.val[1], vld1q_s8(x2 + 48));
+                            d3 = q4_usdot_u4_6(d3, z1.val[1], vld1q_s8(x3 + 48));
+                            ar[b + 0] += (fs * q0->sc[g]) * (float)vaddvq_s32(d0) + fb * q0->sx[g];
+                            ar[b + 1] += (fs * q1->sc[g]) * (float)vaddvq_s32(d1) + fb * q1->sx[g];
+                            ar[b + 2] += (fs * q2->sc[g]) * (float)vaddvq_s32(d2) + fb * q2->sx[g];
+                            ar[b + 3] += (fs * q3->sc[g]) * (float)vaddvq_s32(d3) + fb * q3->sx[g];
+                        }
+                        for (; b < nb; b++) {
+                            const xq_cpu_t *qb = &xqs[b0 + b];
+                            const int8_t *xb = qb->q + g_off;
+                            int32x4_t d0 = q4_usdot_u4_6(vdupq_n_s32(0), z0.val[0], vld1q_s8(xb +  0));
+                            int32x4_t d1 = q4_usdot_u4_6(vdupq_n_s32(0), z0.val[1], vld1q_s8(xb + 16));
+                            d0 = q4_usdot_u4_6(d0, z1.val[0], vld1q_s8(xb + 32));
+                            d1 = q4_usdot_u4_6(d1, z1.val[1], vld1q_s8(xb + 48));
+                            ar[b] += (fs * qb->sc[g]) * (float)vaddvq_s32(vaddq_s32(d0, d1)) + fb * qb->sx[g];
+                        }
+                    }
+                }
+            }
+#else
+            (void)xqs;
+            for (int g = 0; g < ng; g++) {
+                const uint8_t *grp = tbase + (size_t)g * Q4_T32_GRP_BYTES;
+                const uint16_t *sb = (const uint16_t *)(grp + Q4_T32_W_PER_GRP);
+                for (int r = 0; r < 32; r++) {
+                    const float fs = bf16_to_f32(sb[r]), fb = bf16_to_f32(sb[32 + r]);
+                    for (int b = 0; b < nb; b++) {
+                        const float *x = c->x_all + (size_t)(b0 + b) * (size_t)K;
+                        float sw = 0.0f, sx = 0.0f;
+                        for (int p = 0; p < 8; p++) {
+                            const uint8_t *w4 = grp + (size_t)p * 128u + (size_t)r * 4u;
+                            for (int j = 0; j < 4; j++) {
+                                int idx = g * 64 + p * 8 + j * 2;
+                                sw += (float)(w4[j] & 0x0f) * x[idx] + (float)(w4[j] >> 4) * x[idx + 1];
+                                sx += x[idx] + x[idx + 1];
+                            }
+                        }
+                        acc[r][b] += fs * sw + fb * sx;
+                    }
+                }
+            }
+#endif
+            for (int b = 0; b < nb; b++) {
+                float *yb = c->y_all + (size_t)(b0 + b) * (size_t)M + (size_t)(t << 5);
+                for (int r = 0; r < 32; r++) yb[r] = acc[r][b];
+            }
+        }
+    }
+}
+
 static void qmat_gemm_cpu_rows_preq(cpu_pool_t *pool, const qmat_t *m, const float *x_all, const xq_cpu_t *xqs,
                                     int B, float *y_all, int row_start, int row_end) {
     if (row_end <= row_start) return;
@@ -1207,6 +1336,12 @@ static void qmat_gemm_cpu_rows_preq(cpu_pool_t *pool, const qmat_t *m, const flo
         quantize_x_batch_par(pool, x_all, B, m->in_dim, m->group_size, xq_use);
         qmat_gemm_cpu_rows_preq(pool, m, x_all, xq_use, B, y_all, row_start, row_end);
         if (xq_use != xqs_loc) free(xq_use);
+        return;
+    }
+    if (m->bits == 4 && m->tile32_va != 0u) {
+        gemm_ctx_t ctx = { m, x_all, xqs, NULL, B, y_all, row_start, row_end };
+        if ((row_end - row_start) < 32) gemm_q4_tile32_slice(0, 1, &ctx);
+        else cpu_pool_run(pool, gemm_q4_tile32_slice, &ctx);
         return;
     }
     xpack_t pk;
@@ -2400,17 +2535,23 @@ static void hc_coll_worker(int tid, int nt, void *vctx) {
 static void hc_collapse_batch_prenorm_ex(q4_model_t *m, const hc_weights_t *hc, const float *Hn_all, int B,
                                          float *x_in_all, float *inj_all, int hn_in_io_f16) {
 #ifdef Q4_HAS_HEXAGON_NPU
-    if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 4 &&
+    if (m->npu.enabled && m->npu.dense_npu &&
+        ((B >= 2 && B <= 4) || (B >= 2 && B <= 15 && hc->down.tile32_va && hc->up.tile32_va)) &&
         hc->down.w_va && hc->down.bits == 4 && hc->up.w_va && hc->up.bits == 4 &&
         (!inj_all || hc->inject.w_va)) {
-        npu_submit_hc_collapse_batch(&m->npu, hc, Hn_all, B, inj_all != NULL);
-        npu_finish_hc_collapse_batch(&m->npu, B, x_in_all, inj_all);
+        for (int b0 = 0; b0 < B; b0 += 4) {
+            int cb = B - b0; if (cb > 4) cb = 4;
+            npu_submit_hc_collapse_batch(&m->npu, hc, Hn_all + (size_t)b0 * Q4_CD, cb, inj_all != NULL);
+            npu_finish_hc_collapse_batch(&m->npu, cb, x_in_all + (size_t)b0 * Q4_D,
+                                         inj_all ? (inj_all + (size_t)b0 * Q4_C) : NULL);
+        }
         return;
     }
     if (B >= 16 && npu_q4_gemm_large_supported(m, &hc->down) && npu_q4_gemm_large_supported(m, &hc->up)) {
 #ifdef Q4_EXPERIMENTAL_HMX
         if (m->npu.hmx_mode == Q4_HMX_FP16 && B <= Q4_HMX_FP16_MAX_B && (!inj_all || hc->inject.w_va)) {
             int n_npu = q4_pf_hc_npu_count(B);
+            if (hc->down.tile32_va && B == Q4_PREFILL_DENSE_B && n_npu < 112) n_npu = 112;
             int n_cpu = B - n_npu;
             if (hn_in_io_f16) npu_submit_hmx_fp16_hc_ready(&m->npu, hc, n_npu, inj_all != NULL);
             else              npu_submit_hmx_fp16_hc(&m->npu, &m->pool, hc, Hn_all, n_npu, inj_all != NULL);
@@ -2546,6 +2687,7 @@ static void hc_collapse_batch_cpu(q4_model_t *m, const hc_weights_t *hc, const f
         hn_in_io_f16 = 1;
         hn_f16 = (uint16_t *)m->npu.io_buf;
         n_npu_f16 = q4_pf_hc_npu_count(B);
+        if (hc->down.tile32_va && B == Q4_PREFILL_DENSE_B && n_npu_f16 < 112) n_npu_f16 = 112;
     }
 #endif
     if (B >= 16) {
@@ -2566,15 +2708,21 @@ static void hc_collapse_batch_ex(q4_model_t *m, const hc_weights_t *hc, const fl
         return;
     }
 #ifdef Q4_HAS_HEXAGON_NPU
-    if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 4 &&
+    if (m->npu.enabled && m->npu.dense_npu &&
+        ((B >= 2 && B <= 4) || (B >= 2 && B <= 15 && hc->down.tile32_va && hc->up.tile32_va)) &&
         hc->down.w_va && hc->down.bits == 4 && hc->up.w_va && hc->up.bits == 4 &&
         (!inj_all || hc->inject.w_va)) {
-        /* F1a: Single-read Hexagon Q4_OP_HC_COLLAPSE_BATCH (reads 178 MB 1x instead of 2x!) */
+        /* F1a / Tile32 DMA: Single-read Hexagon fused HC collapse */
         for (int b = 0; b < B; b++) {
             rmsnorm_0centered(H_all + (size_t)b * Q4_CD, hc->hc_norm, Q4_CD, Q4_D, Hn_all + (size_t)b * Q4_CD);
         }
-        npu_submit_hc_collapse_batch_ex(&m->npu, hc, Hn_all, B, inj_all != NULL, sh_exp_va);
-        npu_finish_hc_collapse_batch(&m->npu, B, x_in_all, inj_all);
+        for (int b0 = 0; b0 < B; b0 += 4) {
+            int cb = B - b0; if (cb > 4) cb = 4;
+            uint32_t sh_va = (b0 + cb >= B) ? sh_exp_va : 0u;
+            npu_submit_hc_collapse_batch_ex(&m->npu, hc, Hn_all + (size_t)b0 * Q4_CD, cb, inj_all != NULL, sh_va);
+            npu_finish_hc_collapse_batch(&m->npu, cb, x_in_all + (size_t)b0 * Q4_D,
+                                         inj_all ? (inj_all + (size_t)b0 * Q4_C) : NULL);
+        }
         return;
     }
 #else
@@ -3847,7 +3995,22 @@ static void run_linear_attn_batch_ex(q4_model_t *m, int l, const float *x_all, i
     int la_dsp_conv = 0;
 #endif
 #ifdef Q4_HAS_HEXAGON_NPU
-    if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 4 && lw->la_qkv.w_va && lw->la_qkv.bits == 4) {
+    if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 15 && lw->la_qkv.tile32_va && lw->la_z.tile32_va) {
+        /* Step 2A: Fused 1-call Q4_OP_Q4_TILE32_DMA for la_qkv + la_z (42+ GB/s DSP DMA, zero bus contention!)
+         * while CPU computes tiny la_a + la_b (~0.02 ms) overlapped behind DSP DMA. */
+        const qmat_t *ms2[2] = { &lw->la_qkv, &lw->la_z };
+        for (int b0 = 0; b0 < B; b0 += 8) {
+            int cb = B - b0; if (cb > 8) cb = 8;
+            float *ys2[2] = { qkv_all + (size_t)b0 * Q4_LA_QKV_DIM, z_all + (size_t)b0 * Q4_LA_Z_DIM };
+            npu_submit_q4_tile32_multi(&m->npu, ms2, 2, x_all + (size_t)b0 * Q4_D, cb);
+            if (b0 == 0) {
+                quantize_x_batch(x_all, B, Q4_D, 64, xqs);
+                qmat_gemm_cpu_preq(&m->pool, &lw->la_a, x_all, xqs, B, a_all);
+                qmat_gemm_cpu_preq(&m->pool, &lw->la_b, x_all, xqs, B, b_all);
+            }
+            npu_finish_q4_tile32_multi(&m->npu, ms2, 2, ys2, cb);
+        }
+    } else if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 4 && lw->la_qkv.w_va && lw->la_qkv.bits == 4) {
         static int s_laqkv_pct = -1;
         if (s_laqkv_pct < 0) {
             const char *ev = getenv("Q4_LAQKV_NPU_PCT");
@@ -4027,6 +4190,18 @@ static void run_linear_attn_batch_ex(q4_model_t *m, int l, const float *x_all, i
     double tp1 = now_s();
     m->p_la_proj_s += tp1 - tp0;
 
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (m->npu.enabled && m->npu.dense_npu && !skip_out_proj && B <= 15 && lw->la_out.tile32_va
+#ifdef Q4_EXPERIMENTAL_HMX
+        && !la_dsp_conv
+#endif
+    ) {
+        /* Overlap full 4.5 MiB la_out Tile32 DMA into VTCM behind CPU conv1d + DeltaNet! */
+        npu_preload_vtcm(&m->npu, lw->la_out.tile32_va,
+                         (uint32_t)q4_tile32_mat_bytes(Q4_D, Q4_LA_Z_DIM));
+    }
+#endif
+
     /* F2a-4: O(1) swap S_prev <-> la_S[l] when sn != NULL (Lazy-Replay!) + fused 8-core conv1d + L2norm + DeltaNet! */
     const q4_state_f16_t *S_in = m->state.la_S[l];
     q4_state_f16_t *S_out = m->state.la_S[l];
@@ -4192,7 +4367,15 @@ static void run_linear_attn_batch_ex(q4_model_t *m, int l, const float *x_all, i
         memcpy(out_all, m->npu.io_buf + 1048576u, (size_t)B * Q4_D * sizeof(float));
     } else
 #endif
-    if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 4 && lw->la_out.w_va && lw->la_out.bits == 4) {
+    if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 15 && lw->la_out.tile32_va) {
+        const qmat_t *ms1[1] = { &lw->la_out };
+        for (int b0 = 0; b0 < B; b0 += 8) {
+            int cb = B - b0; if (cb > 8) cb = 8;
+            float *ys1[1] = { out_all + (size_t)b0 * Q4_D };
+            npu_submit_q4_tile32_multi(&m->npu, ms1, 1, y_norm_all + (size_t)b0 * Q4_LA_Z_DIM, cb);
+            npu_finish_q4_tile32_multi(&m->npu, ms1, 1, ys1, cb);
+        }
+    } else if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 4 && lw->la_out.w_va && lw->la_out.bits == 4) {
         if (m->npu_gemm_out) {
             static int s_out_pct = -1;
             if (s_out_pct < 0) {
@@ -4394,7 +4577,15 @@ static void run_linear_attn_batch_loop_p1(q4_model_t *m, int l, const float *x_a
 
     double tp0 = now_s();
 #ifdef Q4_HAS_HEXAGON_NPU
-    if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->la_qkv.w_va && lw->la_qkv.bits == 4) {
+    if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->la_qkv.tile32_va && lw->la_z.tile32_va) {
+        const qmat_t *ms2[2] = { &lw->la_qkv, &lw->la_z };
+        float *ys2[2] = { qkv_all, z_all };
+        npu_submit_q4_tile32_multi(&m->npu, ms2, 2, x_all, B_act);
+        quantize_x_batch(x_all, B_act, Q4_D, 64, xqs);
+        qmat_gemm_cpu_preq(&m->pool, &lw->la_a, x_all, xqs, B_act, a_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->la_b, x_all, xqs, B_act, b_all);
+        npu_finish_q4_tile32_multi(&m->npu, ms2, 2, ys2, B_act);
+    } else if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->la_qkv.w_va && lw->la_qkv.bits == 4) {
         npu_submit_q4_gemm1(&m->npu, &lw->la_qkv, x_all, B_act);
         quantize_x_batch(x_all, B_act, Q4_D, 64, xqs);
         qmat_gemm_cpu_preq(&m->pool, &lw->la_z, x_all, xqs, B_act, z_all);
@@ -4412,6 +4603,13 @@ static void run_linear_attn_batch_loop_p1(q4_model_t *m, int l, const float *x_a
     }
     double tp1 = now_s();
     m->p_la_proj_s += tp1 - tp0;
+
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (m->npu.enabled && m->npu.dense_npu && lw->la_out.tile32_va) {
+        npu_preload_vtcm(&m->npu, lw->la_out.tile32_va,
+                         (uint32_t)q4_tile32_mat_bytes(Q4_D, Q4_LA_Z_DIM));
+    }
+#endif
 
     const uint16_t *cw = lw->la_conv;
     const float q_scale = 1.0f / sqrtf((float)Q4_LA_DK);
@@ -4456,7 +4654,12 @@ static void run_linear_attn_batch_loop_p1(q4_model_t *m, int l, const float *x_a
     m->p_la_state_s += tp2 - tp1;
 
 #ifdef Q4_HAS_HEXAGON_NPU
-    if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->la_out.w_va && lw->la_out.bits == 4) {
+    if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->la_out.tile32_va) {
+        const qmat_t *ms1[1] = { &lw->la_out };
+        float *ys1[1] = { out_all };
+        npu_submit_q4_tile32_multi(&m->npu, ms1, 1, y_norm_all, B_act);
+        npu_finish_q4_tile32_multi(&m->npu, ms1, 1, ys1, B_act);
+    } else if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->la_out.w_va && lw->la_out.bits == 4) {
         if (m->npu_gemm_out) {
             npu_submit_q4_gemm1(&m->npu, &lw->la_out, y_norm_all, B_act);
             npu_finish_q4_gemm1(&m->npu, Q4_D, B_act, out_all);
@@ -5812,7 +6015,21 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
 
     double tf0 = now_s();
 #ifdef Q4_HAS_HEXAGON_NPU
-    if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 4 && lw->fa_q.w_va && lw->fa_q.bits == 4) {
+    if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 15 && lw->fa_q.tile32_va) {
+        const qmat_t *ms1[1] = { &lw->fa_q };
+        for (int b0 = 0; b0 < B; b0 += 8) {
+            int cb = B - b0; if (cb > 8) cb = 8;
+            float *ys1[1] = { qg_all + (size_t)b0 * Q4_FA_HQ * Q4_FA_HD * 2 };
+            npu_submit_q4_tile32_multi(&m->npu, ms1, 1, x_all + (size_t)b0 * Q4_D, cb);
+            if (b0 == 0) {
+                quantize_x_batch(x_all, B, Q4_D, 64, xqs);
+                qmat_gemm_cpu_preq(&m->pool, &lw->fa_k, x_all, xqs, B, k_all);
+                qmat_gemm_cpu_preq(&m->pool, &lw->fa_v, x_all, xqs, B, v_all);
+                if (has_qsa) qmat_gemm_cpu_preq(&m->pool, &lw->qsa_qk, x_all, xqs, B, qsa_qk_all);
+            }
+            npu_finish_q4_tile32_multi(&m->npu, ms1, 1, ys1, cb);
+        }
+    } else if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 4 && lw->fa_q.w_va && lw->fa_q.bits == 4) {
         static int s_faq_pct = -1;
         if (s_faq_pct < 0) {
             const char *ev = getenv("Q4_FAQ_NPU_PCT");
@@ -5847,7 +6064,7 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
             const int qsa_on_npu = (fa_dense_ok && has_qsa && lw->qsa_qk.w_va != 0u && lw->qsa_qk.bits == 8 && lw->qsa_qk.group_size == 64);
             if (use_hmx_fa && pfs && qsa_on_npu) {
                 /* Split the query projection and prepare Q while the DSP projects K, V and the QSA index. */
-                int n_npu = (B == 128) ? 96 : B;
+                int n_npu = (B == 128) ? (lw->fa_q.tile32_va ? 104 : 96) : B;
                 int n_cpu = B - n_npu;
                 const qmat_t *mq[1] = { &lw->fa_q };
                 npu_submit_hmx_fp16_gemm_multi(&m->npu, &m->pool, mq, 1, 4, 64, 1, x_all, n_npu);
@@ -6032,6 +6249,18 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
     double tf1 = now_s();
     m->p_fa_proj_s += tf1 - tf0;
     if (!ds && !pfs) free(xqs);
+
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (m->npu.enabled && m->npu.dense_npu && !skip_out_proj && B <= 15 && lw->fa_o.tile32_va
+#ifdef Q4_EXPERIMENTAL_HMX
+        && !use_hmx_fa && !use_hmx_qsa
+#endif
+    ) {
+        /* Overlap full 4.5 MiB fa_o Tile32 DMA into VTCM behind CPU RoPE + KV write + FA! */
+        npu_preload_vtcm(&m->npu, lw->fa_o.tile32_va,
+                         (uint32_t)q4_tile32_mat_bytes(Q4_D, Q4_FA_HQ * Q4_FA_HD));
+    }
+#endif
 
     float *q_all    = ds ? ds->q    : (pfs ? pfs->q    : (float *)malloc((size_t)B * Q4_FA_HQ * Q4_FA_HD * sizeof(float)));
     float *gate_all = ds ? ds->gate : (pfs ? pfs->gate : (float *)malloc((size_t)B * Q4_FA_HQ * Q4_FA_HD * sizeof(float)));
@@ -6251,7 +6480,15 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
         memcpy(out_all, m->npu.io_buf + 1048576u, (size_t)B * Q4_D * sizeof(float));
     } else
 #endif
-    if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 4 && lw->fa_o.w_va && lw->fa_o.bits == 4) {
+    if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 15 && lw->fa_o.tile32_va) {
+        const qmat_t *ms1[1] = { &lw->fa_o };
+        for (int b0 = 0; b0 < B; b0 += 8) {
+            int cb = B - b0; if (cb > 8) cb = 8;
+            float *ys1[1] = { out_all + (size_t)b0 * Q4_D };
+            npu_submit_q4_tile32_multi(&m->npu, ms1, 1, o_in_all + (size_t)b0 * Q4_FA_HQ * Q4_FA_HD, cb);
+            npu_finish_q4_tile32_multi(&m->npu, ms1, 1, ys1, cb);
+        }
+    } else if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 4 && lw->fa_o.w_va && lw->fa_o.bits == 4) {
         if (m->npu_gemm_out) {
             static int s_fao_pct = -1;
             if (s_fao_pct < 0) {
@@ -6319,7 +6556,16 @@ static void run_full_attn_batch_loop_p1(q4_model_t *m, int l, const float *x_all
 
     double tf0 = now_s();
 #ifdef Q4_HAS_HEXAGON_NPU
-    if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->fa_q.w_va && lw->fa_q.bits == 4) {
+    if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->fa_q.tile32_va) {
+        const qmat_t *ms1[1] = { &lw->fa_q };
+        float *ys1[1] = { qg_all };
+        npu_submit_q4_tile32_multi(&m->npu, ms1, 1, x_all, B_act);
+        quantize_x_batch(x_all, B_act, Q4_D, 64, xqs);
+        qmat_gemm_cpu_preq(&m->pool, &lw->fa_k, x_all, xqs, B_act, k_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->fa_v, x_all, xqs, B_act, v_all);
+        if (has_qsa) qmat_gemm_cpu_preq(&m->pool, &lw->qsa_qk, x_all, xqs, B_act, qsa_qk_all);
+        npu_finish_q4_tile32_multi(&m->npu, ms1, 1, ys1, B_act);
+    } else if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->fa_q.w_va && lw->fa_q.bits == 4) {
         npu_submit_q4_gemm1(&m->npu, &lw->fa_q, x_all, B_act);
         quantize_x_batch(x_all, B_act, Q4_D, 64, xqs);
         qmat_gemm_cpu_preq(&m->pool, &lw->fa_k, x_all, xqs, B_act, k_all);
@@ -6337,6 +6583,13 @@ static void run_full_attn_batch_loop_p1(q4_model_t *m, int l, const float *x_all
     }
     double tf1 = now_s();
     m->p_fa_proj_s += tf1 - tf0;
+
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (m->npu.enabled && m->npu.dense_npu && lw->fa_o.tile32_va) {
+        npu_preload_vtcm(&m->npu, lw->fa_o.tile32_va,
+                         (uint32_t)q4_tile32_mat_bytes(Q4_D, Q4_FA_HQ * Q4_FA_HD));
+    }
+#endif
 
     float *q_all    = ds->q;
     float *gate_all = ds->gate;
@@ -6396,7 +6649,12 @@ static void run_full_attn_batch_loop_p1(q4_model_t *m, int l, const float *x_all
     m->p_fa_attn_s += tf2 - tf1;
 
 #ifdef Q4_HAS_HEXAGON_NPU
-    if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->fa_o.w_va && lw->fa_o.bits == 4) {
+    if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->fa_o.tile32_va) {
+        const qmat_t *ms1[1] = { &lw->fa_o };
+        float *ys1[1] = { out_all };
+        npu_submit_q4_tile32_multi(&m->npu, ms1, 1, o_in_all, B_act);
+        npu_finish_q4_tile32_multi(&m->npu, ms1, 1, ys1, B_act);
+    } else if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->fa_o.w_va && lw->fa_o.bits == 4) {
         if (m->npu_gemm_out) {
             npu_submit_q4_gemm1(&m->npu, &lw->fa_o, o_in_all, B_act);
             npu_finish_q4_gemm1(&m->npu, Q4_D, B_act, out_all);
@@ -10457,6 +10715,7 @@ static void q4_prefill_chunked_vis_multi_ex(q4_model_t *m, const int32_t *ids, i
                         attn_hn_io_f16 = 1;
                         attn_hn_f16 = (uint16_t *)m->npu.io_buf;
                         attn_n_npu_f16 = q4_pf_hc_npu_count(B);
+                        if (m->layers[l].attn_hc.down.tile32_va && B == Q4_PREFILL_DENSE_B && attn_n_npu_f16 < 112) attn_n_npu_f16 = 112;
                     }
 #endif
                     inject_res_rmsnorm_ctx_t irc0 = {
@@ -10499,6 +10758,7 @@ static void q4_prefill_chunked_vis_multi_ex(q4_model_t *m, const int32_t *ids, i
                     mlp_hn_io_f16 = 1;
                     mlp_hn_f16 = (uint16_t *)m->npu.io_buf;
                     mlp_n_npu_f16 = q4_pf_hc_npu_count(B);
+                    if (m->layers[l].mlp_hc.down.tile32_va && B == Q4_PREFILL_DENSE_B && mlp_n_npu_f16 < 112) mlp_n_npu_f16 = 112;
                 }
 #endif
                 inject_res_rmsnorm_ctx_t irc = {

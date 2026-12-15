@@ -38,6 +38,8 @@ enum q4_npu_op {
     Q4_OP_MOE_MACRO_LIST    = 23, /* Up to four indexed Direct FP16 macro-MoE slices */
     Q4_OP_Q4_GEMV_DMA      = 24, /* Single-column Q4 g64 projection with double-buffered VTCM weights */
     Q4_OP_Q4_TILE32_DMA    = 25, /* 32-row lane-parallel Q4 g64 GEMV/GEMM (B=1..8+) with double-buffered VTCM DMA */
+    Q4_OP_HC_TILE32_DMA    = 26, /* Fused mHC (B=1..4) using 32-row lane-parallel VTCM DMA down/up + inject + collapse */
+    Q4_OP_PRELOAD_VTCM     = 27, /* Async non-blocking DMA preload of a contiguous tile32 matrix into VTCM scratch */
     Q4_OP_STOP              = 99
 };
 
@@ -257,6 +259,13 @@ typedef struct {
     uint32_t mask_off;   /* [ceil(kv_len/64)][B] uint16_t, one bit per 4 keys */
 } q4_cmd_hmx_fa_t;
 
+typedef struct {
+    uint32_t op;         /* Q4_OP_PRELOAD_VTCM */
+    uint32_t seq;
+    uint32_t src_va;     /* DSP VA of contiguous tile32 matrix */
+    uint32_t bytes;      /* byte length (<= vtcm_dma_scratch size, e.g. 4.5 MiB la_out/fa_o) */
+} q4_cmd_preload_t;
+
 typedef union {
     struct { uint32_t op; uint32_t seq; } hdr;
     q4_cmd_gemv_t      gemv;
@@ -269,6 +278,7 @@ typedef union {
     q4_cmd_dma_probe_t dma_probe;
     q4_cmd_hmx_dn_t    dn;
     q4_cmd_hmx_fa_t    fa;
+    q4_cmd_preload_t   preload;
     uint8_t            raw[128];
 } q4_npu_cmd_t;
 _Static_assert(sizeof(q4_npu_cmd_t) == 128, "FastRPC command packet size");

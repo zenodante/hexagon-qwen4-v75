@@ -615,6 +615,115 @@ int main(int argc, char **argv) {
                 check_rel(lbl, ref, (float *)(io_buf + Q4_NPU_IO_Y_OFF), (int)(B * M), 1.5f);
             }
         }
+
+        /* 1c. Q4_OP_PRELOAD_VTCM + Q4_OP_Q4_TILE32_DMA (B=1, B=3) */
+        const uint32_t pbs[2] = { 1u, 3u };
+        for (int bi = 0; bi < 2; bi++) {
+            uint32_t B = pbs[bi];
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.preload.op     = Q4_OP_PRELOAD_VTCM;
+            cmd.preload.src_va = wva + (uint32_t)off_t32;
+            cmd.preload.bytes  = (uint32_t)t32_sz;
+            q4_npu_resp_t rp = dq_call(q, &cmd, io_fd, 0, 0);
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.gemv.op = Q4_OP_Q4_TILE32_DMA;
+            cmd.gemv.in_dim = K; cmd.gemv.group_size = 64; cmd.gemv.n_mats = 1; cmd.gemv.batch = B;
+            cmd.gemv.x_off = Q4_NPU_IO_X_OFF;
+            cmd.gemv.mats[0] = (q4_mat_desc_t){ wva + (uint32_t)off_t32, 0, 0, M, Q4_NPU_IO_Y_OFF };
+            q4_npu_resp_t r = dq_call(q, &cmd, io_fd, Q4_NPU_IO_X_OFF, B * K * 4u);
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "Q4_OP_PRELOAD_VTCM+T32 (B=%u)", B);
+            if (rp.status != 0 || r.status != 0 || r.reserved != 2u) {
+                printf("  [FAIL] %s pre_st=%d st=%d reserved=%u (expected 2)\n", lbl, rp.status, r.status, r.reserved);
+                g_failures++;
+            } else {
+                printf("    %s: preload=%u us gemm=%u us\n", lbl, rp.dsp_us, r.dsp_us);
+                check_rel(lbl, ref, (float *)(io_buf + Q4_NPU_IO_Y_OFF), (int)(B * M), 1.5f);
+            }
+        }
+
+        /* 1d. Q4_OP_HC_TILE32_DMA (B=1, B=3) vs FP32 reference */
+        {
+            const uint32_t dw_off = 32u * 1024u * 1024u;
+            const uint32_t ds_off = dw_off + 256u * 4096u;
+            const uint32_t db_off = ds_off + 256u * 128u * 2u;
+            const uint32_t uw_off = (db_off + 256u * 128u * 2u + 127u) & ~127u;
+            const uint32_t us_off = uw_off + 8192u * 128u;
+            const uint32_t ub_off = us_off + 8192u * 4u * 2u;
+            const uint32_t iw_off = (ub_off + 8192u * 4u * 2u + 127u) & ~127u;
+            const uint32_t is_off = iw_off + 4u * 8192u;
+            const uint32_t ib_off = is_off + 4u * 128u * 2u;
+            const uint32_t dt_off = 48u * 1024u * 1024u;
+            const uint32_t ut_off = dt_off + (uint32_t)q4_tile32_mat_bytes(256u, 8192u);
+            uint16_t *ds_p = (uint16_t *)(wbuf + ds_off), *db_p = (uint16_t *)(wbuf + db_off);
+            uint16_t *us_p = (uint16_t *)(wbuf + us_off), *ub_p = (uint16_t *)(wbuf + ub_off);
+            uint16_t *is_p = (uint16_t *)(wbuf + is_off), *ib_p = (uint16_t *)(wbuf + ib_off);
+            for (uint32_t i = 0; i < 256u * 128u; i++) {
+                ds_p[i] = f32_to_bf16(0.0012f * (float)(1 + (int)(i % 17u)));
+                db_p[i] = f32_to_bf16(-0.002f * (float)((int)(i % 19u) - 9));
+            }
+            for (uint32_t i = 0; i < 8192u * 4u; i++) {
+                us_p[i] = f32_to_bf16(0.0025f * (float)(1 + (int)(i % 13u)));
+                ub_p[i] = f32_to_bf16(-0.004f * (float)((int)(i % 23u) - 11));
+            }
+            for (uint32_t i = 0; i < 4u * 128u; i++) {
+                is_p[i] = f32_to_bf16(0.00015f * (float)(1 + (int)(i % 11u)));
+                ib_p[i] = f32_to_bf16(-0.015f * (float)(1 + (int)(i % 5u)));
+            }
+            q4_tile32_pack_matrix(wbuf + dw_off, ds_p, db_p, 256u, 8192u, wbuf + dt_off);
+            q4_tile32_pack_matrix(wbuf + uw_off, us_p, ub_p, 8192u, 256u, wbuf + ut_off);
+            struct q4_dq_buffer flhc = { (uint32_t)wfd, (uint32_t)(wsz - dw_off), dw_off,
+                                         Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+            memset(&cmd, 0, sizeof(cmd)); cmd.hdr.op = Q4_OP_NOP;
+            dq_call_bufs(q, &cmd, &flhc, 1);
+
+            float *hc_ref = (float *)malloc(3u * 2048u * sizeof(float));
+            float hc_inj_ref[3 * 4];
+            float *hn_in = (float *)malloc(3u * 8192u * sizeof(float));
+            for (int b = 0; b < 3; b++) {
+                for (int k = 0; k < 8192; k++) hn_in[b * 8192 + k] = 0.35f * sinf(0.009f * (float)(b * 1009 + k));
+                float z_tmp[256], mv_tmp[8192], ri[4];
+                cpu_q4(wbuf + dw_off, ds_p, db_p, 256, 8192, hn_in + b * 8192, z_tmp);
+                for (int i = 0; i < 256; i++) z_tmp[i] = silu_f(0.25f * z_tmp[i]);
+                cpu_q4(wbuf + uw_off, us_p, ub_p, 8192, 256, z_tmp, mv_tmp);
+                for (int d = 0; d < 2048; d++) {
+                    float acc = 0.0f;
+                    for (int s = 0; s < 4; s++) acc += sigmoid_f(mv_tmp[s * 2048 + d]) * hn_in[b * 8192 + s * 2048 + d];
+                    hc_ref[b * 2048 + d] = 0.25f * acc;
+                }
+                cpu_q8(wbuf + iw_off, is_p, ib_p, 4, 8192, 64, hn_in + b * 8192, ri);
+                for (int s = 0; s < 4; s++) hc_inj_ref[b * 4 + s] = 2.0f * sigmoid_f(0.25f * ri[s]);
+            }
+            for (int bi = 0; bi < 2; bi++) {
+                uint32_t B = pbs[bi];
+                memcpy(io_buf + Q4_NPU_IO_X_OFF, hn_in, (size_t)B * 8192u * sizeof(float));
+                memset(&cmd, 0, sizeof(cmd));
+                cmd.hc.op        = Q4_OP_HC_TILE32_DMA;
+                cmd.hc.batch     = B;
+                cmd.hc.down_w_va = wva + dt_off;
+                cmd.hc.up_w_va   = wva + ut_off;
+                cmd.hc.inj_w_va  = wva + iw_off; cmd.hc.inj_s_va = wva + is_off; cmd.hc.inj_b_va = wva + ib_off;
+                cmd.hc.x_off     = Q4_NPU_IO_X_OFF;
+                cmd.hc.y_off     = Q4_NPU_IO_Y_OFF;
+                q4_npu_resp_t r = dq_call(q, &cmd, io_fd, Q4_NPU_IO_X_OFF, B * 8192u * 4u);
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "Q4_OP_HC_TILE32_DMA x_in (B=%u)", B);
+                if (r.status != 0) {
+                    printf("  [FAIL] %s status=%d\n", lbl, r.status);
+                    g_failures++;
+                } else {
+                    printf("    Q4_OP_HC_TILE32_DMA (B=%u): dsp=%u us\n", B, r.dsp_us);
+                    check_rel(lbl, hc_ref, (float *)(io_buf + Q4_NPU_IO_Y_OFF), (int)(B * 2048u), 1.5f);
+                    snprintf(lbl, sizeof(lbl), "Q4_OP_HC_TILE32_DMA inj  (B=%u)", B);
+                    check_rel(lbl, hc_inj_ref, (float *)(io_buf + Q4_NPU_IO_Y_OFF + B * 2048u * 4u), (int)(B * 4u), 1.0f);
+                }
+            }
+            free(hc_ref); free(hn_in);
+            /* Restore x_all for subsequent tests */
+            for (int b = 0; b < 16; b++)
+                for (int i = 0; i < 8192 && (b * 2048 + i) < 65536; i++)
+                    x_all[b * 2048 + i] = sinf((float)(b * 131 + i) * 0.11f) * 0.5f;
+        }
     }
 
     /* 2. MOE_Q4_BATCH (B=3, 12 unique experts -> tests y_acc[4][512] fix!) */
@@ -875,6 +984,34 @@ int main(int argc, char **argv) {
                 for (int si = 0; si < 8; si++) memcpy(got_sample + (size_t)si * M, y_got + (size_t)sample_b[si] * M, M * 4u);
                 check_rel(use_dma ? "HMX-FP16 Q4 B=128 DMA" : "HMX-FP16 Q4 B=128 l2f", ref_y, got_sample, 8 * (int)M, 1.0f);
             }
+            /* 1c. HMX-FP16 Q4 B=128 Tile32 (s_va=0, b_va=0) exactness vs row-major HMX (l2f & DMA) */
+            {
+                float *rm_hmx = (float *)malloc(8u * M * sizeof(float));
+                memcpy(rm_hmx, got_sample, 8u * M * sizeof(float));
+                const uint32_t t32_off = 48u * 1024u * 1024u;
+                const uint32_t t32_sz  = (uint32_t)q4_tile32_mat_bytes(M, K);
+                q4_tile32_pack_matrix(wbuf, sp2, bp2, M, K, wbuf + t32_off);
+                struct q4_dq_buffer flt = { (uint32_t)wfd, t32_sz, t32_off,
+                                            Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+                memset(&cmd, 0, sizeof(cmd)); cmd.hdr.op = Q4_OP_NOP;
+                dq_call_bufs(q, &cmd, &flt, 1);
+                for (int use_dma = 0; use_dma <= 1; use_dma++) {
+                    memset(&cmd, 0, sizeof(cmd));
+                    cmd.gemv.op = Q4_OP_HMX_FP16_GEMM; cmd.gemv.in_dim = K;
+                    cmd.gemv.group_size = Q4_HMX_GS_PACK(64, 4, Q4_HMX_F_X_FP16 | (use_dma ? Q4_HMX_F_USE_DMA : 0));
+                    cmd.gemv.n_mats = 1; cmd.gemv.batch = 128; cmd.gemv.x_off = 0;
+                    cmd.gemv.mats[0] = (q4_mat_desc_t){ wva + t32_off, 0u, 0u, M, y128_off };
+                    resp = dq_call(q, &cmd, io_fd, 0, y128_off);
+                    printf("  [FP16-HMX Q4 Tile32 B=128 %s] status=%d dsp_us=%u hmx_us=%u\n",
+                           use_dma ? "DMA" : "l2f", resp.status, resp.dsp_us, resp.reserved);
+                    if (resp.status != 0) g_failures++;
+                    y_got = (const float *)(io_buf + y128_off);
+                    for (int si = 0; si < 8; si++) memcpy(got_sample + (size_t)si * M, y_got + (size_t)sample_b[si] * M, M * 4u);
+                    check_rel(use_dma ? "HMX-FP16 Q4 Tile32 vs RM (DMA)" : "HMX-FP16 Q4 Tile32 vs RM (l2f)",
+                              rm_hmx, got_sample, 8 * (int)M, 0.001f);
+                }
+                free(rm_hmx);
+            }
 
             /* 2. Q4 g64 multi-chunk K=4096 -> M=2048 B=128 (la_out / fa_o!) */
             {
@@ -1036,6 +1173,35 @@ int main(int argc, char **argv) {
                 float got_inj[8 * 4];
                 for (int si = 0; si < 8; si++) memcpy(got_inj + si * 4, inj_got + sample_b[si] * 4, 16u);
                 check_rel("HMX-FP16 HC inj  B=128", ref_inj, got_inj, 8 * 4, 0.5f);
+
+                /* 5b. HMX-FP16 Fused HC Tile32 (s_va=0, b_va=0) exactness vs row-major HMX HC */
+                float *rm_hc = (float *)malloc(8u * 2048u * sizeof(float));
+                memcpy(rm_hc, got_sample, 8u * 2048u * sizeof(float));
+                const uint32_t dt_off = 48u * 1024u * 1024u;
+                const uint32_t ut_off = dt_off + (uint32_t)q4_tile32_mat_bytes(256u, 8192u);
+                const uint32_t tt_sz  = (uint32_t)(q4_tile32_mat_bytes(256u, 8192u) + q4_tile32_mat_bytes(8192u, 256u));
+                q4_tile32_pack_matrix(wbuf + dw_off, ds, db, 256u, 8192u, wbuf + dt_off);
+                q4_tile32_pack_matrix(wbuf + uw_off, us, ub, 8192u, 256u, wbuf + ut_off);
+                struct q4_dq_buffer flt = { (uint32_t)wfd, tt_sz, dt_off,
+                                            Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+                memset(&cmd, 0, sizeof(cmd)); cmd.hdr.op = Q4_OP_NOP;
+                dq_call_bufs(q, &cmd, &flt, 1);
+                memset(&cmd, 0, sizeof(cmd));
+                cmd.hc.op        = Q4_OP_HMX_FP16_HC;
+                cmd.hc.batch     = 128;
+                cmd.hc.down_w_va = wva + dt_off;
+                cmd.hc.up_w_va   = wva + ut_off;
+                cmd.hc.inj_w_va  = wva + iw_off; cmd.hc.inj_s_va = wva + is_off; cmd.hc.inj_b_va = wva + ib_off;
+                cmd.hc.x_off     = 0u; cmd.hc.y_off = y_off;
+                cmd.hc.sh_exp_va = Q4_HMX_F_X_FP16 | 0x80u;
+                resp = dq_call(q, &cmd, io_fd, 0, x_bytes);
+                printf("  [FP16-HMX Fused HC Tile32 B=128] status=%d dsp_us=%u hmx_us=%u\n",
+                       resp.status, resp.dsp_us, resp.reserved);
+                if (resp.status != 0) g_failures++;
+                y_got = (const float *)(io_buf + y_off);
+                for (int si = 0; si < 8; si++) memcpy(got_sample + (size_t)si * 2048u, y_got + (size_t)sample_b[si] * 2048u, 2048u * 4u);
+                check_rel("HMX-FP16 HC Tile32 vs RM B=128", rm_hc, got_sample, 8 * 2048, 0.001f);
+                free(rm_hc);
             }
 
             /* (f) Q4_OP_HMX_FP16_MOE B=128 (indirect x_idx into 256-row FP16 table) */
