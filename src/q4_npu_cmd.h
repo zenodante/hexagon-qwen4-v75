@@ -37,6 +37,7 @@ enum q4_npu_op {
     Q4_OP_HMX_FA            = 22, /* Direct FP16 HMX Causal FlashAttention (B=1..128, HQ=16, HKV=2, HD=256) */
     Q4_OP_MOE_MACRO_LIST    = 23, /* Up to four indexed Direct FP16 macro-MoE slices */
     Q4_OP_Q4_GEMV_DMA      = 24, /* Single-column Q4 g64 projection with double-buffered VTCM weights */
+    Q4_OP_Q4_TILE32_DMA    = 25, /* 32-row lane-parallel Q4 g64 GEMV/GEMM (B=1..8+) with double-buffered VTCM DMA */
     Q4_OP_STOP              = 99
 };
 

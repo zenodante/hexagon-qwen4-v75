@@ -18,6 +18,7 @@
 #include <string.h>
 #include <time.h>
 #include "q4_npu_cmd.h"
+#include "q4_tile32.h"
 
 #define CDSP_DOMAIN_ID 3
 #define DSPRPC_CONTROL_UNSIGNED_MODULE 2
@@ -240,8 +241,223 @@ static void test_arm_dotprod(void) {
     free(w4); free(w8); free(s); free(b); free(x); free(ref4); free(got4); free(ref8); free(got8);
 }
 
-int main(void) {
-    test_arm_dotprod();
+static int cmp_double(const void *a, const void *b) {
+    double da = *(const double *)a, db = *(const double *)b;
+    return (da < db) ? -1 : (da > db ? 1 : 0);
+}
+
+static int run_la_tile32_ab(const char *fixture_path, dspqueue_t q, uint8_t *io_buf, int io_fd,
+                            remote_handle64 h,
+                            int (*h_invoke)(remote_handle64, uint32_t, remote_arg *),
+                            void *(*rpcmem_alloc)(int, uint32_t, int),
+                            void (*rpcmem_free)(void *),
+                            int (*rpcmem_to_fd)(void *),
+                            int (*fastrpc_mmap)(int, int, void *, int, size_t, int),
+                            int (*fastrpc_munmap)(int, int, void *, size_t),
+                            uint32_t *in, uint32_t *out) {
+    enum {
+        LAYERS = 30, MAPS = 3, LAYERS_PER_MAP = 10,
+        K = 2048, QKV_ROWS = 8192, Z_ROWS = 4096,
+        QKV_BYTES = QKV_ROWS * (K / 2 + K / 16),
+        Z_BYTES   = Z_ROWS   * (K / 2 + K / 16),
+        LAYER_BYTES = QKV_BYTES + Z_BYTES,
+        MAP_BYTES = LAYERS_PER_MAP * LAYER_BYTES,
+        TOTAL_BYTES = LAYERS * LAYER_BYTES,
+        ROUNDS = 10,
+    };
+    const size_t map_alloc = (size_t)MAP_BYTES + 4096u; /* guard zero page for row-major BF16 loader */
+
+    FILE *fp = fopen(fixture_path, "rb");
+    if (!fp) { fprintf(stderr, "Cannot open fixture: %s\n", fixture_path); return 1; }
+
+    uint8_t *rm_bufs[MAPS] = {0}, *t32_bufs[MAPS] = {0};
+    int rm_fds[MAPS] = {-1,-1,-1}, t32_fds[MAPS] = {-1,-1,-1};
+    uint32_t rm_va[MAPS] = {0}, t32_va[MAPS] = {0};
+    remote_arg pa[2] = { {.buf = {in, 32}}, {.buf = {out, 32}} };
+
+    double t_pack0 = now_us();
+    for (int m = 0; m < MAPS; m++) {
+        rm_bufs[m]  = rpcmem_alloc(25, 1, (int)map_alloc);
+        t32_bufs[m] = rpcmem_alloc(25, 1, (int)MAP_BYTES);
+        if (!rm_bufs[m] || !t32_bufs[m]) { fprintf(stderr, "rpcmem_alloc failed map=%d\n", m); return 1; }
+        memset(rm_bufs[m] + MAP_BYTES, 0, 4096u);
+        if (fread(rm_bufs[m], 1, MAP_BYTES, fp) != MAP_BYTES) {
+            fprintf(stderr, "short read on fixture map=%d\n", m);
+            return 1;
+        }
+        /* Pack all 10 layers in this map into 32-row tile32 layout (exact same byte size!) */
+        for (int l = 0; l < LAYERS_PER_MAP; l++) {
+            const uint8_t *src_l = rm_bufs[m] + (size_t)l * LAYER_BYTES;
+            uint8_t       *dst_l = t32_bufs[m] + (size_t)l * LAYER_BYTES;
+            /* QKV: 8192 x 2048 */
+            q4_tile32_pack_matrix(src_l,
+                                  (const uint16_t *)(src_l + (size_t)QKV_ROWS * (K / 2)),
+                                  (const uint16_t *)(src_l + (size_t)QKV_ROWS * (K / 2 + K / 32)),
+                                  QKV_ROWS, K, dst_l);
+            /* Z: 4096 x 2048 */
+            const uint8_t *src_z = src_l + QKV_BYTES;
+            uint8_t       *dst_z = dst_l + QKV_BYTES;
+            q4_tile32_pack_matrix(src_z,
+                                  (const uint16_t *)(src_z + (size_t)Z_ROWS * (K / 2)),
+                                  (const uint16_t *)(src_z + (size_t)Z_ROWS * (K / 2 + K / 32)),
+                                  Z_ROWS, K, dst_z);
+        }
+        rm_fds[m] = rpcmem_to_fd(rm_bufs[m]);
+        t32_fds[m] = rpcmem_to_fd(t32_bufs[m]);
+        if (fastrpc_mmap(CDSP_DOMAIN_ID, rm_fds[m], rm_bufs[m], 0, map_alloc, 3) != 0 ||
+            fastrpc_mmap(CDSP_DOMAIN_ID, t32_fds[m], t32_bufs[m], 0, MAP_BYTES, 3) != 0) {
+            fprintf(stderr, "fastrpc_mmap failed map=%d\n", m);
+            return 1;
+        }
+        in[0] = (uint32_t)rm_fds[m]; in[1] = (uint32_t)map_alloc;
+        if (h_invoke(h, REMOTE_SCALARS_MAKE(3, 1, 1), pa) != 0 || out[0] != 0 || !out[1]) {
+            fprintf(stderr, "HAP_mmap2 rm failed map=%d\n", m); return 1;
+        }
+        rm_va[m] = out[1];
+        in[0] = (uint32_t)t32_fds[m]; in[1] = (uint32_t)MAP_BYTES;
+        if (h_invoke(h, REMOTE_SCALARS_MAKE(3, 1, 1), pa) != 0 || out[0] != 0 || !out[1]) {
+            fprintf(stderr, "HAP_mmap2 t32 failed map=%d\n", m); return 1;
+        }
+        t32_va[m] = out[1];
+        struct q4_dq_buffer fl[2] = {
+            { (uint32_t)rm_fds[m],  (uint32_t)map_alloc, 0, Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} },
+            { (uint32_t)t32_fds[m], (uint32_t)MAP_BYTES, 0, Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} },
+        };
+        q4_npu_cmd_t nop = {0}; nop.hdr.op = Q4_OP_NOP;
+        dq_call_bufs(q, &nop, fl, 2);
+    }
+    fclose(fp);
+    printf("[TILE32 AB] Loaded + packed 405 MiB (30 layers) in %.1f ms\n", (now_us() - t_pack0) / 1000.0);
+
+    float *x_all = (float *)(io_buf + Q4_NPU_IO_X_OFF);
+    for (int b = 0; b < 8; b++)
+        for (int i = 0; i < K; i++)
+            x_all[b * K + i] = sinf((float)(b * 131 + i) * 0.073f) * 0.5f;
+
+    const uint32_t batches[] = { 1, 2, 3, 4, 6, 8 };
+    const int n_batches = (int)(sizeof(batches) / sizeof(batches[0]));
+    float *ref_y = (float *)malloc(8u * (QKV_ROWS + Z_ROWS) * sizeof(float));
+    int rc_all = 0;
+
+    printf("\n=== Real 405 MiB Qwen4 LA (QKV+Z, 30L) Tile32 vs Row-Major A/B ===\n");
+    for (int bi = 0; bi < n_batches; bi++) {
+        uint32_t B = batches[bi];
+        const size_t y_floats = (size_t)B * (QKV_ROWS + Z_ROWS);
+        /* 1. Accuracy check across all 30 layers: tile32-dma vs row-major HVX */
+        double max_rel = 0.0, max_abs = 0.0;
+        for (int l = 0; l < LAYERS; l++) {
+            uint32_t rva = rm_va[l / LAYERS_PER_MAP] + (uint32_t)(l % LAYERS_PER_MAP) * LAYER_BYTES;
+            uint32_t tva = t32_va[l / LAYERS_PER_MAP] + (uint32_t)(l % LAYERS_PER_MAP) * LAYER_BYTES;
+            q4_npu_cmd_t cmd = {0};
+            cmd.gemv.op = (B == 1) ? Q4_OP_Q4_GEMV : (B <= 4 ? Q4_OP_Q4_GEMM : Q4_OP_Q4_GEMM_LARGE);
+            cmd.gemv.in_dim = K; cmd.gemv.group_size = 64; cmd.gemv.n_mats = 2; cmd.gemv.batch = B;
+            cmd.gemv.x_off = Q4_NPU_IO_X_OFF;
+            cmd.gemv.mats[0] = (q4_mat_desc_t){ rva, rva + QKV_ROWS * (K/2), rva + QKV_ROWS * (K/2 + K/32), QKV_ROWS, Q4_NPU_IO_Y_OFF };
+            cmd.gemv.mats[1] = (q4_mat_desc_t){ rva + QKV_BYTES, rva + QKV_BYTES + Z_ROWS * (K/2), rva + QKV_BYTES + Z_ROWS * (K/2 + K/32), Z_ROWS, Q4_NPU_IO_Y_OFF + B * QKV_ROWS * 4u };
+            q4_npu_resp_t r0 = dq_call(q, &cmd, io_fd, Q4_NPU_IO_X_OFF, B * K * 4u);
+            if (r0.status != 0) { fprintf(stderr, "rm check fail B=%u l=%d\n", B, l); rc_all = 1; break; }
+            memcpy(ref_y, io_buf + Q4_NPU_IO_Y_OFF, y_floats * sizeof(float));
+
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.gemv.op = Q4_OP_Q4_TILE32_DMA;
+            cmd.gemv.in_dim = K; cmd.gemv.group_size = 64; cmd.gemv.n_mats = 2; cmd.gemv.batch = B;
+            cmd.gemv.x_off = Q4_NPU_IO_X_OFF;
+            cmd.gemv.mats[0] = (q4_mat_desc_t){ tva, 0, 0, QKV_ROWS, Q4_NPU_IO_Y_OFF };
+            cmd.gemv.mats[1] = (q4_mat_desc_t){ tva + QKV_BYTES, 0, 0, Z_ROWS, Q4_NPU_IO_Y_OFF + B * QKV_ROWS * 4u };
+            q4_npu_resp_t r1 = dq_call(q, &cmd, io_fd, Q4_NPU_IO_X_OFF, B * K * 4u);
+            if (r1.status != 0 || r1.reserved != 1u) {
+                fprintf(stderr, "tile32 check fail B=%u l=%d st=%d res=%u\n", B, l, r1.status, r1.reserved);
+                rc_all = 1; break;
+            }
+            const float *got_y = (const float *)(io_buf + Q4_NPU_IO_Y_OFF);
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < y_floats; i++) {
+                double d = (double)got_y[i] - (double)ref_y[i];
+                if (fabs(d) > max_abs) max_abs = fabs(d);
+                num += d * d;
+                den += (double)ref_y[i] * (double)ref_y[i];
+            }
+            double rel = sqrt(num / (den + 1e-18));
+            if (rel > max_rel) max_rel = rel;
+        }
+        printf("[TILE32 check] B=%u layers=30 max_rel_l2=%.7f max_abs=%.7f (%s)\n",
+               B, max_rel, max_abs, (max_rel < 1e-4) ? "PASS" : "FAIL");
+        if (max_rel >= 1e-4) rc_all = 1;
+
+        /* 2. Interleaved speed benchmark */
+        const char *mnames[4] = { "rowmajor-hvx", "rowmajor-dma", "tile32-l2   ", "tile32-dma  " };
+        const int n_arms = (B == 1) ? 4 : 3;
+        const int arm_ids[4] = { 0, (B == 1) ? 1 : 2, (B == 1) ? 2 : 3, 3 };
+        double wall_ms[4][ROUNDS], dsp_ms[4][ROUNDS];
+
+        for (int rd = -1; rd < ROUNDS; rd++) {
+            for (int pos = 0; pos < n_arms; pos++) {
+                int ai = (rd + 1 + pos) % n_arms;
+                int method = arm_ids[ai];
+                uint64_t dsp_sum = 0;
+                double t0 = now_us();
+                for (int l = 0; l < LAYERS; l++) {
+                    uint32_t rva = rm_va[l / LAYERS_PER_MAP] + (uint32_t)(l % LAYERS_PER_MAP) * LAYER_BYTES;
+                    uint32_t tva = t32_va[l / LAYERS_PER_MAP] + (uint32_t)(l % LAYERS_PER_MAP) * LAYER_BYTES;
+                    q4_npu_cmd_t cmd = {0};
+                    cmd.gemv.in_dim = K; cmd.gemv.n_mats = 2; cmd.gemv.batch = B;
+                    cmd.gemv.x_off = Q4_NPU_IO_X_OFF;
+                    if (method == 0 || method == 1) {
+                        cmd.gemv.op = (method == 1) ? Q4_OP_Q4_GEMV_DMA :
+                                      ((B == 1) ? Q4_OP_Q4_GEMV : (B <= 4 ? Q4_OP_Q4_GEMM : Q4_OP_Q4_GEMM_LARGE));
+                        cmd.gemv.group_size = 64;
+                        cmd.gemv.mats[0] = (q4_mat_desc_t){ rva, rva + QKV_ROWS * (K/2), rva + QKV_ROWS * (K/2 + K/32), QKV_ROWS, Q4_NPU_IO_Y_OFF };
+                        cmd.gemv.mats[1] = (q4_mat_desc_t){ rva + QKV_BYTES, rva + QKV_BYTES + Z_ROWS * (K/2), rva + QKV_BYTES + Z_ROWS * (K/2 + K/32), Z_ROWS, Q4_NPU_IO_Y_OFF + B * QKV_ROWS * 4u };
+                    } else {
+                        cmd.gemv.op = Q4_OP_Q4_TILE32_DMA;
+                        cmd.gemv.group_size = (method == 2) ? (64u | Q4_T32_F_NO_DMA) : 64u;
+                        cmd.gemv.mats[0] = (q4_mat_desc_t){ tva, 0, 0, QKV_ROWS, Q4_NPU_IO_Y_OFF };
+                        cmd.gemv.mats[1] = (q4_mat_desc_t){ tva + QKV_BYTES, 0, 0, Z_ROWS, Q4_NPU_IO_Y_OFF + B * QKV_ROWS * 4u };
+                    }
+                    q4_npu_resp_t resp = dq_call(q, &cmd, io_fd, Q4_NPU_IO_X_OFF, B * K * 4u);
+                    if (resp.status != 0 || ((method == 1 || method >= 2) && resp.reserved != 1u)) {
+                        fprintf(stderr, "bench fail B=%u m=%d l=%d st=%d res=%u\n", B, method, l, resp.status, resp.reserved);
+                        rc_all = 1;
+                    }
+                    dsp_sum += resp.dsp_us;
+                }
+                double w = (now_us() - t0) / 1000.0;
+                if (rd >= 0) {
+                    wall_ms[ai][rd] = w;
+                    dsp_ms[ai][rd]  = (double)dsp_sum / 1000.0;
+                }
+            }
+        }
+        for (int ai = 0; ai < n_arms; ai++) {
+            int method = arm_ids[ai];
+            qsort(wall_ms[ai], ROUNDS, sizeof(double), cmp_double);
+            qsort(dsp_ms[ai],  ROUNDS, sizeof(double), cmp_double);
+            double med_w = 0.5 * (wall_ms[ai][ROUNDS/2 - 1] + wall_ms[ai][ROUNDS/2]);
+            double med_d = 0.5 * (dsp_ms[ai][ROUNDS/2 - 1]  + dsp_ms[ai][ROUNDS/2]);
+            double bw_w = ((double)TOTAL_BYTES / 1e9) / (med_w * 1e-3);
+            double bw_d = ((double)TOTAL_BYTES / 1e9) / (med_d * 1e-3);
+            printf("  B=%u  %s : host=%6.3f ms (%5.2f GB/s)  dsp=%6.3f ms (%5.2f GB/s)\n",
+                   B, mnames[method], med_w, bw_w, med_d, bw_d);
+        }
+        fflush(stdout);
+    }
+
+    free(ref_y);
+    for (int m = 0; m < MAPS; m++) {
+        if (rm_fds[m] >= 0)  fastrpc_munmap(CDSP_DOMAIN_ID, rm_fds[m], rm_bufs[m], map_alloc);
+        if (t32_fds[m] >= 0) fastrpc_munmap(CDSP_DOMAIN_ID, t32_fds[m], t32_bufs[m], MAP_BYTES);
+        if (rm_bufs[m])  rpcmem_free(rm_bufs[m]);
+        if (t32_bufs[m]) rpcmem_free(t32_bufs[m]);
+    }
+    return rc_all;
+}
+
+int main(int argc, char **argv) {
+    const char *la_tile32_fixture = NULL;
+    if (argc >= 3 && strcmp(argv[1], "--la-tile32-ab") == 0) {
+        la_tile32_fixture = argv[2];
+    }
+    if (!la_tile32_fixture) test_arm_dotprod();
 
     printf("\n=== Hexagon v75 (4xHVX-128B) All-Op Hardware Verification ===\n");
     void *lib = dlopen("libcdsprpc.so.1", RTLD_NOW);
@@ -293,6 +509,22 @@ int main(void) {
     printf("  [INIT] threads=%u vtcm=%.1fMB pwr_rc=0x%x dq_rc=0x%x io_va=0x%08x\n",
            out[0], out[1] / (1024.0 * 1024.0), out[2], out[3], out[4]);
     if (out[0] != 4 || out[1] < 8u * 1024u * 1024u || out[2] != 0 || out[3] != 0) g_failures++;
+
+    if (la_tile32_fixture) {
+        int ab_rc = run_la_tile32_ab(la_tile32_fixture, q, io_buf, io_fd, h, h_invoke,
+                                     rpcmem_alloc, rpcmem_free, rpcmem_to_fd,
+                                     fastrpc_mmap, fastrpc_munmap, in, out);
+        if (ab_rc != 0) g_failures++;
+        q4_npu_cmd_t stop = {0}; stop.hdr.op = Q4_OP_STOP;
+        dq_call(q, &stop, io_fd, 0, 0);
+        h_invoke(h, REMOTE_SCALARS_MAKE(4, 0, 0), NULL);
+        dq_close(q);
+        fastrpc_munmap(CDSP_DOMAIN_ID, io_fd, io_buf, Q4_NPU_IO_TOTAL);
+        rpcmem_free(io_buf); rpcmem_free(in); rpcmem_free(out);
+        h_close(h);
+        printf("\n=== SUMMARY: failures=%d ===\n", g_failures);
+        return g_failures ? 1 : 0;
+    }
 
 #ifdef Q4_EXPERIMENTAL_HMX
     if (out[5] != Q4_HMX_CHECK) {
@@ -354,6 +586,36 @@ int main(void) {
     check_rel("Q4_OP_Q4_GEMM_L (B=16)", ref, (float *)(io_buf + Q4_NPU_IO_Y_OFF), 16 * M, 1.5f);
     printf("    Q4_GEMM_LARGE 2048x2048 B=16: wall=%.2f ms dsp=%.2f ms (%.1f GMAC/s)\n",
            dt_ms, resp.dsp_us / 1000.0, (16.0 * M * K / 1e9) / (dt_ms / 1000.0));
+
+    /* 1b. Q4_OP_Q4_TILE32_DMA (B=1,2,3,4,5,6,7,8) exactness vs FP32 reference */
+    {
+        const size_t off_t32 = 48ULL * 1024 * 1024;
+        const size_t t32_sz  = q4_tile32_mat_bytes((uint32_t)M, (uint32_t)K);
+        q4_tile32_pack_matrix(wbuf + off_w, sp, bp, (uint32_t)M, (uint32_t)K, wbuf + off_t32);
+        struct q4_dq_buffer flt = { (uint32_t)wfd, (uint32_t)t32_sz, (uint32_t)off_t32,
+                                    Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+        memset(&cmd, 0, sizeof(cmd)); cmd.hdr.op = Q4_OP_NOP;
+        dq_call_bufs(q, &cmd, &flt, 1);
+
+        const uint32_t bs[] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+        for (int bi = 0; bi < 8; bi++) {
+            uint32_t B = bs[bi];
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.gemv.op = Q4_OP_Q4_TILE32_DMA;
+            cmd.gemv.in_dim = K; cmd.gemv.group_size = 64; cmd.gemv.n_mats = 1; cmd.gemv.batch = B;
+            cmd.gemv.x_off = Q4_NPU_IO_X_OFF;
+            cmd.gemv.mats[0] = (q4_mat_desc_t){ wva + (uint32_t)off_t32, 0, 0, M, Q4_NPU_IO_Y_OFF };
+            q4_npu_resp_t r = dq_call(q, &cmd, io_fd, Q4_NPU_IO_X_OFF, B * K * 4u);
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "Q4_OP_Q4_TILE32_DMA (B=%u)", B);
+            if (r.status != 0 || r.reserved != 1u) {
+                printf("  [FAIL] %s status=%d reserved=%u\n", lbl, r.status, r.reserved);
+                g_failures++;
+            } else {
+                check_rel(lbl, ref, (float *)(io_buf + Q4_NPU_IO_Y_OFF), (int)(B * M), 1.5f);
+            }
+        }
+    }
 
     /* 2. MOE_Q4_BATCH (B=3, 12 unique experts -> tests y_acc[4][512] fix!) */
     const size_t ESTRIDE = 1769472;
