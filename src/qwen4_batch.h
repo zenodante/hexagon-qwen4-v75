@@ -6739,7 +6739,11 @@ static void spec_pure_io_worker(int tid, int nt, void *vctx) {
 }
 
 /* Launch x_proxy speculative UFS prefetch for layer l >= 1 (0 ms shadow during NPU attn_hc!) */
+static void q4_tvq_run_moe_batch(q4_model_t *m, int l, const float *x_all, int B, float *out_all);
+static void q4_tvq_run_moe_macro(q4_model_t *m, int l, const float *x_all, int M, float *out_all);
+
 static void x_proxy_prefetch_start(q4_model_t *m, int l, const float *H_all, int B) {
+    if (m->tvq_exp) return;
     g_spec_io.active = 0;
     int P = g_spec_p;
     if (P <= 0 || l < 1 || B < 1 || B > 4 || !m->experts.key_to_slot) return;
@@ -7071,6 +7075,10 @@ static void sh_exp_down_worker(int tid, int nt, void *vctx) {
 }
 
 static void run_moe_mlp_batch(q4_model_t *m, int l, const float *x_all, int B, float *out_all) {
+    if (m->tvq_exp) {
+        q4_tvq_run_moe_batch(m, l, x_all, B, out_all);
+        return;
+    }
     int spec_active = (g_spec_io.active && g_spec_io.layer == l);
     if (!spec_active) io_pool_wait_copy();
     ensure_batch_scratch();
@@ -9544,6 +9552,14 @@ static void *npu_sh_exp_thread(void *arg) {
 
 static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, float *out_all,
                               uint8_t **local_bufs) {
+    if (m->tvq_exp) {
+        (void)local_bufs;
+#if defined(Q4_HAS_HEXAGON_NPU) && defined(Q4_EXPERIMENTAL_HMX)
+        g_hmx_fa_layer = -1; g_hmx_fa_len = 0;
+#endif
+        q4_tvq_run_moe_macro(m, l, x_all, M, out_all);
+        return;
+    }
 #if defined(Q4_HAS_HEXAGON_NPU) && defined(Q4_EXPERIMENTAL_HMX)
     g_hmx_fa_layer = -1; g_hmx_fa_len = 0; /* MoE reuses ec->miss_buf */
 #endif

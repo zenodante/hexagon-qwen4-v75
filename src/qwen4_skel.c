@@ -455,6 +455,12 @@ enum {
     JOB_QUANT_Q8_L   = 37,
     JOB_Q8_GEMM_L    = 38,
     JOB_DMA_PROBE    = 39,
+    JOB_TVQ_PACK_X   = 40,
+    JOB_TVQ_GEMM     = 41,
+    JOB_TVQ_TOP48    = 42,
+    JOB_TVQ_MOE_GU   = 43,
+    JOB_TVQ_MOE_SILU = 44,
+    JOB_TVQ_MOE_DOWN = 45,
 #ifdef Q4_EXPERIMENTAL_HMX
     JOB_HMX_PACK, JOB_HMX_PIPE,
     JOB_HMX_F16_XSCALE, JOB_HMX_F16_PACKX, JOB_HMX_F16_PIPE,
@@ -5313,6 +5319,8 @@ static void exec_dma_probe(int tid) {
     }
 }
 
+#include "q4_skel_tvq.h"
+
 static void run_job_slice(int tid) {
     switch (g_job_type) {
         case JOB_Q8_G64:      exec_q8_g64(tid);           break;
@@ -5376,6 +5384,12 @@ static void run_job_slice(int tid) {
 #endif
         case JOB_Q8_GEMM_L:    exec_q8_gemm_large(tid);    break;
         case JOB_DMA_PROBE:    exec_dma_probe(tid);        break;
+        case JOB_TVQ_PACK_X:   exec_tvq_pack_x(tid);       break;
+        case JOB_TVQ_GEMM:     exec_tvq_gemm(tid);         break;
+        case JOB_TVQ_TOP48:    exec_tvq_top48(tid);        break;
+        case JOB_TVQ_MOE_GU:   exec_tvq_moe_gu(tid);       break;
+        case JOB_TVQ_MOE_SILU: exec_tvq_moe_silu_rht(tid); break;
+        case JOB_TVQ_MOE_DOWN: exec_tvq_moe_down(tid);     break;
         default: break;
     }
 }
@@ -5987,6 +6001,113 @@ static void dsp_queue_loop(void *arg) {
 #else
             resp.status = -1;
 #endif
+        } else if (cmd.hdr.op == Q4_OP_TVQ_GEMM && g_io_base) {
+            g_cur_tvq = cmd.tvq;
+            int B = (int)g_cur_tvq.batch;
+            if (B < 1) B = 1;
+            if (B > Q4_GEMM_L_MAX_B) B = Q4_GEMM_L_MAX_B;
+            g_cur_tvq.batch = (uint32_t)B;
+            if (g_cur_tvq.n_mats > 4u) g_cur_tvq.n_mats = 4u;
+            int n_kb = (int)(g_cur_tvq.in_dim >> 6);
+            int max_bt = (n_kb > 0) ? (4096 / (2 * n_kb)) : 16;
+            if (max_bt > 16) max_bt = 16;
+            if (max_bt < 1)  max_bt = 1;
+            for (int b0 = 0; b0 < B; b0 += max_bt) {
+                int bc = B - b0;
+                if (bc > max_bt) bc = max_bt;
+                g_tvq_b0 = b0;
+                g_tvq_b_cnt = bc;
+                dispatch_hvx(JOB_TVQ_PACK_X);
+                dispatch_hvx(JOB_TVQ_GEMM);
+            }
+            uint32_t y_start = g_cur_tvq.mats[0].y_off;
+            uint32_t last_m  = g_cur_tvq.n_mats ? (g_cur_tvq.n_mats - 1u) : 0u;
+            uint32_t y_end   = g_cur_tvq.mats[last_m].y_off +
+                               Q4_TVQ_DESC_N(g_cur_tvq.mats[last_m].out_code) * (uint32_t)B * 4u;
+            tx_bufs[0].fd      = g_io_fd;
+            tx_bufs[0].offset  = y_start;
+            tx_bufs[0].size    = (y_end > y_start) ? ((y_end - y_start + 63u) & ~63u) : 64u;
+            tx_bufs[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+            tx_bufs[0].address = 0;
+            n_tx_bufs = 1;
+        } else if (cmd.hdr.op == Q4_OP_TVQ_TOP48 && g_io_base) {
+            g_cur_tvq = cmd.tvq;
+            int B = (int)g_cur_tvq.batch;
+            if (B < 1) B = 1;
+            if (B > 4) B = 4;
+            g_cur_tvq.batch = (uint32_t)B;
+            if (g_cur_tvq.n_mats > 2u) g_cur_tvq.n_mats = 2u;
+            g_tvq_b0 = 0;
+            g_tvq_b_cnt = B;
+            dispatch_hvx(JOB_TVQ_PACK_X);
+            dispatch_hvx(JOB_TVQ_TOP48);
+            q4_top_ent_t *out_all = (q4_top_ent_t *)(g_io_base + g_cur_tvq.mats[0].y_off);
+            for (int b = 0; b < B; b++) {
+                q4_top_ent_t *dst = out_all + (size_t)b * Q4_LM_TOPK;
+                float th = 1e30f;
+                int mi = 0;
+                for (int k = 0; k < Q4_LM_TOPK; k++) {
+                    dst[k] = g_sc->lm_top[0][b][k];
+                    if (dst[k].val < th) { th = dst[k].val; mi = k; }
+                }
+                for (int t = 1; t < N_HVX_THREADS; t++) {
+                    for (int k = 0; k < Q4_LM_TOPK; k++) {
+                        float v = g_sc->lm_top[t][b][k].val;
+                        if (v > th) top48_insert(dst, &th, &mi, g_sc->lm_top[t][b][k].id, v);
+                    }
+                }
+                for (int i = 1; i < Q4_LM_TOPK; i++) {
+                    q4_top_ent_t key = dst[i];
+                    int j = i - 1;
+                    while (j >= 0 && dst[j].val < key.val) { dst[j + 1] = dst[j]; j--; }
+                    dst[j + 1] = key;
+                }
+            }
+            tx_bufs[0].fd      = g_io_fd;
+            tx_bufs[0].offset  = g_cur_tvq.mats[0].y_off;
+            tx_bufs[0].size    = ((uint32_t)B * Q4_LM_TOPK * (uint32_t)sizeof(q4_top_ent_t) + 63u) & ~63u;
+            tx_bufs[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+            tx_bufs[0].address = 0;
+            n_tx_bufs = 1;
+        } else if (cmd.hdr.op == Q4_OP_TVQ_MOE_BATCH && g_io_base) {
+            g_sh_pre_valid = 0;
+            g_cur_tvq_moe = cmd.tvq_moe;
+            int B = (int)g_cur_tvq_moe.batch;
+            if (B < 1) B = 1;
+            if (B > 4) B = 4;
+            g_cur_tvq_moe.batch = (uint32_t)B;
+            if (g_cur_tvq_moe.n_exp > Q4_MOE_BATCH_MAX_EXP) g_cur_tvq_moe.n_exp = Q4_MOE_BATCH_MAX_EXP;
+            const q4_tvq_moe_exp_t *exps = (const q4_tvq_moe_exp_t *)(g_io_base + g_cur_tvq_moe.desc_off);
+            int np = 0;
+            for (int e = 0; e < (int)g_cur_tvq_moe.n_exp; e++) {
+                g_tvq_exp_off[e] = (uint8_t)np;
+                uint32_t mask = exps[e].tok_mask;
+                for (int b = 0; b < B; b++) {
+                    if ((mask & (1u << b)) && np < Q4_MOE_BATCH_MAX_PAIRS) {
+                        g_tvq_pairs[np].exp_idx = (uint8_t)e;
+                        g_tvq_pairs[np].tok_b   = (uint8_t)b;
+                        g_tvq_pairs[np].weight  = exps[e].w[b];
+                        np++;
+                    }
+                }
+            }
+            g_tvq_exp_off[g_cur_tvq_moe.n_exp] = (uint8_t)np;
+            g_tvq_n_pairs = np;
+
+            g_cur_tvq.in_dim = Q4_D;
+            g_cur_tvq.x_off  = g_cur_tvq_moe.x_off;
+            g_tvq_b0 = 0;
+            g_tvq_b_cnt = B;
+            dispatch_hvx(JOB_TVQ_PACK_X);
+            dispatch_hvx(JOB_TVQ_MOE_GU);
+            dispatch_hvx(JOB_TVQ_MOE_SILU);
+            dispatch_hvx(JOB_TVQ_MOE_DOWN);
+            tx_bufs[0].fd      = g_io_fd;
+            tx_bufs[0].offset  = g_cur_tvq_moe.y_off;
+            tx_bufs[0].size    = (uint32_t)B * Q4_D * 4u;
+            tx_bufs[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+            tx_bufs[0].address = 0;
+            n_tx_bufs = 1;
         } else if (cmd.hdr.op == Q4_OP_DMA_PROBE && g_io_base) {
             g_cur_dma_probe = cmd.dma_probe;
             dispatch_hvx(JOB_DMA_PROBE);

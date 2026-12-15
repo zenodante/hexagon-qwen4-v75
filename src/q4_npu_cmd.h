@@ -36,6 +36,9 @@ enum q4_npu_op {
     Q4_OP_HMX_DELTANET      = 21, /* Direct FP16 HMX Chunked WY Gated DeltaNet (B=1..128, C=64, 32 heads) */
     Q4_OP_HMX_FA            = 22, /* Direct FP16 HMX Causal FlashAttention (B=1..128, HQ=16, HKV=2, HD=256) */
     Q4_OP_MOE_MACRO_LIST    = 23, /* Up to four indexed Direct FP16 macro-MoE slices */
+    Q4_OP_TVQ_GEMM          = 24, /* Mixed-precision TVQ2p5 / TVQ3 HVX vlut32 GEMM (1..4 mats, B=1..64) */
+    Q4_OP_TVQ_TOP48         = 25, /* TVQ3 lm_head (1..2 mats, B=1..4) + DSP-side Top-48 merge */
+    Q4_OP_TVQ_MOE_BATCH     = 26, /* Fused TVQ2p5/TVQ3 routed MoE batch (up to 32 unique experts, B=1..4) */
     Q4_OP_STOP              = 99
 };
 
@@ -255,6 +258,57 @@ typedef struct {
     uint32_t mask_off;   /* [ceil(kv_len/64)][B] uint16_t, one bit per 4 keys */
 } q4_cmd_hmx_fa_t;
 
+typedef struct {
+    uint32_t packed_va;  /* 32-bit DSP VA of packed [N/4][K/64][strip_step] */
+    uint32_t cb_va;      /* 32-bit DSP VA of codebook (64B tvq2p5 or 128B tvq3) */
+    uint32_t s_row_va;   /* 32-bit DSP VA of FP16 s_row[N] */
+    uint32_t out_code;   /* bits[23:0] = out_dim (N, mult of 4), bits[31:24] = code (2=TVQ2p5, 3=TVQ3) */
+    uint32_t y_off;      /* byte offset in g_io_base for output float[B][N] (or q4_top_ent_t[B][48]) */
+    float    unit;       /* codebook unit scalar */
+} q4_tvq_mat_desc_t;     /* 24 bytes */
+
+#define Q4_TVQ_OUT_CODE(n, code) (((uint32_t)(n) & 0x00ffffffu) | (((uint32_t)(code) & 0xffu) << 24))
+#define Q4_TVQ_DESC_N(oc)        ((oc) & 0x00ffffffu)
+#define Q4_TVQ_DESC_CODE(oc)     (((oc) >> 24) & 0xffu)
+#define Q4_TVQ_X_DATA_OFF        256u /* float x_scales[64] (256B) precedes int8_t x_q2d[B][K] */
+
+typedef struct {
+    uint32_t op;         /* Q4_OP_TVQ_GEMM or Q4_OP_TVQ_TOP48 */
+    uint32_t seq;
+    uint32_t in_dim;     /* K (multiple of 64, <= 8192) */
+    uint32_t batch;      /* B = 1..64 for GEMM, 1..4 for TOP48 */
+    uint32_t n_mats;     /* 1..4 */
+    uint32_t x_off;      /* g_io_base offset: float x_scales[64] + int8_t x_q2d[B][K] */
+    q4_tvq_mat_desc_t mats[4]; /* 96 bytes */
+} q4_cmd_tvq_t;          /* 120 bytes <= 128 */
+
+typedef struct {
+    uint32_t gu_packed_va; /* gate_up [1024, 2048] packed */
+    uint32_t gu_cb_va;     /* gate_up codebook (64B or 128B) */
+    uint32_t gu_s_row_va;  /* gate_up FP16 s_row[1024] */
+    float    gu_unit;
+    uint32_t dn_packed_va; /* down [2048, 512] packed */
+    uint32_t dn_cb_va;     /* down codebook (64B or 128B) */
+    uint32_t dn_s_row_va;  /* down FP16 s_row[2048] */
+    float    dn_unit;
+    uint32_t code;         /* 2 = TVQ2p5, 3 = TVQ3 */
+    uint32_t tok_mask;     /* bitmask of tokens b in 0..B-1 routing to this expert */
+    float    w[4];         /* routing weights per token b (B <= 4) */
+} q4_tvq_moe_exp_t;        /* 56 bytes */
+
+typedef struct {
+    uint32_t op;         /* Q4_OP_TVQ_MOE_BATCH */
+    uint32_t seq;
+    uint32_t batch;      /* B = 1..4 */
+    uint32_t n_exp;      /* 1..32 unique NPU-resident experts */
+    uint32_t x_off;      /* g_io_base offset: float x_scales[64] + int8_t x_q2d[B][2048] */
+    uint32_t desc_off;   /* g_io_base offset: q4_tvq_moe_exp_t[n_exp] */
+    uint32_t y_off;      /* g_io_base offset: float y_all[B][2048] */
+    uint32_t dn_perm_va; /* 32-bit DSP VA of uint16_t perm[512] (0 = identity) */
+    uint32_t dn_sign_va; /* 32-bit DSP VA of uint32_t sign[16]  (0 = all +1) */
+    uint32_t flags;      /* bit 0: accumulate into y_off instead of zeroing */
+} q4_cmd_tvq_moe_t;      /* 40 bytes <= 128 */
+
 typedef union {
     struct { uint32_t op; uint32_t seq; } hdr;
     q4_cmd_gemv_t      gemv;
@@ -267,6 +321,8 @@ typedef union {
     q4_cmd_dma_probe_t dma_probe;
     q4_cmd_hmx_dn_t    dn;
     q4_cmd_hmx_fa_t    fa;
+    q4_cmd_tvq_t       tvq;
+    q4_cmd_tvq_moe_t   tvq_moe;
     uint8_t            raw[128];
 } q4_npu_cmd_t;
 _Static_assert(sizeof(q4_npu_cmd_t) == 128, "FastRPC command packet size");

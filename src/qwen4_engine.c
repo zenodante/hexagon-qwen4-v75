@@ -104,6 +104,7 @@
 
 static const char *g_embed_name  = "qwen4_embed.bin";
 static const char *g_engram_name = "qwen4_engram.bin";
+static const char *g_tvq_experts_path = NULL;
 
 /* ---------------- Fast BF16 & Math Helpers ---------------- */
 static inline float bf16_to_f32(uint16_t b) {
@@ -1502,6 +1503,7 @@ static void ec_prewarm_worker(int tid, int nt, void *vctx) {
 }
 
 static int ec_prewarm_tier1(expert_cache_t *ec, cpu_pool_t *pool, const char *dir) {
+    if (g_tvq_experts_path && g_tvq_experts_path[0]) return 0;
     if (!ec || ec->n_tier1 <= 0 || !ec->slots || !dir || !dir[0]) return 0;
     char path[512];
     snprintf(path, sizeof(path), "%s/qwen4_hot_experts.bin", dir);
@@ -1700,6 +1702,7 @@ static int expert_cache_init(expert_cache_t *ec, const char *path, int cache_mb
 /* Attach Elastic Tier-2 64-bit Host-RAM expert cache (bypasses 32-bit QuRT DSP VA ceiling,
  * direct O_DIRECT target with zero bounce/memcpy/flush, shrinkable via plain free()!) */
 static void expert_cache_attach_tier2(expert_cache_t *ec, int max_t2_mb, int min_avail_mb) {
+    if (g_tvq_experts_path && g_tvq_experts_path[0]) return;
     if (!ec || !ec->npu_backed || !ec->slots || max_t2_mb < 64) return;
     const size_t chunk_sz = 64ULL * 1024ULL * 1024ULL;
     const int per_chunk = (int)(chunk_sz / Q4_EXPERT_STRIDE); /* 37 slots per 64 MiB chunk */
@@ -2551,9 +2554,12 @@ static void q4_state_destroy(q4_state_t *st) {
 
 #include "qwen4_loop.h"
 
+struct q4_tvq_exp_store;
+
 typedef struct {
     dense_file_t dense;
     expert_cache_t experts;
+    struct q4_tvq_exp_store *tvq_exp;
     int fd_embed, fd_engram;
     int embed_bf16, engram_bf16;
     layer_weights_t layers[Q4_LAYERS];
@@ -2952,6 +2958,9 @@ static void hc_collapse(q4_model_t *m, const hc_weights_t *hc, const float *H,
     hc_collapse_cpu(m, hc, H, Hn_scratch, x_in, inj_out);
 }
 
+static int q4_tvq_experts_init(q4_model_t *m, const char *tarkh_path, int cache_mb);
+static void q4_tvq_experts_free(q4_model_t *m);
+
 /* ---------------- Model Loader ---------------- */
 static int q4_model_load(q4_model_t *m, const char *dir, const char *dense_name, int nthreads, int cache_mb, int max_seq,
                          int use_npu, int npu_moe_only) {
@@ -2990,12 +2999,16 @@ static int q4_model_load(q4_model_t *m, const char *dir, const char *dense_name,
         if (dense_load_mmap(&m->dense, path) != 0) return -2;
     }
 
-    snprintf(path, sizeof(path), "%s/qwen4_experts.bin", dir);
+    if (g_tvq_experts_path && g_tvq_experts_path[0]) {
+        if (q4_tvq_experts_init(m, g_tvq_experts_path, cache_mb) != 0) return -3;
+    } else {
+        snprintf(path, sizeof(path), "%s/qwen4_experts.bin", dir);
 #ifdef Q4_HAS_HEXAGON_NPU
-    if (expert_cache_init(&m->experts, path, cache_mb, &m->npu) != 0) return -3;
+        if (expert_cache_init(&m->experts, path, cache_mb, &m->npu) != 0) return -3;
 #else
-    if (expert_cache_init(&m->experts, path, cache_mb) != 0) return -3;
+        if (expert_cache_init(&m->experts, path, cache_mb) != 0) return -3;
 #endif
+    }
 
     snprintf(path, sizeof(path), "%s/%s", dir, (g_embed_name && g_embed_name[0]) ? g_embed_name : "qwen4_embed.bin");
     m->fd_embed = open(path, O_RDONLY);
@@ -4949,6 +4962,7 @@ static int32_t argmax_f(const float *v, int n, float *best_val) {
 }
 
 #include "qwen4_batch.h"
+#include "qwen4_tvq_experts.h"
 #include "qwen4_vision.h"
 #include "qwen4_mtp.h"
 #include "qwen4_dflash2.h"
@@ -5135,6 +5149,7 @@ int main(int argc, char **argv) {
     int nthreads = 8;
 #endif
     int cache_mb = 1024;
+    int cache_mb_user = 0;
 #ifdef __ANDROID__
     int t2_mb = 1024;
 #else
@@ -5183,6 +5198,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) dir = argv[++i];
         else if (strcmp(argv[i], "--dense") == 0 && i + 1 < argc) dense_name = argv[++i];
+        else if (strcmp(argv[i], "--tvq-experts") == 0 && i + 1 < argc) g_tvq_experts_path = argv[++i];
         else if (strcmp(argv[i], "--embed") == 0 && i + 1 < argc) g_embed_name = argv[++i];
         else if (strcmp(argv[i], "--engram") == 0 && i + 1 < argc) g_engram_name = argv[++i];
         else if (strcmp(argv[i], "--vision") == 0 && i + 1 < argc) vision_name = argv[++i];
@@ -5194,7 +5210,7 @@ int main(int argc, char **argv) {
         }
         else if (strcmp(argv[i], "--gen") == 0 && i + 1 < argc) n_gen = atoi(argv[++i]);
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) nthreads = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--cache-mb") == 0 && i + 1 < argc) cache_mb = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--cache-mb") == 0 && i + 1 < argc) { cache_mb = atoi(argv[++i]); cache_mb_user = 1; }
         else if (strcmp(argv[i], "--t2-mb") == 0 && i + 1 < argc) t2_mb = atoi(argv[++i]);
 #ifdef Q4_HAS_HEXAGON_NPU
         else if (strcmp(argv[i], "--skel-dir") == 0 && i + 1 < argc) {
@@ -5413,6 +5429,7 @@ int main(int argc, char **argv) {
     if (prefill_bench > 0 && max_seq < prefill_bench + n_gen + 64) max_seq = prefill_bench + n_gen + 64;
     if (needle_bench > 0  && max_seq < needle_bench  + n_gen + 64) max_seq = needle_bench  + n_gen + 64;
     if (max_seq > Q4_KV_PAGE_TOKENS * Q4_KV_MAX_PAGES) max_seq = Q4_KV_PAGE_TOKENS * Q4_KV_MAX_PAGES;
+    if (g_tvq_experts_path && g_tvq_experts_path[0] && !cache_mb_user) cache_mb = 1850;
     if (q4_model_load(&m, dir, dense_name, nthreads, cache_mb, max_seq, use_npu, npu_moe_only) != 0) return 1;
     m.t2_mem_floor_mb = 750;
     m.kvswap_test_pages = kvswap_test_pages;
@@ -5623,6 +5640,7 @@ int main(int argc, char **argv) {
     fflush(stdout);
 
     m.experts.hits = m.experts.misses = 0;
+    if (m.tvq_exp) { m.tvq_exp->stat_npu_evals = m.tvq_exp->stat_cpu_evals = 0; }
     m.state.mflash.hits = m.state.mflash.misses = 0;
     m.state.mflash.evicts_dirty = m.state.mflash.evicts_clean = 0;
     m.state.mflash.bytes_written = m.state.mflash.bytes_read = 0;
@@ -5747,9 +5765,16 @@ int main(int argc, char **argv) {
                 (unsigned long long)m.spec_hits, (unsigned long long)m.spec_launched,
                 100.0 * (double)m.spec_hits / (double)m.spec_launched);
     }
-    fprintf(stderr, "  Expert cache : %llu hits / %llu misses (%.1f%% hit rate)\n",
-            (unsigned long long)m.experts.hits, (unsigned long long)m.experts.misses,
-            tot_exp ? (100.0 * m.experts.hits / tot_exp) : 0.0);
+    if (m.tvq_exp) {
+        uint64_t t_tot = m.tvq_exp->stat_npu_evals + m.tvq_exp->stat_cpu_evals;
+        fprintf(stderr, "  TVQ Experts  : %llu NPU-TVQ3 / %llu CPU-RAM (0 NVMe misses, %.1f%% NPU share)\n",
+                (unsigned long long)m.tvq_exp->stat_npu_evals, (unsigned long long)m.tvq_exp->stat_cpu_evals,
+                t_tot ? (100.0 * m.tvq_exp->stat_npu_evals / t_tot) : 0.0);
+    } else {
+        fprintf(stderr, "  Expert cache : %llu hits / %llu misses (%.1f%% hit rate)\n",
+                (unsigned long long)m.experts.hits, (unsigned long long)m.experts.misses,
+                tot_exp ? (100.0 * m.experts.hits / tot_exp) : 0.0);
+    }
     if (m.state.mflash.enabled && (m.state.mflash.hits > 0 || m.state.mflash.misses > 0 || m.state.mflash.evicts_dirty > 0)) {
         uint64_t mf_tot = m.state.mflash.hits + m.state.mflash.misses;
         fprintf(stderr, "  MFlashKV pool: %d/%d slots (%.1f/%d MiB) | hits=%llu misses=%llu (%.1f%%) | evict=%lluD/%lluC | io=%.1fms (W=%.1fMB R=%.1fMB)\n",
@@ -5776,7 +5801,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < generated; i++) fprintf(stderr, "%s%d", i ? "," : "", gen_ids[i]);
     fprintf(stderr, "]\n");
 
-    if (g_ec_save_hot) ec_save_hot_experts(&m.experts, dir);
+    if (g_ec_save_hot && !m.tvq_exp) ec_save_hot_experts(&m.experts, dir);
     free(logits);
     if (df2.enabled) {
         q4_df2_detach_model(&m);
@@ -5790,6 +5815,7 @@ int main(int argc, char **argv) {
 #ifdef Q4_HAS_HEXAGON_NPU
     npu_shutdown(&m.npu);
 #endif
+    q4_tvq_experts_free(&m);
     cpu_pool_destroy(&m.pool);
     return 0;
 }
