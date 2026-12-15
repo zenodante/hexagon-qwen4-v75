@@ -10,6 +10,7 @@
 #include <hexagon_protos.h>
 #include <hvx_hexagon_protos.h>
 #include "q4_npu_cmd.h"
+#include "q4_tile32.h"
 
 /* ---------------- FastRPC & QuRT ABI ---------------- */
 typedef uint32_t remote_handle;
@@ -455,6 +456,8 @@ enum {
     JOB_QUANT_Q8_L   = 37,
     JOB_Q8_GEMM_L    = 38,
     JOB_DMA_PROBE    = 39,
+    JOB_Q4_TILE32    = 40,
+    JOB_QUANT_T32    = 41,
 #ifdef Q4_EXPERIMENTAL_HMX
     JOB_HMX_PACK, JOB_HMX_PIPE,
     JOB_HMX_F16_XSCALE, JOB_HMX_F16_PACKX, JOB_HMX_F16_PIPE,
@@ -5313,6 +5316,9 @@ static void exec_dma_probe(int tid) {
     }
 }
 
+static void exec_q4_tile32(int tid);
+static void exec_quant_t32(int tid);
+
 static void run_job_slice(int tid) {
     switch (g_job_type) {
         case JOB_Q8_G64:      exec_q8_g64(tid);           break;
@@ -5352,6 +5358,8 @@ static void run_job_slice(int tid) {
         case JOB_HC_L_SILU:    exec_hc_l_silu(tid);        break;
         case JOB_HC_L_UP_COLL: exec_hc_l_up_coll(tid);     break;
         case JOB_QUANT_Q8_L:   exec_quant_q8_large(tid);   break;
+        case JOB_Q4_TILE32:    exec_q4_tile32(tid);        break;
+        case JOB_QUANT_T32:    exec_quant_t32(tid);        break;
 #ifdef Q4_EXPERIMENTAL_HMX
         case JOB_HMX_PACK:        hmx_pack_x(tid);            break;
         case JOB_HMX_PIPE:        hmx_pipeline(tid);          break;
@@ -5486,6 +5494,279 @@ static int run_q4_gemv_dma(const q4_cmd_gemv_t *original) {
 }
 #endif
 
+/* ---------------- Output-Lane-Parallel 32-Row Q4 g64 Kernel + VTCM DMA (B=1..8+) ---------------- */
+typedef int32_t q4_i32a_t __attribute__((__may_alias__));
+
+/* Group-major L1D-cached activation table: 72 B per (group, batch).
+ * Lives in L1D-cached .bss (NOT uncached VTCM!) so scalar memw loads for vrmpybus
+ * take 1 cycle instead of ~30 cycles, with 1 single base pointer (0 stack spills). */
+typedef struct {
+    int32_t xe[8];
+    int32_t xo[8];
+    int32_t xsc;
+    int32_t xsx;
+} q4_t32_xgrp_t;
+
+static q4_t32_xgrp_t g_t32_xg[128 * 8] __attribute__((aligned(64)));
+
+static struct {
+    const uint8_t *slab_ptr;
+    float         *y_base;
+    int            tile_off;
+    int            n_tiles;
+    int            M;
+    int            K;
+    int            B;
+    int            b0;
+    int            nb;
+    int            no_dma;
+} g_t32;
+
+static void exec_quant_t32(int tid) {
+    const int K = g_t32.K;
+    const int n4 = K >> 8;
+    const int b0 = g_t32.b0;
+    const int nb = g_t32.nb;
+    const int total = nb * n4;
+    const int j0 = (total * tid) / N_HVX_THREADS;
+    const int j1 = (total * (tid + 1)) / N_HVX_THREADS;
+    const float *x_all = (const float *)(g_io_base + g_cur_gemv.x_off);
+    int32_t ev_buf[32] __attribute__((aligned(128)));
+    int32_t od_buf[32] __attribute__((aligned(128)));
+    float   sc_buf[4], sx_buf[4];
+
+    for (int j = j0; j < j1; j++) {
+        int i = j / n4;
+        int c = j % n4;
+        int g0 = c * 4;
+        const float *xb = x_all + (size_t)(b0 + i) * (size_t)K;
+        HVX_Vector ev[4], od[4];
+        for (int k = 0; k < 4; k++) {
+            HVX_Vector q0, q1;
+            hvx_quant_group64(xb + (g0 + k) * 64, &q0, &q1, &sc_buf[k], &sx_buf[k]);
+            HVX_VectorPair eo = Q6_W_vdeal_VVR(q1, q0, -4);
+            ev[k] = Q6_V_lo_W(eo);
+            od[k] = Q6_V_hi_W(eo);
+        }
+        *(HVX_Vector *)ev_buf = Q6_Vb_vpacke_VhVh(Q6_Vh_vpacke_VwVw(ev[3], ev[2]), Q6_Vh_vpacke_VwVw(ev[1], ev[0]));
+        *(HVX_Vector *)od_buf = Q6_Vb_vpacke_VhVh(Q6_Vh_vpacke_VwVw(od[3], od[2]), Q6_Vh_vpacke_VwVw(od[1], od[0]));
+        for (int k = 0; k < 4; k++) {
+            q4_t32_xgrp_t *dst = &g_t32_xg[(g0 + k) * nb + i];
+            for (int p = 0; p < 8; p++) {
+                dst->xe[p] = ev_buf[k * 8 + p];
+                dst->xo[p] = od_buf[k * 8 + p];
+            }
+            dst->xsc = *(const q4_i32a_t *)&sc_buf[k];
+            dst->xsx = *(const q4_i32a_t *)&sx_buf[k];
+        }
+    }
+}
+
+#define Q4_T32_ACC_SCALE(acc, dv, s_sf, b_sf, xsc_r, xsx_r) do { \
+    HVX_Vector _dsf = Q6_Vsf_equals_Vw((dv)); \
+    HVX_Vector _sc  = Q6_Vsf_vmpy_VsfVsf((s_sf), Q6_V_vsplat_R((xsc_r))); \
+    HVX_Vector _bi  = Q6_Vsf_vmpy_VsfVsf((b_sf), Q6_V_vsplat_R((xsx_r))); \
+    (acc) = Q6_Vsf_vadd_VsfVsf((acc), Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(_dsf, _sc), _bi)); \
+} while (0)
+
+#define DEFINE_Q4_T32_SLICE(NB) \
+__attribute__((noinline)) \
+static void q4_tile32_slice_b##NB(int t0, int t1, int b0) { \
+    const int ng = g_t32.K >> 6; \
+    const size_t tile_bytes = (size_t)ng * (size_t)Q4_T32_GRP_BYTES; \
+    const HVX_Vector mask0f = Q6_V_vsplat_R(0x0f0f0f0f); \
+    const int M = g_t32.M; \
+    const int tile_off = g_t32.tile_off; \
+    const int do_pf = g_t32.no_dma; \
+    float *Y = g_t32.y_base; \
+    for (int t = t0; t < t1; t++) { \
+        const uint8_t *grp = g_t32.slab_ptr + (size_t)t * tile_bytes; \
+        if (do_pf && t + 2 < t1) { \
+            const uint8_t *pf = g_t32.slab_ptr + (size_t)(t + 2) * tile_bytes; \
+            hex_l2fetch(pf, (uint32_t)(tile_bytes < 65535u ? tile_bytes : 65535u), \
+                        (uint32_t)(tile_bytes < 65535u ? tile_bytes : 65535u), 1u); \
+        } \
+        const q4_t32_xgrp_t *xg = g_t32_xg; \
+        HVX_Vector acc[NB]; \
+        for (int i = 0; i < (NB); i++) acc[i] = Q6_V_vzero(); \
+        for (int g = 0; g < ng; g++, xg += (NB)) { \
+            const HVX_Vector *wp = (const HVX_Vector *)grp; \
+            HVX_Vector d[NB]; \
+            { \
+                HVX_Vector w  = wp[0]; \
+                HVX_Vector lo = Q6_V_vand_VV(w, mask0f); \
+                HVX_Vector hi = Q6_Vub_vlsr_VubR(w, 4); \
+                for (int i = 0; i < (NB); i++) { \
+                    d[i] = Q6_Vw_vrmpy_VubRb(lo, xg[i].xe[0]); \
+                    d[i] = Q6_Vw_vrmpyacc_VwVubRb(d[i], hi, xg[i].xo[0]); \
+                } \
+            } \
+            _Pragma("clang loop unroll(full)") \
+            for (int p = 1; p < 8; p++) { \
+                HVX_Vector w  = wp[p]; \
+                HVX_Vector lo = Q6_V_vand_VV(w, mask0f); \
+                HVX_Vector hi = Q6_Vub_vlsr_VubR(w, 4); \
+                for (int i = 0; i < (NB); i++) { \
+                    d[i] = Q6_Vw_vrmpyacc_VwVubRb(d[i], lo, xg[i].xe[p]); \
+                    d[i] = Q6_Vw_vrmpyacc_VwVubRb(d[i], hi, xg[i].xo[p]); \
+                } \
+            } \
+            HVX_VectorPair up = Q6_Wuw_vunpack_Vuh(wp[8]); \
+            HVX_Vector s_sf = Q6_Vw_vasl_VwR(Q6_V_lo_W(up), 16); \
+            HVX_Vector b_sf = Q6_Vw_vasl_VwR(Q6_V_hi_W(up), 16); \
+            for (int i = 0; i < (NB); i++) { \
+                Q4_T32_ACC_SCALE(acc[i], d[i], s_sf, b_sf, xg[i].xsc, xg[i].xsx); \
+            } \
+            grp += Q4_T32_GRP_BYTES; \
+        } \
+        const int row0 = (tile_off + t) << 5; \
+        for (int i = 0; i < (NB); i++) { \
+            *(hvx_u32i *)(Y + (size_t)(b0 + i) * (size_t)M + (size_t)row0) = acc[i]; \
+        } \
+    } \
+}
+
+DEFINE_Q4_T32_SLICE(1)
+DEFINE_Q4_T32_SLICE(2)
+DEFINE_Q4_T32_SLICE(3)
+DEFINE_Q4_T32_SLICE(4)
+DEFINE_Q4_T32_SLICE(5)
+DEFINE_Q4_T32_SLICE(6)
+DEFINE_Q4_T32_SLICE(7)
+DEFINE_Q4_T32_SLICE(8)
+
+static void exec_q4_tile32(int tid) {
+    const int n_tiles = g_t32.n_tiles;
+    const int t0 = (n_tiles * tid) / N_HVX_THREADS;
+    const int t1 = (n_tiles * (tid + 1)) / N_HVX_THREADS;
+    if (t0 >= t1) return;
+    switch (g_t32.nb) {
+        case 1: q4_tile32_slice_b1(t0, t1, g_t32.b0); break;
+        case 2: q4_tile32_slice_b2(t0, t1, g_t32.b0); break;
+        case 3: q4_tile32_slice_b3(t0, t1, g_t32.b0); break;
+        case 4: q4_tile32_slice_b4(t0, t1, g_t32.b0); break;
+        case 5: q4_tile32_slice_b5(t0, t1, g_t32.b0); break;
+        case 6: q4_tile32_slice_b6(t0, t1, g_t32.b0); break;
+        case 7: q4_tile32_slice_b7(t0, t1, g_t32.b0); break;
+        default: q4_tile32_slice_b8(t0, t1, g_t32.b0); break;
+    }
+}
+
+static int run_q4_tile32_dma(const q4_cmd_gemv_t *original) {
+    const uint32_t gs = original->group_size & 0xffu;
+    const int no_dma  = (original->group_size & Q4_T32_F_NO_DMA) != 0u;
+    const uint32_t K  = original->in_dim;
+    const uint32_t B  = original->batch ? original->batch : 1u;
+    if (gs != 64u || K < 256u || K > 8192u || (K & 255u) != 0u ||
+        B < 1u || B > Q4_GEMM_L_MAX_B || original->n_mats < 1u || original->n_mats > 4u)
+        return 0;
+    for (uint32_t m = 0; m < original->n_mats; m++) {
+        if (original->mats[m].out_dim == 0u || (original->mats[m].out_dim & 31u) != 0u || !original->mats[m].w_va)
+            return 0;
+    }
+
+    const uint32_t tile_bytes = (K >> 6) * Q4_T32_GRP_BYTES;
+    g_cur_gemv = *original;
+    g_cur_gemv.batch = B;
+    g_t32.K = (int)K;
+    g_t32.B = (int)B;
+
+    if (no_dma) {
+        g_t32.no_dma = 1;
+        for (int b0 = 0; b0 < (int)B; b0 += 8) {
+            int nb = ((int)B - b0 > 8) ? 8 : ((int)B - b0);
+            g_t32.b0 = b0;
+            g_t32.nb = nb;
+            dispatch_hvx(JOB_QUANT_T32);
+            for (uint32_t m = 0; m < original->n_mats; m++) {
+                g_t32.slab_ptr = (const uint8_t *)(uintptr_t)original->mats[m].w_va;
+                g_t32.y_base   = (float *)(g_io_base + original->mats[m].y_off);
+                g_t32.tile_off = 0;
+                g_t32.n_tiles  = (int)(original->mats[m].out_dim >> 5);
+                g_t32.M        = (int)original->mats[m].out_dim;
+                dispatch_hvx(JOB_Q4_TILE32);
+            }
+        }
+        return 1;
+    }
+
+    size_t scratch_size = 0;
+    uint8_t *scratch = vtcm_dma_scratch(&scratch_size);
+    uint32_t max_slab_tiles = (uint32_t)((scratch_size / 2u) / tile_bytes);
+    max_slab_tiles &= ~(uint32_t)(N_HVX_THREADS - 1u);
+    if (!scratch || max_slab_tiles < (uint32_t)N_HVX_THREADS) return 0;
+
+    /* Target ~576 KiB per slab (16 tiles @ K=2048) for minimal tail drain bubble + full DMA BW */
+    uint32_t slab_tiles = (576u * 1024u) / tile_bytes;
+    slab_tiles = (slab_tiles + (uint32_t)(N_HVX_THREADS - 1u)) & ~(uint32_t)(N_HVX_THREADS - 1u);
+    if (slab_tiles < (uint32_t)N_HVX_THREADS) slab_tiles = (uint32_t)N_HVX_THREADS;
+    if (slab_tiles > max_slab_tiles) slab_tiles = max_slab_tiles;
+    const uint32_t slab_stride = (slab_tiles * tile_bytes + 127u) & ~127u;
+
+    uint32_t mat = 0, tile = 0;
+    unsigned slot = 0;
+
+    /* Kick off Slab 0 single-descriptor DMA BEFORE L1D-direct 4-thread quantization so both overlap! */
+    uint32_t mat_tiles = original->mats[0].out_dim >> 5;
+    uint32_t cur_tiles = (mat_tiles < slab_tiles) ? mat_tiles : slab_tiles;
+    dma_fill_desc0(&g_dma_bss_descs[0][slot],
+                   (const void *)(uintptr_t)original->mats[0].w_va,
+                   scratch, cur_tiles * tile_bytes, 1u);
+    Q6_dmstart_A(&g_dma_bss_descs[0][slot].d);
+
+    g_t32.no_dma = 0;
+    const int fast_b = ((int)B <= 8);
+    if (fast_b) {
+        g_t32.b0 = 0;
+        g_t32.nb = (int)B;
+        dispatch_hvx(JOB_QUANT_T32);
+    }
+
+    while (mat < original->n_mats) {
+        if (Q6_R_dmwait() != 0) return 0;
+
+        const uint32_t cur_mat = mat;
+        const uint32_t cur_tile = tile;
+        const uint32_t cur_nt = cur_tiles;
+        const uint8_t *cur_slab = scratch + (size_t)slot * slab_stride;
+
+        tile += cur_tiles;
+        if (tile >= mat_tiles) {
+            mat++;
+            tile = 0;
+            if (mat < original->n_mats) mat_tiles = original->mats[mat].out_dim >> 5;
+        }
+        slot ^= 1u;
+        if (mat < original->n_mats) {
+            uint32_t rem_tiles = mat_tiles - tile;
+            cur_tiles = (rem_tiles < slab_tiles) ? rem_tiles : slab_tiles;
+            const void *src = (const void *)(uintptr_t)(original->mats[mat].w_va + tile * tile_bytes);
+            dma_fill_desc0(&g_dma_bss_descs[0][slot], src,
+                           scratch + (size_t)slot * slab_stride,
+                           cur_tiles * tile_bytes, 1u);
+            Q6_dmstart_A(&g_dma_bss_descs[0][slot].d);
+        }
+
+        g_t32.slab_ptr = cur_slab;
+        g_t32.y_base   = (float *)(g_io_base + original->mats[cur_mat].y_off);
+        g_t32.tile_off = (int)cur_tile;
+        g_t32.n_tiles  = (int)cur_nt;
+        g_t32.M        = (int)original->mats[cur_mat].out_dim;
+        if (fast_b) {
+            dispatch_hvx(JOB_Q4_TILE32);
+        } else {
+            for (int b0 = 0; b0 < (int)B; b0 += 8) {
+                int nb = ((int)B - b0 > 8) ? 8 : ((int)B - b0);
+                g_t32.b0 = b0;
+                g_t32.nb = nb;
+                dispatch_hvx(JOB_QUANT_T32);
+                dispatch_hvx(JOB_Q4_TILE32);
+            }
+        }
+    }
+    return 1;
+}
+
 /* ---------------- Main dspqueue Command Dispatch Loop ---------------- */
 static void dsp_queue_loop(void *arg) {
     (void)arg;
@@ -5565,6 +5846,22 @@ static void dsp_queue_loop(void *arg) {
             tx_bufs[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
             tx_bufs[0].address = 0;
             n_tx_bufs = 1;
+        } else if (cmd.hdr.op == Q4_OP_Q4_TILE32_DMA && g_io_base) {
+            int ok = run_q4_tile32_dma(&cmd.gemv);
+            resp.reserved = ok ? 1u : 0u;
+            resp.status   = ok ? 0 : -1;
+            if (ok) {
+                uint32_t y_start = g_cur_gemv.mats[0].y_off;
+                uint32_t last_m  = (g_cur_gemv.n_mats > 0 && g_cur_gemv.n_mats <= 4) ? (g_cur_gemv.n_mats - 1u) : 0u;
+                uint32_t y_end   = g_cur_gemv.mats[last_m].y_off +
+                                   g_cur_gemv.mats[last_m].out_dim * g_cur_gemv.batch * 4u;
+                tx_bufs[0].fd      = g_io_fd;
+                tx_bufs[0].offset  = y_start;
+                tx_bufs[0].size    = (y_end > y_start) ? (y_end - y_start) : 64u;
+                tx_bufs[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                tx_bufs[0].address = 0;
+                n_tx_bufs = 1;
+            }
         } else if (cmd.hdr.op == Q4_OP_HC_COLLAPSE && g_io_base) {
             g_cur_hc = cmd.hc;
             g_quant_x = (const float *)(g_io_base + g_cur_hc.x_off);
