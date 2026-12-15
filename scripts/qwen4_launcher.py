@@ -262,6 +262,13 @@ PRESETS.extend([
 
 PRESET_BY_KEY: Dict[str, Preset] = {p.key: p for p in PRESETS}
 PRESET_KEYS = "123456789xy"
+MODEL_VARIANTS: Tuple[Tuple[str, str, str], ...] = (
+    ("stock", "Stock (oQ4e-mtp)", "qwen4-stock-packed"),
+    ("obliterated", "Obliterated (oQ4e-mtp)", "qwen4-packed"),
+)
+MODEL_VARIANT_BY_KEY: Dict[str, Tuple[str, str]] = {
+    key: (label, dirname) for key, label, dirname in MODEL_VARIANTS
+}
 TABLE_CHOICES = (
     ("Auto (prefer BF16 where available)", None, None),
     ("Q8 Embedding + Q4 Engram", EMBED, ENGRAM),
@@ -297,7 +304,7 @@ class LaunchConfig:
     def preset(self) -> Preset:
         return PRESETS[self.preset_idx]
 
-    def apply_preset(self, idx: int, *, vision_fallback: bool = False) -> None:
+    def apply_preset(self, idx: int, *, vision_fallback: bool = True) -> None:
         self.preset_idx = idx
         p = self.preset()
         self.max_seq = p.max_seq
@@ -305,10 +312,14 @@ class LaunchConfig:
         self.vit_split = p.vit_split
         self.mtp_k = p.mtp
         self.router_bias = p.router_bias
-        if vision_fallback and p.vision_file == VISION_Q4 and not weight_ready(Path(self.model_dir) / VISION_Q4):
-            if weight_ready(Path(self.model_dir) / VISION_Q8):
+        if vision_fallback and self.model_dir:
+            model = Path(self.model_dir)
+            if p.vision_file == VISION_Q4 and not weight_ready(model / VISION_Q4) and weight_ready(model / VISION_Q8):
                 self.vision_file = VISION_Q8
                 self.vit_split = 72
+            elif p.vision_file == VISION_Q8 and not weight_ready(model / VISION_Q8) and weight_ready(model / VISION_Q4):
+                self.vision_file = VISION_Q4
+                self.vit_split = 90
 
     def refresh_tables(self) -> None:
         model = Path(self.model_dir)
@@ -373,20 +384,100 @@ def detect_bin_dir(explicit: Optional[str]) -> str:
     return str((repo_root / "build-ventuno-v75").resolve())
 
 
-def detect_model_dir(explicit: Optional[str]) -> str:
+def model_search_roots(current_model_dir: str = "") -> List[Path]:
     script_dir = Path(__file__).resolve().parent
     repo_root = script_dir.parent
-    override = explicit or os.environ.get("QWEN4_PACKED_DIR") or load_paths().get("model_dir")
-    if override:
-        return str(Path(override).expanduser().resolve())
-    default = Path.home() / "ventuno-q-qwen4" / "models" / "qwen4-packed"
+    roots: List[Path] = []
+    if current_model_dir:
+        cur = Path(current_model_dir).expanduser()
+        if cur.parent != cur:
+            roots.append(cur.parent)
+    roots += [
+        Path.home() / "ventuno-q-qwen4" / "models",
+        repo_root.parent / "models",
+        Path.cwd() / "models",
+        script_dir,
+        repo_root,
+        Path.cwd(),
+        Path.home(),
+    ]
+    out: List[Path] = []
+    seen = set()
+    for root in roots:
+        key = str(root)
+        if key not in seen:
+            seen.add(key)
+            out.append(root)
+    return out
+
+
+def model_dir_has_core(path: Path) -> bool:
+    return weight_ready(path / "qwen4_tok.bin") and weight_ready(path / "qwen4_experts.bin")
+
+
+def resolve_model_variant_dir(variant_key: str, current_model_dir: str = "") -> Path:
+    _, dirname = MODEL_VARIANT_BY_KEY[variant_key]
+    roots = model_search_roots(current_model_dir)
+    for root in roots:
+        cand = root / dirname
+        if model_dir_has_core(cand):
+            return cand.resolve()
+    for root in roots:
+        cand = root / dirname
+        if cand.is_dir():
+            return cand.resolve()
+    return (Path.home() / "ventuno-q-qwen4" / "models" / dirname).resolve()
+
+
+def discover_model_variants(current_model_dir: str) -> List[Tuple[str, str, Path, bool]]:
+    variants: List[Tuple[str, str, Path, bool]] = []
+    seen = set()
+    for key, label, _ in MODEL_VARIANTS:
+        path = resolve_model_variant_dir(key, current_model_dir)
+        variants.append((key, label, path, model_dir_has_core(path)))
+        seen.add(str(path))
+    if current_model_dir:
+        cur = Path(current_model_dir).expanduser().resolve()
+        if str(cur) not in seen:
+            variants.append(("custom", f"Custom ({cur.name})", cur, model_dir_has_core(cur)))
+    return variants
+
+
+def model_variant_label(model_dir: str) -> str:
+    name = Path(model_dir).name
+    for _, label, dirname in MODEL_VARIANTS:
+        if name == dirname:
+            return label
+    return name or model_dir
+
+
+def detect_model_dir(explicit: Optional[str], model_variant: Optional[str] = None) -> str:
+    if explicit:
+        return str(Path(explicit).expanduser().resolve())
+    if model_variant:
+        return str(resolve_model_variant_dir(model_variant))
+    env_dir = os.environ.get("QWEN4_PACKED_DIR")
+    if env_dir:
+        return str(Path(env_dir).expanduser().resolve())
+    saved = load_paths().get("model_dir")
+    if saved:
+        saved_path = Path(saved).expanduser().resolve()
+        if model_dir_has_core(saved_path):
+            return str(saved_path)
+    script_dir = Path(__file__).resolve().parent
+    repo_root = script_dir.parent
+    default_stock = Path.home() / "ventuno-q-qwen4" / "models" / "qwen4-stock-packed"
+    default_oblit = Path.home() / "ventuno-q-qwen4" / "models" / "qwen4-packed"
     candidates = [
+        default_stock,
+        repo_root.parent / "models" / "qwen4-stock-packed",
+        Path.cwd() / "models" / "qwen4-stock-packed",
         script_dir / "packed",
         repo_root / "packed",
         repo_root.parent / "models" / "qwen4-packed",
         Path.cwd() / "packed",
         Path.cwd() / "models" / "qwen4-packed",
-        default,
+        default_oblit,
         Path.home() / "qwen4-packed",
     ]
     for p in dict.fromkeys(candidates):
@@ -395,7 +486,7 @@ def detect_model_dir(explicit: Optional[str]) -> str:
     for p in candidates:
         if next(p.glob("qwen4_*.bin"), None) is not None or (p / ".qwen4-downloads").is_dir():
             return str(p.resolve())
-    return str(default)
+    return str(default_oblit)
 
 
 def detect_binary_path(bin_dir: str) -> Path:
@@ -568,6 +659,8 @@ def read_key() -> str:
             return "ESC"
         if ch in (b"\r", b"\n"):
             return "ENTER"
+        if ch == b"\t":
+            return "TAB"
         if ch == b"\x03":
             return "CTRL_C"
         return ch.decode("utf-8", errors="ignore")
@@ -680,16 +773,54 @@ def select_first_available(cfg: LaunchConfig) -> None:
                 return
 
 
+def apply_model_dir(cfg: LaunchConfig, directory: str) -> str:
+    resolved = str(Path(directory).expanduser().resolve())
+    if resolved == cfg.model_dir:
+        return ""
+    cfg.model_dir = resolved
+    err = remember_path("model_dir", resolved)
+    cfg.apply_preset(cfg.preset_idx)
+    cfg.refresh_tables()
+    select_first_available(cfg)
+    label = model_variant_label(resolved)
+    return f"Switched model to {label}" + (f" | {err}" if err else "")
+
+
+def switch_model_menu(cfg: LaunchConfig) -> str:
+    variants = discover_model_variants(cfg.model_dir)
+    cur = str(Path(cfg.model_dir).expanduser().resolve())
+    options: List[Tuple[str, str]] = []
+    for _, label, path, ready in variants:
+        tag = " [Active]" if str(path) == cur else ""
+        options.append((f"{label}  ({path}){tag}", "" if ready else "Missing weights"))
+    index = menu_choice(f"Select model weights (current: {model_variant_label(cfg.model_dir)})", options)
+    if index is None:
+        return ""
+    return apply_model_dir(cfg, str(variants[index][2]))
+
+
+def cycle_model_variant(cfg: LaunchConfig) -> str:
+    ready_variants = [v for v in discover_model_variants(cfg.model_dir) if v[3]]
+    if len(ready_variants) < 2:
+        return "Only one ready model weight directory found (press [w] or [d] to configure)."
+    cur = str(Path(cfg.model_dir).expanduser().resolve())
+    idx = next((i for i, v in enumerate(ready_variants) if str(v[2]) == cur), -1)
+    nxt = ready_variants[(idx + 1) % len(ready_variants)]
+    return apply_model_dir(cfg, str(nxt[2]))
+
+
 def render_tui(cfg: LaunchConfig, missing: List[List[str]], runtime: List[str],
                notice: str, tty_mode: bool) -> None:
     if tty_mode:
         sys.stdout.write(C.CLEAR)
+    variant = model_variant_label(cfg.model_dir)
     out = [
         clr("VENTUNO Q | Qwen4 Server", C.BOLD, C.CYAN),
-        f"Weights: {cfg.model_dir}",
+        f"Model:   {clr(variant, C.BOLD, C.GREEN)}  ({cfg.model_dir})",
         f"Engine:  {cfg.bin_dir}",
         "",
         clr("  [0] Download weights", C.BOLD, C.CYAN) +
+        "   " + clr("[w] Switch model", C.BOLD, C.GREEN) +
         "   [d] Weights folder   [e] Engine folder   [q] Quit",
     ]
     for i, (item, unavailable) in enumerate(zip(PRESETS, missing)):
@@ -736,12 +867,12 @@ def run_interactive_menu(cfg: LaunchConfig) -> bool:
             render_tui(cfg, missing, runtime, notice, tty_mode)
             notice = ""
             if tty_mode:
-                print("  Up/Down or a shortcut to select · Enter to launch", flush=True)
+                print("  Up/Down or a shortcut to select · Tab/[w] to switch model · Enter to launch", flush=True)
                 key = read_key()
                 if len(key) == 1:
                     key = key.lower()
             else:
-                key = input("Select a shortcut (Enter to launch, q to quit): ").strip().lower()
+                key = input("Select a shortcut (Enter to launch, w to switch model, q to quit): ").strip().lower()
                 key = key or "ENTER"
 
             if key in ("q", "ESC", "CTRL_C"):
@@ -769,11 +900,15 @@ def run_interactive_menu(cfg: LaunchConfig) -> bool:
                 select_first_available(cfg)
             elif key in ("v", "t", "n"):
                 weight_options(cfg, key)
+            elif key == "w":
+                notice = switch_model_menu(cfg)
+            elif key == "TAB":
+                notice = cycle_model_variant(cfg)
             elif key == "?":
                 notice = (
                     f"[p] Port   [b] Bind   [r] Router bias {cfg.router_bias:.2f}\n"
                     f"  [l] Preload {'on' if cfg.preload else 'off'}   "
-                    f"[w] Prewarm {'on' if cfg.prewarm else 'off'}   "
+                    f"[h] Prewarm {'on' if cfg.prewarm else 'off'}   "
                     f"[a] CPU pinning {'on' if cfg.pin_workers else 'off'}   "
                     f"[i] Idle {'off' if not cfg.idle_unload else str(cfg.idle_unload) + 's'}"
                 )
@@ -785,7 +920,7 @@ def run_interactive_menu(cfg: LaunchConfig) -> bool:
                 cycle = [0.0, 0.15, 0.30]
                 idx = next((i for i, val in enumerate(cycle) if abs(val - cfg.router_bias) < 1e-3), 0)
                 cfg.router_bias = cycle[(idx + 1) % len(cycle)]
-            elif key == "w":
+            elif key == "h":
                 cfg.prewarm = not cfg.prewarm
             elif key == "l":
                 cfg.preload = not cfg.preload
@@ -842,7 +977,7 @@ def wait_and_print_ready(cfg: LaunchConfig, stop_ev: threading.Event) -> None:
                     lan_ip = get_lan_ip()
                     print("")
                     print(clr("========================================================================", C.GREEN))
-                    print(clr(f"  [READY] Qwen4-35B-A3B Server Active ({cfg.preset().title})", C.BOLD, C.GREEN))
+                    print(clr(f"  [READY] Qwen4-35B-A3B Server Active ({cfg.preset().title} | {model_variant_label(cfg.model_dir)})", C.BOLD, C.GREEN))
                     print(f"    Local URL : http://127.0.0.1:{cfg.port}")
                     print(f"    OpenAI API: http://127.0.0.1:{cfg.port}/v1 (model: qwen4-35b-a3b)")
                     if cfg.bind == "0.0.0.0" and lan_ip != "127.0.0.1":
@@ -882,6 +1017,7 @@ def launch_server(cfg: LaunchConfig, dry_run: bool = False, *, require_features:
         return 0
 
     print(C.CLEAR if sys.stdout.isatty() else "", end="")
+    print(clr(f"[LAUNCHER] Model : {model_variant_label(cfg.model_dir)} ({cfg.model_dir})", C.BOLD, C.GREEN))
     print(clr(f"[LAUNCHER] Preset: {cfg.preset().title}", C.BOLD, C.CYAN))
     print(clr("[LAUNCHER] Command:", C.DIM))
     print(format_shell_cmd(cmd, env))
@@ -919,8 +1055,9 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         description="hexagon-qwen4-v75 Interactive CLI/TUI Server Launcher (Arduino VENTUNO Q / Hexagon v75)",
     )
     ap.add_argument("--preset", choices=list(PRESET_BY_KEY.keys()), help="Launch preset directly (skip interactive TUI)")
+    ap.add_argument("--model", choices=list(MODEL_VARIANT_BY_KEY.keys()), help="Select model weights variant: stock or obliterated")
     ap.add_argument("--list", action="store_true", help="List all optimized configuration presets")
-    ap.add_argument("--dir", dest="model_dir", help="Packed model directory (auto-detected or $QWEN4_PACKED_DIR)")
+    ap.add_argument("--dir", dest="model_dir", help="Packed model directory (overrides --model / auto-detection)")
     ap.add_argument("--bin-dir", dest="bin_dir", help="Directory containing qwen4_ventuno and libqwen4_skel.so")
     ap.add_argument("--port", type=int, default=8765, help="HTTP/SSE server port (default: 8765)")
     ap.add_argument("--bind", default="127.0.0.1", help="Bind IP address (default: 127.0.0.1; use 0.0.0.0 for LAN)")
@@ -952,7 +1089,7 @@ def main(argv: List[str]) -> int:
 
     cfg = LaunchConfig(
         bin_dir=detect_bin_dir(args.bin_dir),
-        model_dir=detect_model_dir(args.model_dir),
+        model_dir=detect_model_dir(args.model_dir, args.model),
         port=args.port,
         bind=args.bind,
         preload=not args.no_preload,
