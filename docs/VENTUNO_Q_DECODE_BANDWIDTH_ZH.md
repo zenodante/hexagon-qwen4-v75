@@ -196,3 +196,25 @@ VENTUNO Q 实机全模型 A/B（`qwen4_dense_q4.bin`，`--cache-mb 2048 --t2-mb 
 | MTP `K=2` C（96 tok） | `16.28 tok/s` (`lm 6.5ms`, `verify 131.0ms/r`) | **`18.47 tok/s`** (`lm 3.9ms`, `verify 121.4ms/r`) | `lm_head -40.0%`, **`+13.5%`** |
 
 至此，Step 1 + Step 2A + Step 2B 已将全部稠密矩阵与 248K `lm_head` 全部推上 **42~47 GB/s（82~92% LPDDR5 峰值）**，JSON/C 解码已突破 **18.5~19.7 tok/s**。剩余最大瓶颈已完全聚焦于 `moe_iow`（`12~16 ms/tok`，即 Step 3 跨层专家 I/O 调度）与 `MTP K=2` 批验证深度天花板（即 Step 4 NPU DFlash-2 + 动态验证长度 `B=4..6`）。
+
+## 06 STBLarge 专家 I/O 调度重排、片级流水计算与跨层 `L+1` 预取（Step 3）
+
+针对 Step 2A 缩短同层 `hc + la_proj` 阴影窗口（`~1.8 ms -> ~0.9 ms`）后显露的 `moe_iow`（`14~16 ms/tok` @ `k=4+eq4`、`44 ms/tok` @ `k=8`），在 [qwen4_batch.h](../src/qwen4_batch.h) 与 [qwen4_engine.c](../src/qwen4_engine.c) 实现了三项无损协同优化（支持 `Q4_IO_COORD=0` / `Q4_L1_LOOKAHEAD=0` 一键消融开关）：
+
+1. **即时结算与候选片级秒取消（Immediate Settlement）**：将 `spec_pure_io_worker` 拆分为 3 个天然 `4 KiB O_DIRECT` 对齐的 `576 KiB` 投影片（`gate / up / down`），并增加每候选原子的 `needed[s]` 与 `piece_mask[s]`。真实路由结束的瞬间（先于 slot 分配与 NPU 提交）即刻对所有未命中候选置 `needed[s]=0`（若零命中直接置 `cancel=1`），立即丢弃未启动的错判预取片，不再让需求 miss 苦等错判预取耗尽 NVMe 带宽；
+2. **冷专家片级流水计算（Piece-wise Streaming `gate -> up+SwiGLU -> down`）**：`batch_miss_pure_io_worker` 按 3 片 `576 KiB` 投递 NVMe 并发读，CPU 工作线程（`f1a_cpu_moe_worker` + `moe_compute_one_uniq_pw`）优先认领已完成片数最多的专家，且**只要 `gate` 片到达（33% I/O 完成）即刻开算 `gate_proj`**、`up` 片到达即算 `up_proj + SwiGLU + quantize(h)`，将 67% 的冷专家计算完全隐藏在 `down` 片的 NVMe 读取背后（支持多专家池与单冷专家 `row_pool` 4 核并发，rank-stride 归约保持严格确定性）；
+3. **温层空闲窗口 `L+1` 跨层前瞻预取与精修**：当第 `l` 层（`l >= 1`）为全 RAM 温命中层（0 miss、0 延迟拷贝、NVMe 空闲）时，在提交 NPU `MOE_Q4_BATCH` 后即刻用 `H_post_attn` 启动第 `l+1` 层冷专家预取，将预取阴影窗口从单层 `Attn`（`~0.9 ms`）翻倍至 `MoE(l) + Attn(l+1)`（`~1.7 ms`）；抵达 `attn_hc(l+1)` 后再基于精确 `H_{l+1}` 原地精修（命中保活、偏离秒取消、完结后增量追加新候选，100% 无数据竞争）。
+
+VENTUNO Q 实机全模型 A/B（`qwen4_dense_q4.bin`，`--cache-mb 2048 --t2-mb 2048 --prewarm`，`Q4_IO_COORD=0` vs `1`，日志归档于 `results/2026-12-14/step3-io-coord/`）：
+
+| 测试场景 | Step 2B (`IO_COORD=0`) | Step 3 (`IO_COORD=1`) | 关键指标变化 |
+| --- | ---: | ---: | ---: |
+| EN 消融（`k=4+eq4, 96 tok`） | `13.83 tok/s` (`moe_iow 16.4ms`, `verify 108.6ms/r`) | `pw: 15.22` (`13.7ms`) / **`L+1: 16.29 tok/s`** (`11.4ms`, `104.0ms/r`) | **`moe_iow -5.0 ms/tok`**, **`+17.8%`** |
+| EN（`k=4+eq4, 96 tok` 正式对测） | `verify 113.4 ms/r` (`moe_iow 14.4ms`) | **`verify 98.4 ms/r`** (`moe_iow 12.3ms`) | **单轮验证首次破百毫秒 (`-13.2%`)** |
+| ZH（`k=4+eq4, 96 tok`） | `15.69 tok/s` (`64 ms/tok`) | **`16.83 tok/s`** (`59 ms/tok`) | **`+7.3%`** |
+| JSON（`k=4+eq4, 96 tok`） | `15.48 tok/s` (`moe_iow 14.7ms`, `verify 111.4ms/r`) | **`16.67 tok/s`** (`moe_iow 12.2ms`, `verify 101.1ms/r`) | **`moe_iow -2.5ms`**, **`+7.7%`** |
+| C（`k=4+eq4, 96 tok`） | `verify 122.3 ms/r` (`moe_iow 15.6ms`) | **`verify 118.0 ms/r`** (`moe_iow 14.8ms`) | `verify -4.3 ms/r` |
+| EN **`top-k 8` 全专家无损**（64 tok） | `9.54 tok/s` (`moe_iow 44.3ms`, `moe_io 53.2ms`) | **`10.68 tok/s`** (`moe_iow 36.1ms`, `moe_io 46.3ms`) | **`moe_iow -8.2 ms/tok (-18.5%)`**, **`+12.0%`** |
+| 2K Direct FP16 HMX Prefill（冷机） | `145.04 tok/s` (`fallback=0`) | **`144.25 tok/s`** (`fallback=0`, `Gen IDs` 精确一致) | 零回退 |
+
+至此，单轮 `B=3` 验证延迟已被压至 **`98~104 ms/round`**，每增加 1 个批验证列（`B=3 -> B=4..6`）的边际稠密 + `lm_head` 开销近乎为零。最后一步 Step 4 将把 `DFlash-2` 5 层并行草稿模型迁上 Hexagon `Q4_OP_Q4_TILE32_DMA` 并接入 STBLarge 在线动态验证深度决策，打破 `MTP K=2` 的 `avg <= 2.4 tok/r` 天花板。
