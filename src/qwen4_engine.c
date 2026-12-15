@@ -32,6 +32,8 @@
 #include <sys/syscall.h>
 #endif
 
+#include "q4_tile32.h"
+
 #ifdef Q4_HAS_HEXAGON_NPU
 #include <dlfcn.h>
 #include "q4_npu_cmd.h"
@@ -629,6 +631,7 @@ typedef struct {
     int in_dim;
     int bits;       /* 4, 6, or 8 */
     int group_size; /* 32, 64, or 128 */
+    uint32_t tile32_va; /* non-zero if packed in-place in 32-row lane-parallel tile32 layout */
 } qmat_t;
 
 /* ---------------- Dense Binary Loader (CPU mmap OR Zero-Copy NPU Chunked rpcmem) ---------------- */
@@ -638,6 +641,7 @@ typedef struct {
     uint64_t size;
     uint8_t *host_ptr;
     uint32_t dsp_va;
+    uint8_t  is_tile32;
 } dense_ent_t;
 
 typedef struct {
@@ -965,6 +969,65 @@ static void lm_scatter_repack_worker(int tid, int nt, void *vctx) {
     }
 }
 
+typedef struct {
+    const uint8_t  *W;
+    const uint16_t *S;
+    const uint16_t *B;
+    uint32_t M, K;
+    uint8_t *dst;
+} t32_pack_ctx_t;
+
+static void t32_pack_worker(int tid, int nt, void *vctx) {
+    const t32_pack_ctx_t *c = (const t32_pack_ctx_t *)vctx;
+    const uint32_t n_tiles = c->M >> 5;
+    const uint32_t ng = c->K >> 6;
+    const size_t row_w_stride = (size_t)(c->K >> 1);
+    const size_t row_sb_stride = (size_t)ng;
+    const uint32_t t0 = (n_tiles * (uint32_t)tid) / (uint32_t)nt;
+    const uint32_t t1 = (n_tiles * (uint32_t)(tid + 1)) / (uint32_t)nt;
+    for (uint32_t t = t0; t < t1; t++) {
+        const uint32_t row0 = t << 5;
+        for (uint32_t g = 0; g < ng; g++) {
+            uint8_t *grp = c->dst + ((size_t)t * ng + g) * Q4_T32_GRP_BYTES;
+            uint16_t *sb_out = (uint16_t *)(grp + Q4_T32_W_PER_GRP);
+            for (uint32_t r = 0; r < 32u; r++) {
+                const uint32_t row = row0 + r;
+                const uint8_t *w_src = c->W + (size_t)row * row_w_stride + (size_t)g * 32u;
+                for (uint32_t p = 0; p < 8u; p++) {
+                    uint8_t *w_dst = grp + (size_t)p * 128u + (size_t)r * 4u;
+                    const uint8_t *src4 = w_src + (size_t)p * 4u;
+                    w_dst[0] = src4[0]; w_dst[1] = src4[1];
+                    w_dst[2] = src4[2]; w_dst[3] = src4[3];
+                }
+                sb_out[r]       = c->S[(size_t)row * row_sb_stride + g];
+                sb_out[32u + r] = c->B[(size_t)row * row_sb_stride + g];
+            }
+        }
+    }
+}
+
+static int match_tile32_dense_shape(const char *wname, uint32_t *out_M, uint32_t *out_K) {
+    static const struct { const char *suf; uint32_t M, K; } specs[] = {
+        { ".in_proj_qkv.weight",           8192u, 2048u },
+        { ".in_proj_z.weight",             4096u, 2048u },
+        { ".out_proj.weight",              2048u, 4096u },
+        { ".q_proj.weight",                8192u, 2048u },
+        { ".o_proj.weight",                2048u, 4096u },
+        { ".input_mix_weight_down.weight",  256u, 8192u },
+        { ".input_mix_weight_up.weight",   8192u,  256u },
+    };
+    const size_t nlen = strlen(wname);
+    for (size_t i = 0; i < sizeof(specs) / sizeof(specs[0]); i++) {
+        const size_t slen = strlen(specs[i].suf);
+        if (nlen >= slen && strcmp(wname + nlen - slen, specs[i].suf) == 0) {
+            *out_M = specs[i].M;
+            *out_K = specs[i].K;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int is_npu_dense_tensor(const char *name, int direct_fp16) {
     if (strstr(name, "index_qk_proj.") || strstr(name, "mlp.gate.weight")) return direct_fp16;
     if (strstr(name, "lm_head.")) return 0;      /* handled separately as 2-half planar 6-bit */
@@ -1144,24 +1207,72 @@ static int dense_load_npu(dense_file_t *df, const char *dir, const char *path, n
     }
 
     const size_t CHUNK_SZ = 256ULL * 1024 * 1024;
+    /* In-place 32-row lane-parallel tile32 packing for Q4 g64 dense projections (0 extra RAM/IOVA). */
+    int enable_tile32 = 0;
+#if defined(Q4_LINUX_NPU) && defined(Q4_EXPERIMENTAL_HMX)
+    {
+        const char *ev = getenv("Q4_TILE32_DENSE");
+        enable_tile32 = (direct_fp16 && (!ev || atoi(ev) != 0)) ? 1 : 0;
+    }
+#endif
+    int *t32_s_idx = (int *)malloc((size_t)df->n_ents * sizeof(int));
+    int *t32_b_idx = (int *)malloc((size_t)df->n_ents * sizeof(int));
+    uint32_t *t32_M = (uint32_t *)calloc((size_t)df->n_ents, sizeof(uint32_t));
+    uint32_t *t32_K = (uint32_t *)calloc((size_t)df->n_ents, sizeof(uint32_t));
+    uint8_t *t32_skip = (uint8_t *)calloc((size_t)df->n_ents, 1);
+    for (int i = 0; i < df->n_ents; i++) { t32_s_idx[i] = -1; t32_b_idx[i] = -1; }
+    if (enable_tile32) {
+        for (int i = 0; i < df->n_ents; i++) {
+            const dense_ent_t *ew = &df->ents[i];
+            if (!is_npu_dense_tensor(ew->name, direct_fp16)) continue;
+            if (pack_sh_exp && strstr(ew->name, ".mlp.shared_expert.")) continue;
+            uint32_t M = 0, K = 0;
+            if (!match_tile32_dense_shape(ew->name, &M, &K)) continue;
+            const uint64_t exp_w  = ((uint64_t)M * K) >> 1;
+            const uint64_t exp_sb = (uint64_t)M * (K >> 6) * 2ULL;
+            if (ew->size != exp_w) continue;
+            char sname[192], bname[192];
+            size_t plen = strlen(ew->name) - 7; /* strip ".weight" */
+            if (plen >= 180) continue;
+            memcpy(sname, ew->name, plen); strcpy(sname + plen, ".scales");
+            memcpy(bname, ew->name, plen); strcpy(bname + plen, ".biases");
+            int is = dense_find_idx_opt(df, sname);
+            int ib = dense_find_idx_opt(df, bname);
+            if (is < 0 || ib < 0 || df->ents[is].size != exp_sb || df->ents[ib].size != exp_sb) continue;
+            t32_s_idx[i] = is;
+            t32_b_idx[i] = ib;
+            t32_M[i] = M;
+            t32_K[i] = K;
+            t32_skip[is] = 1;
+            t32_skip[ib] = 1;
+        }
+    }
+
     size_t total_need = pack_sh_exp ? ((size_t)Q4_LAYERS * Q4_EXPERT_STRIDE) : 0ULL;
     for (int i = 0; i < df->n_ents; i++) {
         dense_ent_t *e = &df->ents[i];
         if (!is_npu_dense_tensor(e->name, direct_fp16)) continue;
         if (pack_sh_exp && strstr(e->name, ".mlp.shared_expert.")) continue;
-        total_need += (e->size + 127ULL) & ~127ULL;
+        if (t32_skip[i]) continue;
+        size_t sz = (t32_M[i] > 0u) ? q4_tile32_mat_bytes(t32_M[i], t32_K[i]) : (size_t)e->size;
+        total_need += (sz + 127ULL) & ~127ULL;
     }
     size_t rem_need = total_need;
     npu_chunk_t cur = {0};
     size_t cur_pos = 0, cur_usable = 0;
-    int has_cur = 0, npu_tensors = 0, cpu_fallback_tensors = 0;
-    size_t npu_bytes = 0;
+    int has_cur = 0, npu_tensors = 0, cpu_fallback_tensors = 0, t32_packed = 0;
+    size_t npu_bytes = 0, t32_bytes = 0;
+    uint8_t *t32_stage = enable_tile32 ? (uint8_t *)aligned_alloc(128, 10ULL * 1024 * 1024) : NULL;
+    double t32_pack_s = 0.0;
 
     for (int i = 0; i < df->n_ents; i++) {
         dense_ent_t *e = &df->ents[i];
         if (!is_npu_dense_tensor(e->name, direct_fp16)) continue;
         if (pack_sh_exp && strstr(e->name, ".mlp.shared_expert.")) continue;
-        size_t need = (e->size + 127ULL) & ~127ULL;
+        if (t32_skip[i]) continue;
+        const int is_t32 = (t32_M[i] > 0u && t32_stage != NULL);
+        size_t payload_sz = is_t32 ? q4_tile32_mat_bytes(t32_M[i], t32_K[i]) : (size_t)e->size;
+        size_t need = (payload_sz + 127ULL) & ~127ULL;
         if (!has_cur || cur_pos + need > cur_usable) {
             if (has_cur) {
                 npu_flush_chunk_to_dsp(npu, &cur);
@@ -1174,13 +1285,13 @@ static int dense_load_npu(dense_file_t *df, const char *dir, const char *path, n
             }
             if (get_mem_avail_mb() < (long)(reserve_mb + (int)(want_sz >> 20) + 24)) {
                 has_cur = 0;
-                cpu_fallback_tensors++;
+                cpu_fallback_tensors += is_t32 ? 3 : 1;
                 rem_need = (rem_need > need) ? (rem_need - need) : 0ULL;
                 continue;
             }
             if (npu_map_chunk(npu, want_sz, &cur) != 0) {
                 has_cur = 0;
-                cpu_fallback_tensors++;
+                cpu_fallback_tensors += is_t32 ? 3 : 1;
                 rem_need = (rem_need > need) ? (rem_need - need) : 0ULL;
                 continue;
             }
@@ -1188,13 +1299,50 @@ static int dense_load_npu(dense_file_t *df, const char *dir, const char *path, n
             cur_usable = want_sz - 256ULL;
             has_cur    = 1;
         }
-        pread_full(df->fd, cur.host + cur_pos, e->size, (off_t)e->offset);
-        e->host_ptr = cur.host + cur_pos;
-        e->dsp_va   = cur.dsp_va + (uint32_t)cur_pos;
-        cur_pos    += need;
-        rem_need    = (rem_need > need) ? (rem_need - need) : 0ULL;
-        npu_tensors++;
-        npu_bytes  += e->size;
+        if (is_t32) {
+            dense_ent_t *es = &df->ents[t32_s_idx[i]];
+            dense_ent_t *eb = &df->ents[t32_b_idx[i]];
+            size_t w_sz = (size_t)e->size;
+            size_t s_sz = (size_t)es->size;
+            pread_full(df->fd, t32_stage, w_sz, (off_t)e->offset);
+            pread_full(df->fd, t32_stage + w_sz, s_sz, (off_t)es->offset);
+            pread_full(df->fd, t32_stage + w_sz + s_sz, s_sz, (off_t)eb->offset);
+            double tp0 = now_s();
+            t32_pack_ctx_t pc = {
+                t32_stage,
+                (const uint16_t *)(t32_stage + w_sz),
+                (const uint16_t *)(t32_stage + w_sz + s_sz),
+                t32_M[i], t32_K[i], cur.host + cur_pos
+            };
+            if (pool && pool->nt > 1 && t32_M[i] >= 256u) cpu_pool_run(pool, t32_pack_worker, &pc);
+            else t32_pack_worker(0, 1, &pc);
+            t32_pack_s += now_s() - tp0;
+            e->host_ptr  = cur.host + cur_pos;
+            e->dsp_va    = cur.dsp_va + (uint32_t)cur_pos;
+            e->is_tile32 = 1;
+            es->host_ptr = e->host_ptr; es->dsp_va = 0u;
+            eb->host_ptr = e->host_ptr; eb->dsp_va = 0u;
+            cur_pos     += need;
+            rem_need     = (rem_need > need) ? (rem_need - need) : 0ULL;
+            npu_tensors += 3;
+            npu_bytes   += payload_sz;
+            t32_packed++;
+            t32_bytes   += payload_sz;
+        } else {
+            pread_full(df->fd, cur.host + cur_pos, e->size, (off_t)e->offset);
+            e->host_ptr = cur.host + cur_pos;
+            e->dsp_va   = cur.dsp_va + (uint32_t)cur_pos;
+            cur_pos    += need;
+            rem_need    = (rem_need > need) ? (rem_need - need) : 0ULL;
+            npu_tensors++;
+            npu_bytes  += e->size;
+        }
+    }
+    if (t32_stage) free(t32_stage);
+    free(t32_s_idx); free(t32_b_idx); free(t32_M); free(t32_K); free(t32_skip);
+    if (t32_packed > 0) {
+        HEXA_LOG("[NPU-TILE32] Packed %d Q4 dense matrices (%.1f MiB) in-place in %.0f ms (0 extra IOVA)",
+                 t32_packed, t32_bytes / (1024.0 * 1024.0), t32_pack_s * 1000.0);
     }
     if (pack_sh_exp) {
         int sh_packed_layers = 0;
@@ -1278,7 +1426,12 @@ static qmat_t dense_qmat_opt(const dense_file_t *df, const char *prefix, int out
     m.w = (const uint32_t *)df->ents[iw].host_ptr;
     m.s = (const uint16_t *)df->ents[is].host_ptr;
     m.b = (const uint16_t *)df->ents[ib].host_ptr;
-    if (df->ents[iw].dsp_va && df->ents[is].dsp_va && df->ents[ib].dsp_va) {
+    if (df->ents[iw].is_tile32 && df->ents[iw].dsp_va) {
+        m.w_va = df->ents[iw].dsp_va;
+        m.s_va = 0u;
+        m.b_va = 0u;
+        m.tile32_va = df->ents[iw].dsp_va;
+    } else if (df->ents[iw].dsp_va && df->ents[is].dsp_va && df->ents[ib].dsp_va) {
         m.w_va = df->ents[iw].dsp_va;
         m.s_va = df->ents[is].dsp_va;
         m.b_va = df->ents[ib].dsp_va;
@@ -1307,7 +1460,12 @@ static qmat_t dense_qmat(const dense_file_t *df, const char *prefix, int out_dim
     m.s = (const uint16_t *)df->ents[is].host_ptr;
     m.b = (const uint16_t *)df->ents[ib].host_ptr;
     /* Only enable NPU path if ALL 3 tensors (W, S, B) are zero-copy mapped in DSP VA space */
-    if (df->ents[iw].dsp_va && df->ents[is].dsp_va && df->ents[ib].dsp_va) {
+    if (df->ents[iw].is_tile32 && df->ents[iw].dsp_va) {
+        m.w_va = df->ents[iw].dsp_va;
+        m.s_va = 0u;
+        m.b_va = 0u;
+        m.tile32_va = df->ents[iw].dsp_va;
+    } else if (df->ents[iw].dsp_va && df->ents[is].dsp_va && df->ents[ib].dsp_va) {
         m.w_va = df->ents[iw].dsp_va;
         m.s_va = df->ents[is].dsp_va;
         m.b_va = df->ents[ib].dsp_va;
@@ -2005,6 +2163,58 @@ static void gemv_q6_g64_slice(int tid, int nt, void *vctx) {
     }
 }
 
+static void gemv_q4_tile32_slice(int tid, int nt, void *vctx) {
+    const gemv_ctx_t *c = (const gemv_ctx_t *)vctx;
+    const qmat_t *m = c->m;
+    const int M = m->out_dim, K = m->in_dim, ng = K >> 6;
+    const int r0 = (M * tid) / nt, r1 = (M * (tid + 1)) / nt;
+    const uint8_t *base = (const uint8_t *)m->w;
+    const xq_cpu_t *xq = c->xq;
+
+    for (int row = r0; row < r1; row++) {
+        const int t = row >> 5, r = row & 31;
+        const uint8_t *tbase = base + (size_t)t * (size_t)ng * Q4_T32_GRP_BYTES;
+        float acc = 0.0f;
+#if defined(Q4_HAS_ARM_DOT)
+        const uint8x16_t mask0f = vdupq_n_u8(0x0f);
+        for (int g = 0; g < ng; g++) {
+            const uint8_t *grp = tbase + (size_t)g * Q4_T32_GRP_BYTES;
+            const uint16_t *sb = (const uint16_t *)(grp + Q4_T32_W_PER_GRP);
+            uint32_t w32[8] __attribute__((aligned(16)));
+            for (int p = 0; p < 8; p++) w32[p] = *(const uint32_t *)(grp + (size_t)p * 128u + (size_t)r * 4u);
+            const uint8_t *wg = (const uint8_t *)w32;
+            const int8_t  *qg = xq->q + g * 64;
+            uint8x16_t r0v = vld1q_u8(wg), r1v = vld1q_u8(wg + 16);
+            uint8x16x2_t z0 = vzipq_u8(vandq_u8(r0v, mask0f), vshrq_n_u8(r0v, 4));
+            uint8x16x2_t z1 = vzipq_u8(vandq_u8(r1v, mask0f), vshrq_n_u8(r1v, 4));
+            int32x4_t vd0 = q4_usdot_u4_6(vdupq_n_s32(0), z0.val[0], vld1q_s8(qg +  0));
+            int32x4_t vd1 = q4_usdot_u4_6(vdupq_n_s32(0), z0.val[1], vld1q_s8(qg + 16));
+            vd0 = q4_usdot_u4_6(vd0, z1.val[0], vld1q_s8(qg + 32));
+            vd1 = q4_usdot_u4_6(vd1, z1.val[1], vld1q_s8(qg + 48));
+            int32_t dot = vaddvq_s32(vaddq_s32(vd0, vd1));
+            acc += (bf16_to_f32(sb[r]) * xq->sc[g]) * (float)dot + bf16_to_f32(sb[32 + r]) * xq->sx[g];
+        }
+#else
+        const float *x = c->x; (void)xq;
+        for (int g = 0; g < ng; g++) {
+            const uint8_t *grp = tbase + (size_t)g * Q4_T32_GRP_BYTES;
+            const uint16_t *sb = (const uint16_t *)(grp + Q4_T32_W_PER_GRP);
+            float sc = bf16_to_f32(sb[r]), bi = bf16_to_f32(sb[32 + r]), sw = 0.0f, sx = 0.0f;
+            for (int p = 0; p < 8; p++) {
+                const uint8_t *w4 = grp + (size_t)p * 128u + (size_t)r * 4u;
+                for (int j = 0; j < 4; j++) {
+                    int idx = g * 64 + p * 8 + j * 2;
+                    sw += (float)(w4[j] & 0x0f) * x[idx] + (float)(w4[j] >> 4) * x[idx + 1];
+                    sx += x[idx] + x[idx + 1];
+                }
+            }
+            acc += sc * sw + bi * sx;
+        }
+#endif
+        c->y[row] = acc;
+    }
+}
+
 static void qmat_gemv_cpu(cpu_pool_t *pool, const qmat_t *m, const float *x, float *y) {
     xq_cpu_t xq;
 #if defined(Q4_HAS_ARM_DOT)
@@ -2015,7 +2225,7 @@ static void qmat_gemv_cpu(cpu_pool_t *pool, const qmat_t *m, const float *x, flo
         if (m->out_dim < 64) gemv_q8_slice(0, 1, &ctx);
         else cpu_pool_run(pool, gemv_q8_slice, &ctx);
     } else if (m->bits == 4) {
-        cpu_pool_run(pool, gemv_q4_g64_slice, &ctx);
+        cpu_pool_run(pool, m->tile32_va ? gemv_q4_tile32_slice : gemv_q4_g64_slice, &ctx);
     } else if (m->bits == 6) {
         cpu_pool_run(pool, gemv_q6_g64_slice, &ctx);
     }
@@ -2632,11 +2842,12 @@ static void npu_dispatch_gemv_sub(npu_ctx_t *npu, uint32_t op, int K, int gs,
     cmd.gemv.in_dim = (uint32_t)K;
     cmd.gemv.group_size = (uint32_t)gs;
     cmd.gemv.n_mats = (uint32_t)n;
+    cmd.gemv.batch = 1u;
     cmd.gemv.x_off = Q4_NPU_IO_X_OFF;
     uint32_t y_off = Q4_NPU_IO_Y_OFF;
     for (int i = 0; i < n; i++) {
         cmd.gemv.mats[i] = (q4_mat_desc_t){ mats[i]->w_va, mats[i]->s_va, mats[i]->b_va, (uint32_t)mats[i]->out_dim, y_off };
-        y_off += (((uint32_t)mats[i]->out_dim * 4u) + 63u) & ~63u;
+        y_off += (((uint32_t)mats[i]->out_dim * 4u) + 127u) & ~127u;
     }
     struct q4_dq_buffer txb = { (uint32_t)npu->io_fd, (uint32_t)(K * 4), Q4_NPU_IO_X_OFF,
                                 Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
@@ -2668,7 +2879,8 @@ static void qmat_gemv_batch(q4_model_t *m, const float *x, int n_mats, const qma
             }
         }
         if (n4 > 0) {
-            npu_dispatch_gemv_sub(&m->npu, Q4_OP_Q4_GEMV, q4_m[0]->in_dim, 64, n4, q4_m, q4_y, x, x_flushed);
+            uint32_t op4 = (q4_m[0]->tile32_va != 0u) ? Q4_OP_Q4_TILE32_DMA : Q4_OP_Q4_GEMV;
+            npu_dispatch_gemv_sub(&m->npu, op4, q4_m[0]->in_dim, 64, n4, q4_m, q4_y, x, x_flushed);
             x_flushed = 1;
         }
         if (n8 > 0) {
@@ -2687,10 +2899,58 @@ static inline void qmat_gemv1(q4_model_t *m, const qmat_t *mat, const float *x, 
 }
 
 #ifdef Q4_HAS_HEXAGON_NPU
+static void npu_preload_vtcm(npu_ctx_t *npu, uint32_t src_va, uint32_t bytes) {
+    static int s_pre = -1;
+    if (s_pre < 0) {
+        const char *ev = getenv("Q4_VTCM_PRELOAD");
+        s_pre = (ev && atoi(ev) != 0) ? 1 : 0;
+    }
+    if (!s_pre || !npu->enabled || !src_va || !bytes) return;
+    q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.preload.op     = Q4_OP_PRELOAD_VTCM;
+    cmd.preload.src_va = src_va;
+    cmd.preload.bytes  = bytes;
+    npu_dq_call(npu, &cmd, NULL, 0);
+}
+
+static void npu_submit_q4_tile32_multi(npu_ctx_t *npu, const qmat_t *const *mats, int n_mats,
+                                       const float *x_all, int B) {
+    const int K = mats[0]->in_dim;
+    const size_t x_bytes = (size_t)B * (size_t)K * sizeof(float);
+    memcpy(npu->io_buf + Q4_NPU_IO_X_OFF, x_all, x_bytes);
+    q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.gemv.op         = Q4_OP_Q4_TILE32_DMA;
+    cmd.gemv.in_dim     = (uint32_t)K;
+    cmd.gemv.group_size = 64u;
+    cmd.gemv.n_mats     = (uint32_t)n_mats;
+    cmd.gemv.x_off      = Q4_NPU_IO_X_OFF;
+    cmd.gemv.batch      = (uint32_t)B;
+    uint32_t y_off = Q4_NPU_IO_Y_OFF;
+    for (int i = 0; i < n_mats; i++) {
+        cmd.gemv.mats[i] = (q4_mat_desc_t){ mats[i]->tile32_va, 0u, 0u, (uint32_t)mats[i]->out_dim, y_off };
+        y_off += (((uint32_t)B * (uint32_t)mats[i]->out_dim * 4u) + 127u) & ~127u;
+    }
+    struct q4_dq_buffer txb = { (uint32_t)npu->io_fd, (uint32_t)x_bytes, Q4_NPU_IO_X_OFF,
+                                Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+    npu_dq_submit(npu, &cmd, &txb, 1);
+}
+
+static void npu_finish_q4_tile32_multi(npu_ctx_t *npu, const qmat_t *const *mats, int n_mats,
+                                       float *const *ys, int B) {
+    npu_dq_wait(npu);
+    uint32_t y_off = Q4_NPU_IO_Y_OFF;
+    for (int i = 0; i < n_mats; i++) {
+        size_t y_bytes = (size_t)B * (size_t)mats[i]->out_dim * sizeof(float);
+        memcpy(ys[i], npu->io_buf + y_off, y_bytes);
+        y_off += (((uint32_t)y_bytes) + 127u) & ~127u;
+    }
+}
+
 static void npu_submit_gemv1_ex(npu_ctx_t *npu, const qmat_t *mat, const float *x, int stream_weights) {
     uint32_t op = (mat->bits == 4) ? Q4_OP_Q4_GEMV : Q4_OP_Q8_GEMV;
+    if (mat->tile32_va != 0u) op = Q4_OP_Q4_TILE32_DMA;
 #if defined(Q4_LINUX_NPU) && defined(Q4_EXPERIMENTAL_HMX)
-    if (stream_weights && op == Q4_OP_Q4_GEMV && mat->group_size == 64) op = Q4_OP_Q4_GEMV_DMA;
+    else if (stream_weights && op == Q4_OP_Q4_GEMV && mat->group_size == 64) op = Q4_OP_Q4_GEMV_DMA;
 #else
     (void)stream_weights;
 #endif
@@ -2700,6 +2960,7 @@ static void npu_submit_gemv1_ex(npu_ctx_t *npu, const qmat_t *mat, const float *
     cmd.gemv.in_dim = (uint32_t)mat->in_dim;
     cmd.gemv.group_size = (uint32_t)mat->group_size;
     cmd.gemv.n_mats = 1;
+    cmd.gemv.batch = 1;
     cmd.gemv.x_off = Q4_NPU_IO_X_OFF;
     cmd.gemv.mats[0] = (q4_mat_desc_t){ mat->w_va, mat->s_va, mat->b_va, (uint32_t)mat->out_dim, Q4_NPU_IO_Y_OFF };
     struct q4_dq_buffer txb = { (uint32_t)npu->io_fd, (uint32_t)(mat->in_dim * 4), Q4_NPU_IO_X_OFF,
@@ -2719,7 +2980,8 @@ static void npu_finish_gemv1(npu_ctx_t *npu, int out_dim, float *y) {
 static void npu_submit_hc_collapse(npu_ctx_t *npu, const hc_weights_t *hc, const float *Hn, int want_inj) {
     memcpy(npu->io_buf + Q4_NPU_IO_X_OFF, Hn, (size_t)Q4_CD * sizeof(float));
     q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
-    cmd.hc.op        = Q4_OP_HC_COLLAPSE;
+    cmd.hc.op        = (hc->down.tile32_va && hc->up.tile32_va) ? Q4_OP_HC_TILE32_DMA : Q4_OP_HC_COLLAPSE;
+    cmd.hc.batch     = 1u;
     cmd.hc.down_w_va = hc->down.w_va;
     cmd.hc.down_s_va = hc->down.s_va;
     cmd.hc.down_b_va = hc->down.b_va;
@@ -2751,7 +3013,7 @@ static void npu_submit_hc_collapse_batch_ex(npu_ctx_t *npu, const hc_weights_t *
     size_t x_bytes = (size_t)B * Q4_CD * sizeof(float);
     memcpy(npu->io_buf + Q4_NPU_IO_X_OFF, Hn_all, x_bytes);
     q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
-    cmd.hc.op        = Q4_OP_HC_COLLAPSE_BATCH;
+    cmd.hc.op        = (hc->down.tile32_va && hc->up.tile32_va) ? Q4_OP_HC_TILE32_DMA : Q4_OP_HC_COLLAPSE_BATCH;
     cmd.hc.batch     = (uint32_t)B;
     cmd.hc.down_w_va = hc->down.w_va;
     cmd.hc.down_s_va = hc->down.s_va;
@@ -2949,7 +3211,7 @@ static void hc_collapse_cpu(q4_model_t *m, const hc_weights_t *hc, const float *
 static void hc_collapse(q4_model_t *m, const hc_weights_t *hc, const float *H,
                         float *Hn_scratch, float *x_in, float *inj_out) {
 #ifdef Q4_HAS_HEXAGON_NPU
-    if (m->npu_hc && m->npu.enabled && m->npu.dense_npu &&
+    if ((m->npu_hc || hc->down.tile32_va) && m->npu.enabled && m->npu.dense_npu &&
         hc->down.w_va && hc->down.bits == 4 && hc->up.w_va && hc->up.bits == 4 &&
         (!inj_out || hc->inject.w_va)) {
         rmsnorm_0centered(H, hc->hc_norm, Q4_CD, Q4_D, Hn_scratch);
@@ -3428,7 +3690,24 @@ static void run_linear_attn_ex(q4_model_t *m, int l, const float *x, float *out,
     double t0 = now_s();
     float qkv[Q4_LA_QKV_DIM], z[Q4_LA_Z_DIM], a[Q4_LA_HV], b[Q4_LA_HV];
 #ifdef Q4_HAS_HEXAGON_NPU
-    if (m->npu.enabled && m->npu.dense_npu && lw->la_qkv.w_va) {
+    if (m->npu.enabled && m->npu.dense_npu && lw->la_qkv.tile32_va && lw->la_z.tile32_va) {
+        /* Merged 42+ GB/s Tile32+DMA la_qkv + la_z in 1 DSP call while CPU computes tiny la_a + la_b! */
+        const qmat_t *ms2[2] = { &lw->la_qkv, &lw->la_z };
+        float *ys2[2]        = { qkv, z };
+        npu_submit_q4_tile32_multi(&m->npu, ms2, 2, x, 1);
+        xq_cpu_t xq;
+#if defined(Q4_HAS_ARM_DOT)
+        quantize_x_cpu(x, Q4_D, 64, &xq);
+#endif
+        gemv_ctx_t ca = { &lw->la_a, x, &xq, a }, cb = { &lw->la_b, x, &xq, b };
+        gemv_q8_slice(0, 1, &ca);
+        gemv_q8_slice(0, 1, &cb);
+        npu_finish_q4_tile32_multi(&m->npu, ms2, 2, ys2, 1);
+        if (lw->la_out.tile32_va) {
+            npu_preload_vtcm(&m->npu, lw->la_out.tile32_va,
+                             (uint32_t)q4_tile32_mat_bytes((uint32_t)lw->la_out.out_dim, (uint32_t)lw->la_out.in_dim));
+        }
+    } else if (m->npu.enabled && m->npu.dense_npu && lw->la_qkv.w_va) {
         /* Dual-Chip Concurrent Projection: Hexagon v79 computes la_qkv (8MB) while Oryon CPU computes la_z (4MB)+a+b! */
         npu_submit_gemv1_ex(&m->npu, &lw->la_qkv, x, 1);
         xq_cpu_t xq;
@@ -4267,6 +4546,10 @@ static void run_full_attn(q4_model_t *m, int l, const float *x, float *out) {
         gemv_triple_ctx_t cp = { &lw->fa_k, &lw->fa_v, has_qsa ? &lw->qsa_qk : NULL, x, &xq, k, v, qsa_qk };
         cpu_pool_run(&m->pool, gemv_fa_kvqsa_slice, &cp);
         npu_finish_gemv1(&m->npu, Q4_FA_HQ * Q4_FA_HD * 2, qg);
+        if (lw->fa_o.tile32_va) {
+            npu_preload_vtcm(&m->npu, lw->fa_o.tile32_va,
+                             (uint32_t)q4_tile32_mat_bytes((uint32_t)lw->fa_o.out_dim, (uint32_t)lw->fa_o.in_dim));
+        }
     } else
 #endif
     {
