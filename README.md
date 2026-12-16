@@ -14,7 +14,7 @@ Full port details, hardware verification (`test_v75_verify`), and step-by-step r
 | :---: | :---: | :---: | :---: | :---: | :---: |
 | `k=4 + Eq. 4` + Dual-BF16 + Dual-Chip Decode | Stock `k=8` + Dual-BF16 + Dual-Chip Decode | Leviathan Lossless Sampling (`+36%`) | 2K Direct FP16 HMX Prefill | Q4 HMX (`2.37 s`) / Q8 (`3.83 s`) | `849271` @ 16K (`9.77 tok/s` dec) |
 
-The default `fast` preset uses all eight CPU cores alongside Hexagon v75 (`4×A78C` compute + `4×A55` async NVMe I/O & cache transfers; leave CPUs `0–7` unpinned), Direct FP16 HMX prefill and Q4 ViT, a 55/45 `lm_head` split, the bilingual EN/ZH MTP shortlist, Dual-BF16 NVMe offload (`0 MB` extra RAM), and automatic Tier-1 hot-expert pre-warm.
+The default `v75` text preset uses four A78C compute threads and four A55 I/O workers alongside Hexagon v75. It enables Direct FP16 HMX prefill, the full-NPU Q6 Tile32 output head, the bilingual EN/ZH MTP shortlist, and Tier-1 hot-expert prewarm. [Current default and board measurements (中文)](docs/VENTUNO_Q_PERFORMANCE_ZH.md)
 
 The VENTUNO Q HMX build defaults to Direct FP16 prefill (`Q4_PREFILL_HMX=fp16`). Set `Q4_PREFILL_HMX=on` to use balanced-base-7 integer reconstruction, or `Q4_PREFILL_HMX=off` to disable HMX prefill. The balanced-base-7 2K Fast control measured 60.51 tok/s with hidden-state checks enabled. Direct FP16 rounding can change logits and expert routing. [Board results and reproduction guide (中文)](docs/VENTUNO_Q_PREFILL_ZH.md#direct-fp16-hmx-预填充)
 
@@ -75,32 +75,33 @@ cd ~/hexagon-qwen4
 
 Use **0** to download and pack the base model, MTP and vision weights, or to download the optional BF16 tables and Loop sidecar. Use **d** to choose your NVMe folder or point to an existing packed model. The launcher remembers that folder. Enabled presets reflect the files on disk, and unavailable presets show the missing weights. Use the arrow keys or a shortcut to select a combination, then press **Enter** to start the server. The base install needs about 72 GB of free space while packing. If the destination already contains a partial pack of unknown origin, the launcher installs the new pack in a subfolder and selects it. Loop packing uses NumPy.
 
-**Step 2B** (shortcut **z**) is the default launcher preset. It uses Q4 dense weights and experts, `top-k=4` with Eq. 4, a Q6 Tile32 output head fully on the v75 NPU, four CPU threads, 2048 MiB apiece for the two expert cache tiers, and Tier-1 prewarm. Text generation uses MTP `K=2` and SAM with up to three drafts. The preset disables the Step 3 expert I/O coordinator and lookahead to match the Step 2B path.
+**VENTUNO Q Fast Text** (`v75`, shortcut **u**) is the default launcher preset. It uses Q4 dense weights and experts, `top-k=4` with Eq. 4, a Q6 Tile32 output head fully on the NPU, four CPU threads, a 2048 MiB Tier-1 cache with prewarm, and an elastic Tier-2 cache with a 6144 MiB limit. It enables Step 3 expert I/O coordination and lookahead. Text generation uses MTP `K=2` and SAM with up to three drafts.
 
-With automatic model discovery, Step 2B prefers the Obliterated pack and uses Q8 embedding and Q4 Engram when those tables are available. It uses BF16 tables when the corresponding quantized files are absent. The selected or remembered model directory takes precedence over automatic discovery. Use `--model stock` for the unmodified weight pack.
+Automatic model discovery for `v75` prefers the unmodified Stock pack and its BF16 tables when available. The selected or remembered model directory takes precedence. Use `--model stock` to select that pack explicitly. The `step2b` reference (shortcut **z**) uses the original two 2048 MiB cache requests and prefers the Obliterated pack with Q8 embedding and Q4 Engram. The `fast` preset includes vision.
 
-The historical **19.74 tok/s** was a single greedy CLI run with 56 of 61 drafts accepted. Its output was a comma-separated number sequence. Two reruns with the archived binary and the same input token IDs generated different text at **14.98** and **15.78 tok/s**. [Step 2B benchmark and Step 3 comparison](docs/VENTUNO_Q_DECODE_BANDWIDTH_ZH.md)
+On the unmodified Stock weights, `v75` averaged **16.87 tok/s** across four greedy API tasks, up from **12.89 tok/s** with the previous default settings on the same engine and weights. [Historical optimization attempts and board A/B (中文)](docs/VENTUNO_Q_PERFORMANCE_ZH.md)
 
 ```bash
-# Start the Step 2B server or preview its launch settings.
-./qwen4-serve --preset step2b
+# Start the v75 text server or preview its launch settings.
+./qwen4-serve --preset v75
 ./qwen4-serve --dry-run
 
-# Use Step 2B with the unmodified weight pack, or select Fast Daily.
-./qwen4-serve --preset step2b --model stock
+# Select the unmodified weight pack, the Step 2B reference, or Fast Daily with vision.
+./qwen4-serve --preset v75 --model stock
+./qwen4-serve --preset step2b
 ./qwen4-serve --preset fast --router-bias 0.15
 
 # For a one-shot CLI run, stop the server first and set the packed weights directory.
-export QWEN4_PACKED_DIR=/path/to/qwen4-packed
-Q4_PREFILL_HMX=fp16 Q4_LM_TILE32=1 Q4_SAM=on Q4_SAM_K=3 \
-Q4_SAM_MIN=4 Q4_SAM_COOLDOWN=6 Q4_IO_COORD=0 Q4_L1_LOOKAHEAD=0 \
+export QWEN4_PACKED_DIR=/path/to/qwen4-stock-packed
+Q4_PREFILL_HMX=fp16 Q4_TILE32_DENSE=1 Q4_LM_TILE32=1 Q4_VTCM_PRELOAD=0 \
+Q4_SAM=on Q4_SAM_K=3 Q4_SAM_MIN=4 Q4_SAM_COOLDOWN=6 Q4_IO_COORD=1 Q4_L1_LOOKAHEAD=1 \
 ADSP_LIBRARY_PATH="$PWD;/usr/lib/rfsa/adsp;/usr/share/qcom/qcs8275/Arduino/ventunoq/dsp/cdsp;/dsp/cdsp" \
 ./qwen4_ventuno \
   --dir "$QWEN4_PACKED_DIR" --dense qwen4_dense_q4.bin \
-  --embed qwen4_embed.bin --engram qwen4_engram.bin \
-  --npu --lm-split 100 --threads 4 --cache-mb 2048 --t2-mb 2048 \
-  --top-k 4 --eq4 --mtp 2 --spec-p 2 --prewarm --gen 96 \
-  --prompt "Generate a compact JSON object describing an edge AI board with CPU, NPU, LPDDR5, NVMe, and software stack fields:"
+  --embed qwen4_embed_bf16.bin --engram qwen4_engram_bf16.bin \
+  --npu --lm-split 100 --threads 4 --cache-mb 2048 --t2-mb 6144 \
+  --top-k 4 --eq4 --mtp 2 --spec-p 2 --prewarm --chat --gen 112 \
+  --prompt "Explain how Hexagon HVX executes 4-bit groupwise matrix multiplication."
 ```
 
 To reproduce 2K Fast Direct FP16 prefill on the board, use the matching host executable and DSP skeleton from the same build. For Stock, use `--top-k 8` and omit `--eq4`.

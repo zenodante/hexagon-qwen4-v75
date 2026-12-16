@@ -88,6 +88,9 @@ class Preset:
     vit_split: int        # 0..100
     router_bias: float = 0.0
     requires_loop: bool = False
+    lm_split: Optional[int] = None
+    io_coord: Optional[bool] = None
+    save_hot: bool = True
 
 
 PRESETS: List[Preset] = [
@@ -263,7 +266,7 @@ PRESETS.extend([
 STEP2B_PRESET = Preset(
     key="step2b",
     title="Step 2B (Q6 Tile32 + MTP K=2)",
-    badge="Default",
+    badge="Reference",
     summary="Q4 experts and dense + k=4 Eq. 4 + 100% NPU output head + MTP K=2 + SAM K=3",
     metrics="19.74 tok/s historical CLI peak on one prompt; 14.98–15.78 tok/s on reruns",
     dense="qwen4_dense_q4.bin",
@@ -279,20 +282,33 @@ STEP2B_PRESET = Preset(
     loop_mode="off",
     vision_file=VISION_OFF,
     vit_split=0,
+    lm_split=100,
+    io_coord=False,
+    save_hot=False,
 )
-STEP2B_ENV = {
+VENTUNO_TEXT_PRESET = dataclasses.replace(
+    STEP2B_PRESET,
+    key="v75",
+    title="VENTUNO Q Fast Text",
+    badge="Default",
+    summary="Q4 experts and dense + k=4 Eq. 4 + 100% NPU output head + MTP and SAM",
+    metrics="16.87 tok/s mean across four short API tasks on the Stock weights",
+    t2_mb=6144,
+    io_coord=True,
+)
+TILE32_TEXT_ENV = {
     "Q4_PREFILL_HMX": "fp16",
+    "Q4_TILE32_DENSE": "1",
     "Q4_LM_TILE32": "1",
+    "Q4_VTCM_PRELOAD": "0",
     "Q4_SAM": "on",
     "Q4_SAM_K": "3",
     "Q4_SAM_MIN": "4",
     "Q4_SAM_COOLDOWN": "6",
-    "Q4_IO_COORD": "0",
-    "Q4_L1_LOOKAHEAD": "0",
 }
-PRESETS.insert(0, STEP2B_PRESET)
+PRESETS[:0] = [VENTUNO_TEXT_PRESET, STEP2B_PRESET]
 PRESET_BY_KEY: Dict[str, Preset] = {p.key: p for p in PRESETS}
-PRESET_KEYS = "z123456789xy"
+PRESET_KEYS = "uz123456789xy"
 MODEL_VARIANTS: Tuple[Tuple[str, str, str], ...] = (
     ("stock", "Stock (oQ4e-mtp)", "qwen4-stock-packed"),
     ("obliterated", "Obliterated (oQ4e-mtp)", "qwen4-packed"),
@@ -319,13 +335,13 @@ class LaunchConfig:
     port: int = 8765
     bind: str = "127.0.0.1"
     max_seq: int = 131072
-    vision_file: str = STEP2B_PRESET.vision_file
-    vit_split: int = STEP2B_PRESET.vit_split
+    vision_file: str = VENTUNO_TEXT_PRESET.vision_file
+    vit_split: int = VENTUNO_TEXT_PRESET.vit_split
     embed_file: str = EMBED
     engram_file: str = ENGRAM
     auto_embed: bool = True
     auto_engram: bool = True
-    mtp_k: int = 2
+    mtp_k: int = VENTUNO_TEXT_PRESET.mtp
     router_bias: float = 0.0
     prewarm: bool = True
     preload: bool = True
@@ -577,8 +593,8 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
         cmd.append("--no-pin")
     if p.use_npu:
         cmd += ["--npu", "--skel-dir", cfg.bin_dir]
-    if p is STEP2B_PRESET:
-        cmd += ["--lm-split", "100"]
+    if p.lm_split is not None:
+        cmd += ["--lm-split", str(p.lm_split)]
 
     if p.top_k != 8:
         cmd += ["--top-k", str(p.top_k)]
@@ -596,7 +612,7 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
         cmd += ["--router-bias", f"{cfg.router_bias:.2f}"]
     if cfg.prewarm:
         cmd.append("--prewarm")
-        if p is not STEP2B_PRESET:
+        if p.save_hot:
             cmd.append("--save-hot")
 
     if cfg.vision_file:
@@ -611,8 +627,9 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
         cmd += ["--preload"]
 
     env = os.environ.copy()
-    if p is STEP2B_PRESET:
-        env.update(STEP2B_ENV)
+    if p.io_coord is not None:
+        env.update(TILE32_TEXT_ENV)
+        env["Q4_IO_COORD"] = env["Q4_L1_LOOKAHEAD"] = str(int(p.io_coord))
     adsp_parts = [
         cfg.bin_dir,
         "/usr/lib/rfsa/adsp",
@@ -631,7 +648,7 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
 
 
 def format_shell_cmd(cmd: List[str], env: Dict[str, str]) -> str:
-    keys = ("ADSP_LIBRARY_PATH", *STEP2B_ENV)
+    keys = ("ADSP_LIBRARY_PATH", *TILE32_TEXT_ENV, "Q4_IO_COORD", "Q4_L1_LOOKAHEAD")
     settings = " ".join(f"{key}={shlex.quote(env[key])}" for key in keys if key in env)
     quoted = " ".join(shlex.quote(x) for x in cmd)
     return f"{settings} \\\n  {quoted}"
@@ -1137,7 +1154,7 @@ def main(argv: List[str]) -> int:
             print(f"     Measured: {p.metrics}\n")
         return 0
 
-    preset = PRESET_BY_KEY[args.preset] if args.preset else STEP2B_PRESET
+    preset = PRESET_BY_KEY[args.preset] if args.preset else VENTUNO_TEXT_PRESET
     cfg = LaunchConfig(
         bin_dir=detect_bin_dir(args.bin_dir),
         model_dir=detect_model_dir(args.model_dir, args.model, prefer_obliterated=preset is STEP2B_PRESET),
@@ -1173,7 +1190,7 @@ def main(argv: List[str]) -> int:
             print("Launch cancelled.")
             return 0
 
-    require_features = not args.preset or cfg.preset() is STEP2B_PRESET
+    require_features = not args.preset or cfg.preset() in (VENTUNO_TEXT_PRESET, STEP2B_PRESET)
     return launch_server(cfg, dry_run=args.dry_run, require_features=require_features)
 
 
