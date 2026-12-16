@@ -6,27 +6,34 @@
 
 Full port details, hardware verification (`test_v75_verify`), and step-by-step reproduction guide: **[docs/VENTUNO_Q_V75.md](docs/VENTUNO_Q_V75.md)**
 
-[Faster decode on VENTUNO Q](docs/VENTUNO_Q_DECODE.md) analyzes the 15–20 tok/s latency budget and documents the full single-variable board A/B validation that lifted 4-task Fast greedy decode from **`13.39` to `15.39 tok/s` (`+14.9%`, `17.17` JSON, `18.27` Turbo, `12.17` Stock `k=8`, `9.77 tok/s` at 16K context)**, plus standalone Hexagon v75 User DMA verification (`47.06 GB/s` DDR→VTCM).
+### Current default and board benchmarks
 
-[中文优化路线图与性能上限分析](docs/VENTUNO_Q_OPTIMIZATION_ZH.md) covers measured bottlenecks, bandwidth estimates, and proposed experiments for the v75 port.
+On the VENTUNO Q, the default **`v75`** text preset averaged **16.87 tok/s**, up **30.8%** from **12.89 tok/s** with the previous default settings. The 2026-12-16 comparison covered 10 configurations and 68 API requests using the same engine and unmodified Stock model weights. The rows below use two passes of four short greedy prompts with MTP K=2, SAM K=3, `top-k=4 + Eq. 4`, and the Q6 Tile32 output head fully on the NPU.
 
-| **15.39 tok/s** *(17.17 JSON / 18.27 Turbo)* | **11.20–12.17 tok/s** | **12.99 tok/s** (`temp=0.6`) | **166.45–167.14 tok/s** *(144.49–144.83 `k=8`)* | **2.37 s Q4 HMX ViT (`6.36×`)** | **100% 16K Recall** |
-| :---: | :---: | :---: | :---: | :---: | :---: |
-| `k=4 + Eq. 4` + Dual-BF16 + Dual-Chip Decode | Stock `k=8` + Dual-BF16 + Dual-Chip Decode | Leviathan Lossless Sampling (`+36%`) | 2K Direct FP16 HMX Prefill | Q4 HMX (`2.37 s`) / Q8 (`3.83 s`) | `849271` @ 16K (`9.77 tok/s` dec) |
+| Settings | Tier-2 limit | Step 3 I/O | English | Chinese | C11 | Flight JSON | Mean | Total API time |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Previous Step 2B default | 2 GiB | Off | 12.98 | 11.34 | 12.79 | 14.46 | 12.89 | 40.42 s |
+| 2 GiB I/O comparison | 2 GiB | On | 13.41 | 11.36 | 13.02 | 14.59 | 13.09 | 40.12 s |
+| 4 GiB I/O control | 4 GiB | Off | 15.00 | 13.57 | 17.38 | 16.82 | 15.70 | 34.32 s |
+| Step 3, 4 GiB | 4 GiB | On | 14.51 | 13.89 | 16.54 | 16.58 | 15.38 | 33.15 s |
+| 6 GiB I/O control | 6 GiB | Off | 16.26 | 15.44 | 17.06 | 17.75 | 16.62 | 32.69 s |
+| **Current `v75` default** | **6 GiB** | **On** | **16.43** | **15.12** | **17.66** | **18.24** | **16.87** | **32.29 s** |
 
-The default `v75` text preset uses four A78C compute threads and four A55 I/O workers alongside Hexagon v75. It enables Direct FP16 HMX prefill, the full-NPU Q6 Tile32 output head, the bilingual EN/ZH MTP shortlist, and Tier-1 hot-expert prewarm. [Current default and board measurements (中文)](docs/VENTUNO_Q_PERFORMANCE_ZH.md)
+Decode rates are in tok/s. Total API time is the median wall time for four complete responses, including prefill. All 17 flight JSON responses in the full comparison passed tool-name and argument checks. The default allocated 3,552 Tier-2 slots and kept at least 3,895 MiB of available RAM during the tests. The v75 hardware verifier reported zero failures. [Full board comparison and optimization history (中文)](docs/VENTUNO_Q_PERFORMANCE_ZH.md#主分支-api-对照)
+
+[Faster decode on VENTUNO Q](docs/VENTUNO_Q_DECODE.md) documents the earlier 13.39 → 15.39 tok/s CLI comparison, the 15–20 tok/s latency budget, and standalone v75 User DMA at 47.06 GB/s. [中文优化路线图与性能上限分析](docs/VENTUNO_Q_OPTIMIZATION_ZH.md) covers the bottlenecks and bandwidth estimates.
 
 The VENTUNO Q HMX build defaults to Direct FP16 prefill (`Q4_PREFILL_HMX=fp16`). Set `Q4_PREFILL_HMX=on` to use balanced-base-7 integer reconstruction, or `Q4_PREFILL_HMX=off` to disable HMX prefill. The balanced-base-7 2K Fast control measured 60.51 tok/s with hidden-state checks enabled. Direct FP16 rounding can change logits and expert routing. [Board results and reproduction guide (中文)](docs/VENTUNO_Q_PREFILL_ZH.md#direct-fp16-hmx-预填充)
 
 Direct FP16 uses HMX sparse QSA by default for eligible text prefill batches through 4,096 tokens. The CPU uses the existing top-512 block selector. Set `Q4_PF_QSA_HMX=0` to use CPU sparse attention. The engine also uses CPU sparse attention beyond the 4K limit. If the DSP library lacks mask support, startup reports the CPU fallback and asks for the matching `libqwen4_skel.so`. [Sparse QSA board tests (中文)](docs/VENTUNO_Q_PREFILL_ZH.md#稀疏-qsa-的-hmx-加速)
 
-### Current VENTUNO Q Progress & Measured Benchmarks
+### Historical VENTUNO Q benchmarks
 
 All results were measured on physical **Arduino VENTUNO Q** (`QCS8275`, `4×A78C + 4×A55`, Hexagon v75 `4×HVX-128B` / `8 MiB` VTCM, `14 GiB` RAM, NVMe). The Direct FP16 prefill runs used Q4 dense weights, BF16 embedding and Engram, four compute threads, `--cache-mb 1792 --t2-mb 4096 --router-bias 0 --mtp 0`. The 2K rates are from fresh processes with diagnostics disabled.
 
 | Capability / Optimization | Configuration | Physical Board Result | Key Gain / Status |
 | --- | --- | --- | --- |
-| **4-Task Greedy Decode (Mean)** | `k=4 + Eq. 4`, Dual-BF16, `--prewarm --router-bias 0`, `--mtp 2`, Dual-Chip Row-Split + Shortlist Split | **`15.39 tok/s`** 2-rep mean (`json 17.08 / c 16.24 / en 13.95 / zh 14.28`; peak **`17.17` JSON**) | **`+14.9%` (`+2.00 tok/s`)** vs `dac4d85` (`13.39`); `draft -19%`, `la_proj+fa_proj -25%`, `moe_npu -1 ms/tok` |
+| **Earlier 4-task greedy CLI decode** | `k=4 + Eq. 4`, Dual-BF16, `--prewarm --router-bias 0`, `--mtp 2`, Dual-Chip Row-Split + Shortlist Split | **`15.39 tok/s`** 2-rep mean (`json 17.08 / c 16.24 / en 13.95 / zh 14.28`; peak **`17.17` JSON**) | **`+14.9%` (`+2.00 tok/s`)** vs `dac4d85` (`13.39`); `draft -19%`, `la_proj+fa_proj -25%`, `moe_npu -1 ms/tok` |
 | **Turbo Low-IO Decode** | `k=4 + Eq. 4`, Dual-BF16, `--prewarm --router-bias 0.15` | JSON **`18.27 tok/s`** (`55 ms/tok`) / zh **`15.57 tok/s`** (`64 ms/tok`) | **`+20.7%` JSON / `+14.7%` zh** vs `15.14 / 13.58`; `93.8–94.5%` cache hit |
 | **Stock Full `k=8` Decode** | `k=8`, Dual-BF16, `--prewarm --router-bias 0`, `--mtp 2` | **`11.20–12.17 tok/s`** (`en 12.17 / zh 11.20`) | **`+20.9%` en / `+5.8%` zh** vs `10.07 / 10.59`, 8/8 Math pass@1 |
 | **2K Direct FP16 HMX Prefill** | `Q4_PREFILL_HMX=fp16`. Fast uses `k=4 + Eq. 4` and Stock uses `k=8`. | Fast **166.45–167.14 tok/s** / Stock **144.49–144.83 tok/s** | The balanced-base-7 Fast control measured **60.51 tok/s** with hidden-state checks enabled. |
@@ -49,7 +56,7 @@ All results were measured on physical **Arduino VENTUNO Q** (`QCS8275`, `4×A78C
 
 - **Direct FP16 HMX Prefill** converts Q4, Q8 and BF16 weights into FP16 tiles and reuses them across up to 128 tokens per submission. It runs chunked Gated DeltaNet and dense causal FlashAttention on the DSP. The sparse QSA path applies the CPU-selected block masks in the HVX softmax and runs QKᵀ and PV on HMX. The first macro batch can group up to four MoE expert slices per command. Later batches submit expert slices individually. [Projection and MoE kernels](src/qwen4_hmx_fp16.h), [DeltaNet and attention kernels](src/qwen4_hmx_dn_fa.h)
 - **Hexagon v75 `4×HVX-128B` + Stack-Overflow Fix** ([`src/qwen4_skel.c`](src/qwen4_skel.c)): Auto-sets `N_HVX_THREADS=4` when `__HEXAGON_ARCH__ < 79`, fixes the `y_acc[352] → [512]` 4-thread stack overflow in `exec_moe_down` / `exec_moe_b_down` (`MOE_Q4` error `118.6% → 1.63%`), and expands HVX worker stacks to `32 KiB`.
-- **Linux FastRPC, 8-Core A78C+A55 Scheduling & 6 GiB Tier-2 Cache** ([`src/qwen4_engine.c`](src/qwen4_engine.c), [`src/qwen4_batch.h`](src/qwen4_batch.h)): Decouples `Q4_HAS_HEXAGON_NPU` from Android, loads `libcdsprpc.so.1`, maps up to `3.31 GiB` contiguous FastRPC IOVA (`1,208` Tier-1 NPU slots at `--cache-mb 2100`), expands elastic Host-RAM Tier-2 up to `6 GiB` (`--t2-mb 4096`), pins 4 compute threads on A78C (`0–3`) and 4 striped async I/O workers on A55 (`4–7`), and fixes CLI/serve Chinese stability via unified Qwen4 chat templates ([`src/qwen4_tok.h`](src/qwen4_tok.h)) plus deterministic parallel MoE reduction.
+- **Linux FastRPC, 8-Core A78C+A55 Scheduling & 6 GiB Tier-2 Cache** ([`src/qwen4_engine.c`](src/qwen4_engine.c), [`src/qwen4_batch.h`](src/qwen4_batch.h)): Decouples `Q4_HAS_HEXAGON_NPU` from Android, loads `libcdsprpc.so.1`, maps up to `3.31 GiB` contiguous FastRPC IOVA (`1,208` Tier-1 NPU slots at `--cache-mb 2100`), supports an elastic Tier-2 host RAM cache up to 6 GiB (`--t2-mb 6144` in the `v75` preset), pins 4 compute threads on A78C (`0–3`) and 4 striped async I/O workers on A55 (`4–7`), and fixes CLI/serve Chinese stability via unified Qwen4 chat templates ([`src/qwen4_tok.h`](src/qwen4_tok.h)) plus deterministic parallel MoE reduction.
 - **Cortex-A78C ARMv8.2-A `DOTPROD` (`vdotq_s32`)** ([`src/qwen4_engine.c`](src/qwen4_engine.c), [`src/qwen4_batch.h`](src/qwen4_batch.h), [`src/qwen4_vision.h`](src/qwen4_vision.h)): Adds `Q4_HAS_ARM_DOT` for CPUs without `i8mm` (**`12.76×` Q4 / `10.41×` Q8** speedup over scalar FP32).
 - **Dual-Chip Hexagon v75 Vision Encoder (`15.07 s → 3.83 s`, `3.93×`)** ([`src/qwen4_skel.c`](src/qwen4_skel.c), [`src/qwen4_vision.h`](src/qwen4_vision.h), [`src/pack_vision_fast.c`](src/pack_vision_fast.c)): Adds `Q4_OP_Q8_GEMM_LARGE` (zero extra VTCM, branchless HVX tail reductions) + `pthread` Dual-Chip NPU/CPU token split (`--vit-split 72`, `0` extra permanent IOVA via idle `ec->miss_buf` reuse) for 100% lossless Q8 `g64` ViT (`3.83 s` on `448×256` = 112 visual tokens, `48.2 GMAC/s`, verbatim OCR), plus optional 4-bit `Q4VS` v2 (`pack_vision.py --q4` / `--vision qwen4_vision_q4.bin`, `277 MB`, `3.71 s`).
 - **Dual-BF16 NVMe Offload (`qwen4_embed_bf16.bin` 1.02 GB + `qwen4_engram_bf16.bin` 40.96 GB, `0 MB` RAM)** ([`src/qwen4_engine.c`](src/qwen4_engine.c), [`src/qwen4_batch.h`](src/qwen4_batch.h), [`scripts/download_embed_bf16.py`](scripts/download_embed_bf16.py), [`scripts/download_engram_bf16.py`](scripts/download_engram_bf16.py)): Streams official `Qwen/Qwen4-35B-A3B` BF16 input token embeddings (`1.02 GB`, `0.74% → 0.00%` error) and all 128 BF16 Engram shards (`40.96 GB`, `8.13% → 0.00%` error) directly to NVMe via resumable HTTP Range requests, auto-detects BF16 (`4 KB` / `256 B` rows, NEON `vshll_n_u16`), and runs at **`11.14–13.00 tok/s`** (`ple_io = 0.0 ms`, `0 MB` extra RAM).
@@ -78,8 +85,6 @@ Use **0** to download and pack the base model, MTP and vision weights, or to dow
 **VENTUNO Q Fast Text** (`v75`, shortcut **u**) is the default launcher preset. It uses Q4 dense weights and experts, `top-k=4` with Eq. 4, a Q6 Tile32 output head fully on the NPU, four CPU threads, a 2048 MiB Tier-1 cache with prewarm, and an elastic Tier-2 cache with a 6144 MiB limit. It enables Step 3 expert I/O coordination and lookahead. Text generation uses MTP `K=2` and SAM with up to three drafts.
 
 Automatic model discovery for `v75` prefers the unmodified Stock pack and its BF16 tables when available. The selected or remembered model directory takes precedence. Use `--model stock` to select that pack explicitly. The `step2b` reference (shortcut **z**) uses the original two 2048 MiB cache requests and prefers the Obliterated pack with Q8 embedding and Q4 Engram. The `fast` preset includes vision.
-
-On the unmodified Stock weights, `v75` averaged **16.87 tok/s** across four greedy API tasks, up from **12.89 tok/s** with the previous default settings on the same engine and weights. [Historical optimization attempts and board A/B (中文)](docs/VENTUNO_Q_PERFORMANCE_ZH.md)
 
 ```bash
 # Start the v75 text server or preview its launch settings.
