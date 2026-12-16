@@ -260,8 +260,39 @@ PRESETS.extend([
     ),
 ])
 
+STEP2B_PRESET = Preset(
+    key="step2b",
+    title="Step 2B (Q6 Tile32 + MTP K=2)",
+    badge="Default",
+    summary="Q4 experts and dense + k=4 Eq. 4 + 100% NPU output head + MTP K=2 + SAM K=3",
+    metrics="19.74 tok/s historical CLI peak on one prompt; 14.98–15.78 tok/s on reruns",
+    dense="qwen4_dense_q4.bin",
+    use_npu=True,
+    threads=4,
+    cache_mb=2048,
+    t2_mb=2048,
+    max_seq=131072,
+    top_k=4,
+    eq4=True,
+    mtp=2,
+    spec_p=2,
+    loop_mode="off",
+    vision_file=VISION_OFF,
+    vit_split=0,
+)
+STEP2B_ENV = {
+    "Q4_PREFILL_HMX": "fp16",
+    "Q4_LM_TILE32": "1",
+    "Q4_SAM": "on",
+    "Q4_SAM_K": "3",
+    "Q4_SAM_MIN": "4",
+    "Q4_SAM_COOLDOWN": "6",
+    "Q4_IO_COORD": "0",
+    "Q4_L1_LOOKAHEAD": "0",
+}
+PRESETS.insert(0, STEP2B_PRESET)
 PRESET_BY_KEY: Dict[str, Preset] = {p.key: p for p in PRESETS}
-PRESET_KEYS = "123456789xy"
+PRESET_KEYS = "z123456789xy"
 MODEL_VARIANTS: Tuple[Tuple[str, str, str], ...] = (
     ("stock", "Stock (oQ4e-mtp)", "qwen4-stock-packed"),
     ("obliterated", "Obliterated (oQ4e-mtp)", "qwen4-packed"),
@@ -270,7 +301,7 @@ MODEL_VARIANT_BY_KEY: Dict[str, Tuple[str, str]] = {
     key: (label, dirname) for key, label, dirname in MODEL_VARIANTS
 }
 TABLE_CHOICES = (
-    ("Auto (prefer BF16 where available)", None, None),
+    ("Auto (preset preference)", None, None),
     ("Q8 Embedding + Q4 Engram", EMBED, ENGRAM),
     ("BF16 Embedding + Q4 Engram", EMBED_BF16, ENGRAM),
     ("Q8 Embedding + BF16 Engram", EMBED, ENGRAM_BF16),
@@ -288,8 +319,8 @@ class LaunchConfig:
     port: int = 8765
     bind: str = "127.0.0.1"
     max_seq: int = 131072
-    vision_file: str = "qwen4_vision.bin"
-    vit_split: int = 72
+    vision_file: str = STEP2B_PRESET.vision_file
+    vit_split: int = STEP2B_PRESET.vit_split
     embed_file: str = EMBED
     engram_file: str = ENGRAM
     auto_embed: bool = True
@@ -320,13 +351,21 @@ class LaunchConfig:
             elif p.vision_file == VISION_Q8 and not weight_ready(model / VISION_Q8) and weight_ready(model / VISION_Q4):
                 self.vision_file = VISION_Q4
                 self.vit_split = 90
+        self.refresh_tables()
 
     def refresh_tables(self) -> None:
         model = Path(self.model_dir)
+        prefer_quantized = self.preset() is STEP2B_PRESET
         if self.auto_embed:
-            self.embed_file = EMBED_BF16 if weight_ready(model / EMBED_BF16) else EMBED
+            if prefer_quantized and weight_ready(model / EMBED):
+                self.embed_file = EMBED
+            else:
+                self.embed_file = EMBED_BF16 if weight_ready(model / EMBED_BF16) else EMBED
         if self.auto_engram:
-            self.engram_file = ENGRAM_BF16 if weight_ready(model / ENGRAM_BF16) else ENGRAM
+            if prefer_quantized and weight_ready(model / ENGRAM):
+                self.engram_file = ENGRAM
+            else:
+                self.engram_file = ENGRAM_BF16 if weight_ready(model / ENGRAM_BF16) else ENGRAM
 
 
 # ----------------------------- Auto-Detection -----------------------------
@@ -451,7 +490,8 @@ def model_variant_label(model_dir: str) -> str:
     return name or model_dir
 
 
-def detect_model_dir(explicit: Optional[str], model_variant: Optional[str] = None) -> str:
+def detect_model_dir(explicit: Optional[str], model_variant: Optional[str] = None,
+                     *, prefer_obliterated: bool = False) -> str:
     if explicit:
         return str(Path(explicit).expanduser().resolve())
     if model_variant:
@@ -464,6 +504,10 @@ def detect_model_dir(explicit: Optional[str], model_variant: Optional[str] = Non
         saved_path = Path(saved).expanduser().resolve()
         if model_dir_has_core(saved_path):
             return str(saved_path)
+    if prefer_obliterated:
+        oblit = resolve_model_variant_dir("obliterated")
+        if model_dir_has_core(oblit):
+            return str(oblit)
     script_dir = Path(__file__).resolve().parent
     repo_root = script_dir.parent
     default_stock = Path.home() / "ventuno-q-qwen4" / "models" / "qwen4-stock-packed"
@@ -533,6 +577,8 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
         cmd.append("--no-pin")
     if p.use_npu:
         cmd += ["--npu", "--skel-dir", cfg.bin_dir]
+    if p is STEP2B_PRESET:
+        cmd += ["--lm-split", "100"]
 
     if p.top_k != 8:
         cmd += ["--top-k", str(p.top_k)]
@@ -549,7 +595,9 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
     if cfg.router_bias > 0.0:
         cmd += ["--router-bias", f"{cfg.router_bias:.2f}"]
     if cfg.prewarm:
-        cmd += ["--prewarm", "--save-hot"]
+        cmd.append("--prewarm")
+        if p is not STEP2B_PRESET:
+            cmd.append("--save-hot")
 
     if cfg.vision_file:
         cmd += ["--vision", cfg.vision_file]
@@ -563,6 +611,8 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
         cmd += ["--preload"]
 
     env = os.environ.copy()
+    if p is STEP2B_PRESET:
+        env.update(STEP2B_ENV)
     adsp_parts = [
         cfg.bin_dir,
         "/usr/lib/rfsa/adsp",
@@ -581,9 +631,10 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
 
 
 def format_shell_cmd(cmd: List[str], env: Dict[str, str]) -> str:
-    adsp = env.get("ADSP_LIBRARY_PATH", "")
+    keys = ("ADSP_LIBRARY_PATH", *STEP2B_ENV)
+    settings = " ".join(f"{key}={shlex.quote(env[key])}" for key in keys if key in env)
     quoted = " ".join(shlex.quote(x) for x in cmd)
-    return f"ADSP_LIBRARY_PATH={shlex.quote(adsp)} \\\n  {quoted}"
+    return f"{settings} \\\n  {quoted}"
 
 
 def missing_mtp(model: Path) -> List[str]:
@@ -780,7 +831,6 @@ def apply_model_dir(cfg: LaunchConfig, directory: str) -> str:
     cfg.model_dir = resolved
     err = remember_path("model_dir", resolved)
     cfg.apply_preset(cfg.preset_idx)
-    cfg.refresh_tables()
     select_first_available(cfg)
     label = model_variant_label(resolved)
     return f"Switched model to {label}" + (f" | {err}" if err else "")
@@ -1068,7 +1118,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     ap.add_argument("--engram", help="Override Engram table file (qwen4_engram.bin Q4 or qwen4_engram_bf16.bin BF16)")
     ap.add_argument("--mtp", type=int, choices=[0, 1, 2, 3], help="Override MTP speculative draft depth (0..3)")
     ap.add_argument("--router-bias", type=float, default=None, help="Override cache-aware router logit bias (0.0=stock, e.g. 0.15)")
-    ap.add_argument("--no-prewarm", action="store_true", help="Disable hot-expert Tier-1 prewarm & persistence")
+    ap.add_argument("--no-prewarm", action="store_true", help="Disable hot-expert Tier-1 prewarm")
     ap.add_argument("--no-preload", action="store_true", help="Disable eager preload (lazy-load on first chat request)")
     ap.add_argument("--idle-unload", type=int, default=0, help="Idle auto-unload timeout in seconds (0=keep resident)")
     ap.add_argument("--no-pin", action="store_true", help="Leave worker affinity to the OS")
@@ -1087,9 +1137,10 @@ def main(argv: List[str]) -> int:
             print(f"     Measured: {p.metrics}\n")
         return 0
 
+    preset = PRESET_BY_KEY[args.preset] if args.preset else STEP2B_PRESET
     cfg = LaunchConfig(
         bin_dir=detect_bin_dir(args.bin_dir),
-        model_dir=detect_model_dir(args.model_dir, args.model),
+        model_dir=detect_model_dir(args.model_dir, args.model, prefer_obliterated=preset is STEP2B_PRESET),
         port=args.port,
         bind=args.bind,
         preload=not args.no_preload,
@@ -1097,8 +1148,7 @@ def main(argv: List[str]) -> int:
         pin_workers=not args.no_pin,
     )
 
-    idx = PRESETS.index(PRESET_BY_KEY[args.preset]) if args.preset else 0
-    cfg.apply_preset(idx, vision_fallback=bool(args.preset))
+    cfg.apply_preset(PRESETS.index(preset), vision_fallback=bool(args.preset))
 
     if args.max_seq is not None:
         cfg.max_seq = args.max_seq
@@ -1112,19 +1162,19 @@ def main(argv: List[str]) -> int:
     if args.engram is not None:
         cfg.engram_file = args.engram
         cfg.auto_engram = False
-    cfg.refresh_tables()
     if args.mtp is not None:
         cfg.mtp_k = args.mtp
     if args.router_bias is not None:
         cfg.router_bias = args.router_bias
     cfg.prewarm = not args.no_prewarm
 
-    if not args.preset:
+    if not args.preset and not args.dry_run:
         if not run_interactive_menu(cfg):
             print("Launch cancelled.")
             return 0
 
-    return launch_server(cfg, dry_run=args.dry_run, require_features=not args.preset)
+    require_features = not args.preset or cfg.preset() is STEP2B_PRESET
+    return launch_server(cfg, dry_run=args.dry_run, require_features=require_features)
 
 
 if __name__ == "__main__":

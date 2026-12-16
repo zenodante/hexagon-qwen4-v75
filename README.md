@@ -75,21 +75,32 @@ cd ~/hexagon-qwen4
 
 Use **0** to download and pack the base model, MTP and vision weights, or to download the optional BF16 tables and Loop sidecar. Use **d** to choose your NVMe folder or point to an existing packed model. The launcher remembers that folder. Enabled presets reflect the files on disk, and unavailable presets show the missing weights. Use the arrow keys or a shortcut to select a combination, then press **Enter** to start the server. The base install needs about 72 GB of free space while packing. If the destination already contains a partial pack of unknown origin, the launcher installs the new pack in a subfolder and selects it. Loop packing uses NumPy.
 
-For scripted launches, the preset and override flags are still available.
+**Step 2B** (shortcut **z**) is the default launcher preset. It uses Q4 dense weights and experts, `top-k=4` with Eq. 4, a Q6 Tile32 output head fully on the v75 NPU, four CPU threads, 2048 MiB apiece for the two expert cache tiers, and Tier-1 prewarm. Text generation uses MTP `K=2` and SAM with up to three drafts. The preset disables the Step 3 expert I/O coordinator and lookahead to match the Step 2B path.
+
+With automatic model discovery, Step 2B prefers the Obliterated pack and uses Q8 embedding and Q4 Engram when those tables are available. It uses BF16 tables when the corresponding quantized files are absent. The selected or remembered model directory takes precedence over automatic discovery. Use `--model stock` for the unmodified weight pack.
+
+The historical **19.74 tok/s** was a single greedy CLI run with 56 of 61 drafts accepted. Its output was a comma-separated number sequence. Two reruns with the archived binary and the same input token IDs generated different text at **14.98** and **15.78 tok/s**. [Step 2B benchmark and Step 3 comparison](docs/VENTUNO_Q_DECODE_BANDWIDTH_ZH.md)
 
 ```bash
-# Optional: enable cache-aware router bias (-45% to -70% NVMe moe_io) or MTP K=3
+# Start the Step 2B server or preview its launch settings.
+./qwen4-serve --preset step2b
+./qwen4-serve --dry-run
+
+# Use Step 2B with the unmodified weight pack, or select Fast Daily.
+./qwen4-serve --preset step2b --model stock
 ./qwen4-serve --preset fast --router-bias 0.15
 
 # For a one-shot CLI run, stop the server first and set the packed weights directory.
 export QWEN4_PACKED_DIR=/path/to/qwen4-packed
-ADSP_LIBRARY_PATH="$PWD;/usr/lib/rfsa/adsp;/dsp/cdsp" \
+Q4_PREFILL_HMX=fp16 Q4_LM_TILE32=1 Q4_SAM=on Q4_SAM_K=3 \
+Q4_SAM_MIN=4 Q4_SAM_COOLDOWN=6 Q4_IO_COORD=0 Q4_L1_LOOKAHEAD=0 \
+ADSP_LIBRARY_PATH="$PWD;/usr/lib/rfsa/adsp;/usr/share/qcom/qcs8275/Arduino/ventunoq/dsp/cdsp;/dsp/cdsp" \
 ./qwen4_ventuno \
   --dir "$QWEN4_PACKED_DIR" --dense qwen4_dense_q4.bin \
-  --embed qwen4_embed_bf16.bin --engram qwen4_engram_bf16.bin \
-  --npu --threads 4 --cache-mb 2100 --t2-mb 4096 \
-  --top-k 4 --eq4 --mtp 2 --spec-p 2 --prewarm --save-hot --chat --gen 256 \
-  --prompt "Explain how Hexagon HVX executes 4-bit groupwise matrix multiplication."
+  --embed qwen4_embed.bin --engram qwen4_engram.bin \
+  --npu --lm-split 100 --threads 4 --cache-mb 2048 --t2-mb 2048 \
+  --top-k 4 --eq4 --mtp 2 --spec-p 2 --prewarm --gen 96 \
+  --prompt "Generate a compact JSON object describing an edge AI board with CPU, NPU, LPDDR5, NVMe, and software stack fields:"
 ```
 
 To reproduce 2K Fast Direct FP16 prefill on the board, use the matching host executable and DSP skeleton from the same build. For Stock, use `--top-k 8` and omit `--eq4`.
