@@ -725,6 +725,7 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
         spec_read_start = atomic_load_explicit(&m->prefetch_read_bytes, memory_order_relaxed);
         moe_wait_start = m->p_moe_io_wait_s;
         memset(&m->prefetch_stats, 0, sizeof(m->prefetch_stats));
+        memset(&m->demand_stats, 0, sizeof(m->demand_stats));
     }
     double td0 = now_s();
 
@@ -1209,6 +1210,15 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
                      (m->p_moe_io_wait_s - moe_wait_start) * 1000.0, q4_prefetch_layer_p95_ms(stats),
                      stats->widths[0], stats->widths[1], stats->widths[2], stats->widths[3], stats->widths[4]);
             oai_sb_appends(&resp, pf_json);
+            const q4_demand_stats_t *demand = &m->demand_stats;
+            char demand_json[384];
+            snprintf(demand_json, sizeof(demand_json),
+                     ",\"expert_demand\":{\"layers\":%" PRIu64 ",\"spec_pending\":%" PRIu64
+                     ",\"handoff_eligible\":%" PRIu64 ",\"handoffs\":%" PRIu64
+                     ",\"first_read_ms_sum\":%.2f,\"first_read_p95_upper_ms\":%.2f,\"spec_gate_ms_sum\":%.2f}",
+                     demand->layers, demand->spec_pending, demand->spec_ready, demand->handoffs,
+                     demand->first_read_ms, q4_demand_p95_ms(demand), demand->spec_gate_ms);
+            oai_sb_appends(&resp, demand_json);
         }
         oai_sb_appends(&resp, tjs);
         if (resp.buf) send_json_resp(cfd, 200, resp.buf);

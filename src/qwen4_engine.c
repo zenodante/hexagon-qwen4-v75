@@ -680,6 +680,7 @@ static int g_lm_split_user = 0;
 static int g_spec_p = 2;        /* F2a-2: x_proxy speculative UFS prefetch width (0..4, SM8750 warm+cold optimum = 2) */
 static int g_adaptive_prefetch = 0;
 static int g_prefetch_stats = 0;
+static int g_demand_first = 0;
 static int g_t2_npu_mode = 0;   /* 0=in-place CPU Tier-2 (fastest on Ventuno Q), 1..3=experimental Wave-2 NPU miss_buf staging */
 static int g_moe_active_k = Q4_TOP_K; /* active routed MoE experts per token (1..8, e.g. --top-k 4) */
 static int g_moe_eq4 = 0;             /* EMNLP 2026 Eq. 4 per-token rescaling: top_r(p) / top_8(p).sum() (--eq4) */
@@ -2822,6 +2823,17 @@ typedef struct {
     uint64_t waits[Q4_PREFETCH_WAIT_BUCKETS];
 } q4_prefetch_stats_t;
 
+#define Q4_DEMAND_WAIT_BUCKETS 12
+typedef struct {
+    uint64_t layers;
+    uint64_t spec_pending;
+    uint64_t spec_ready;
+    uint64_t handoffs;
+    double first_read_ms;
+    double spec_gate_ms;
+    uint64_t waits[Q4_DEMAND_WAIT_BUCKETS];
+} q4_demand_stats_t;
+
 typedef struct {
     dense_file_t dense;
     expert_cache_t experts;
@@ -2858,6 +2870,7 @@ typedef struct {
     uint64_t spec_launched, spec_hits;
     q4_prefetch_history_t prefetch_history[2][Q4_LAYERS];
     q4_prefetch_stats_t prefetch_stats;
+    q4_demand_stats_t demand_stats;
     _Atomic uint64_t prefetch_read_bytes;
     q4_loop_t loop;
     int loop_syn_log;
@@ -5526,8 +5539,10 @@ static int df2_speculative_step_greedy(q4_model_t *m, q4_df2_t *df, q4_mtp_snaps
 int main(int argc, char **argv) {
     const char *adaptive_prefetch = getenv("Q4_ADAPTIVE_PREFETCH");
     const char *prefetch_stats = getenv("Q4_PREFETCH_STATS");
+    const char *demand_first = getenv("Q4_DEMAND_FIRST");
     g_adaptive_prefetch = adaptive_prefetch && atoi(adaptive_prefetch) > 0;
     g_prefetch_stats = prefetch_stats && atoi(prefetch_stats) > 0;
+    g_demand_first = demand_first && atoi(demand_first) > 0;
     const char *dir = "./packed";
     const char *dense_name = "qwen4_dense.bin";
     const char *prompt = "The capital of France is";

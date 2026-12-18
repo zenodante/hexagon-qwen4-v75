@@ -6959,12 +6959,30 @@ typedef struct {
 
 #define Q4_SPEC_MAX  4
 #define Q4_DCOPY_MAX 20
+#define Q4_SPEC_DEMAND_READY (1u << 31)
 
 static batch_tls_t *g_bscr = NULL; /* [12]: 0..7 for cpu_pool, 8..11 for io_pool */
 static float *g_y_cpu_tls = NULL;  /* [MAX_CPU_THREADS * 4 * Q4_D] */
 static float *g_y_io_tls  = NULL;  /* [4 * 4 * Q4_D] */
 static uint8_t *g_tok1_scratch[4] = {0}; /* 4x 4KB-aligned scratch for uncached speculative Token-1-only misses */
 static uint8_t *g_spec_buf[Q4_SPEC_MAX] = {0}; /* F2a-2: 4x 1.77 MB 4KB-aligned speculative UFS prefetch buffers (7.08 MiB) */
+
+typedef struct {
+    expert_cache_t *ec;
+    int layer;
+    uniq_exp_t *uexps;
+    const int *indices;
+    uint8_t **miss_ptrs;
+    int n_indices;
+    int piece_mode; /* Step 3: 3x 576KiB projection pieces [gate, up, down] for piece-wise compute overlap */
+    _Atomic int next_io;
+    _Atomic uint8_t remaining[Q4_N_EXPERTS];
+    _Atomic uint8_t piece_mask[Q4_N_EXPERTS];
+    double first_read_s[4];
+} f1a_pure_io_t;
+
+static f1a_pure_io_t g_f1a_io;
+static void batch_miss_pure_io_worker(int tid, int nt, void *vctx);
 
 typedef struct {
     expert_cache_t *ec;
@@ -6976,6 +6994,8 @@ typedef struct {
     int piece_mode; /* Step 3: 3x 576KiB projection pieces + per-candidate immediate cancellation */
     _Atomic int next_io;
     _Atomic int cancel;
+    /* Low bits count workers still eligible for handoff. The high bit publishes g_f1a_io. */
+    _Atomic uint32_t demand_handoff;
     _Atomic uint8_t needed[Q4_SPEC_MAX];
     _Atomic uint8_t piece_mask[Q4_SPEC_MAX];
 } f2a_spec_io_t;
@@ -7061,6 +7081,10 @@ static void spec_pure_io_worker(int tid, int nt, void *vctx) {
     }
     if (s->read_bytes && completed_bytes) {
         atomic_fetch_add_explicit(s->read_bytes, completed_bytes, memory_order_relaxed);
+    }
+    if (g_demand_first && s->piece_mode) {
+        uint32_t state = atomic_fetch_sub_explicit(&s->demand_handoff, 1, memory_order_acq_rel);
+        if (state & Q4_SPEC_DEMAND_READY) batch_miss_pure_io_worker(tid, nt, &g_f1a_io);
     }
 }
 
@@ -7214,6 +7238,7 @@ static void x_proxy_prefetch_start(q4_model_t *m, int l, const float *H_all, int
                 atomic_store_explicit(&g_spec_io.n_cand, cur_n, memory_order_release);
                 atomic_store_explicit(&g_spec_io.next_io, old_n * 3, memory_order_release);
                 atomic_store_explicit(&g_spec_io.cancel, 0, memory_order_release);
+                atomic_store_explicit(&g_spec_io.demand_handoff, 4, memory_order_relaxed);
                 io_pool_start_raw(spec_pure_io_worker, &g_spec_io);
             }
             return;
@@ -7242,6 +7267,7 @@ static void x_proxy_prefetch_start(q4_model_t *m, int l, const float *H_all, int
     }
     atomic_init(&g_spec_io.next_io, 0);
     atomic_init(&g_spec_io.cancel, 0);
+    atomic_store_explicit(&g_spec_io.demand_handoff, 4, memory_order_relaxed);
     g_spec_io.active = 1;
     m->spec_launched += (uint64_t)nc;
     io_pool_start_raw(spec_pure_io_worker, &g_spec_io);
@@ -7250,21 +7276,6 @@ static void x_proxy_prefetch_start(q4_model_t *m, int l, const float *H_all, int
 /* F1a Pure-IO UFS 4.0 Reader (QD=4 steady!) + Contention-Free 8-Core Oryon Worker!
  * io_pool ONLY pumps O_DIRECT pread() (0 GEMM -> 0 12-on-8 CFS preemption!), publishing each expert when its last part completes;
  * cpu_pool computes 1x shared_expert(B) + Tier-2 Host-RAM HITs + every ready UFS miss concurrently with NPU! */
-typedef struct {
-    expert_cache_t *ec;
-    int layer;
-    uniq_exp_t *uexps;
-    const int *indices;
-    uint8_t **miss_ptrs;
-    int n_indices;
-    int piece_mode; /* Step 3: 3x 576KiB projection pieces [gate, up, down] for piece-wise compute overlap */
-    _Atomic int next_io;
-    _Atomic uint8_t remaining[Q4_N_EXPERTS];
-    _Atomic uint8_t piece_mask[Q4_N_EXPERTS];
-} f1a_pure_io_t;
-
-static f1a_pure_io_t g_f1a_io;
-
 static void batch_miss_pure_io_worker(int tid, int nt, void *vctx) {
     (void)tid; (void)nt;
     f1a_pure_io_t *w = (f1a_pure_io_t *)vctx;
@@ -7284,6 +7295,7 @@ static void batch_miss_pure_io_worker(int tid, int nt, void *vctx) {
         off_t off = (off_t)key * (off_t)Q4_EXPERT_STRIDE + (off_t)start;
         uint8_t *rd = w->miss_ptrs[j] + start;
 
+        if (g_prefetch_stats && w->first_read_s[tid] == 0.0) w->first_read_s[tid] = now_s();
         size_t done = 0;
         while (done < bytes) {
             ssize_t r = pread(fd, rd + done, bytes - done, off + (off_t)done);
@@ -7306,6 +7318,24 @@ static void batch_miss_pure_io_worker(int tid, int nt, void *vctx) {
         }
         atomic_fetch_sub_explicit(&w->remaining[j], 1, memory_order_release);
     }
+}
+
+static void batch_miss_io_prepare(expert_cache_t *ec, int layer, uniq_exp_t *uexps,
+                                  const int *indices, uint8_t **miss_ptrs, int count) {
+    g_f1a_io.ec = ec;
+    g_f1a_io.layer = layer;
+    g_f1a_io.uexps = uexps;
+    g_f1a_io.indices = indices;
+    g_f1a_io.miss_ptrs = miss_ptrs;
+    g_f1a_io.n_indices = count;
+    g_f1a_io.piece_mode = q4_io_coord_enabled();
+    atomic_init(&g_f1a_io.next_io, 0);
+    const int parts = g_f1a_io.piece_mode ? 3 : expert_read_parts(count);
+    for (int j = 0; j < count; j++) {
+        atomic_init(&g_f1a_io.remaining[j], parts);
+        atomic_init(&g_f1a_io.piece_mask[j], 0);
+    }
+    if (g_prefetch_stats) memset(g_f1a_io.first_read_s, 0, sizeof(g_f1a_io.first_read_s));
 }
 
 typedef struct {
@@ -7538,6 +7568,41 @@ static double q4_prefetch_layer_p95_ms(const q4_prefetch_stats_t *stats) {
     return -1.0; /* Outside the histogram's 32 ms range. */
 }
 
+static const double q4_demand_wait_upper_ms[Q4_DEMAND_WAIT_BUCKETS - 1] = {
+    0.05, 0.10, 0.20, 0.35, 0.50, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0,
+};
+
+static double q4_demand_p95_ms(const q4_demand_stats_t *stats) {
+    if (stats->layers == 0) return 0.0;
+    uint64_t cumulative = 0;
+    const uint64_t rank = (stats->layers * 95 + 99) / 100;
+    for (int i = 0; i < Q4_DEMAND_WAIT_BUCKETS - 1; i++) {
+        cumulative += stats->waits[i];
+        if (cumulative >= rank) return q4_demand_wait_upper_ms[i];
+    }
+    return -1.0;
+}
+
+static void q4_record_demand_wait(q4_demand_stats_t *stats, double route_ready_s, double spec_wait_s,
+                                 int spec_pending, int spec_ready, int handed_off) {
+    double first_read_s = 0.0;
+    for (int tid = 0; tid < 4; tid++) {
+        const double start_s = g_f1a_io.first_read_s[tid];
+        if (start_s > 0.0 && (first_read_s == 0.0 || start_s < first_read_s)) first_read_s = start_s;
+    }
+    if (first_read_s == 0.0) return;
+    const double wait_ms = (first_read_s - route_ready_s) * 1000.0;
+    stats->layers++;
+    stats->spec_pending += (uint64_t)spec_pending;
+    stats->spec_ready += (uint64_t)spec_ready;
+    stats->handoffs += (uint64_t)handed_off;
+    stats->first_read_ms += wait_ms;
+    stats->spec_gate_ms += spec_wait_s * 1000.0;
+    int bucket = 0;
+    while (bucket < Q4_DEMAND_WAIT_BUCKETS - 1 && wait_ms > q4_demand_wait_upper_ms[bucket]) bucket++;
+    stats->waits[bucket]++;
+}
+
 static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B, float *out_all,
                                  const float *H_post_attn) {
     int spec_active = (g_spec_io.active && g_spec_io.layer == l);
@@ -7633,7 +7698,8 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
             uexps[ui].tok_w[p]   = top_w[k];
         }
     }
-    m->p_router_s += now_s() - tr0;
+    const double route_ready_s = now_s();
+    m->p_router_s += route_ready_s - tr0;
 
     /* 2. Tier-1 (rpcmem) + Tier-2 (Elastic Host-RAM) Resolution with 2-Hit W-TinyLFU,
      *    F2a-2: x_proxy Spec-Hit Matching, Ascending LBA Sort, Tier-1->2 Victim Demotion & Hot Tier-2->1 Promotion! */
@@ -7953,6 +8019,23 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
     }
     free(pinned);
 
+    const int spec_pending = (g_prefetch_stats || g_demand_first) && n_rem_miss > 0 && spec_active &&
+        g_spec_io.piece_mode && atomic_load_explicit(&g_io_pool.pending_y, memory_order_acquire) != 0;
+    int spec_ready = spec_pending;
+    for (int si = 0; spec_ready && si < n_spec_hits; si++) {
+        const int slot = spec_hit_idx[si];
+        spec_ready = (atomic_load_explicit(&g_spec_io.piece_mask[slot], memory_order_acquire) & 7u) == 7u;
+    }
+    int demand_handed_off = 0;
+    if (g_demand_first && spec_ready) {
+        /* The router has settled the speculative candidates, and every one it needs is ready.
+         * Each worker that has not yet retired can pick up demand after its current read. */
+        batch_miss_io_prepare(ec, l, uexps, rem_indices, rem_miss_ptrs, n_rem_miss);
+        const uint32_t state = atomic_fetch_or_explicit(&g_spec_io.demand_handoff,
+                                                        Q4_SPEC_DEMAND_READY, memory_order_acq_rel);
+        demand_handed_off = (state & ~Q4_SPEC_DEMAND_READY) != 0;
+    }
+
     /* 3. Quantize x_all ONCE, launch NPU (shared_expert + Tier-1 HITs) FIRST, then overlap spec_io finish + LBA-sorted rem_miss! */
     double tc0 = now_s();
     double io_exposed = 0.0, spec_wait_s = 0.0, layer_io_wait_s = 0.0;
@@ -8039,7 +8122,9 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
     }
 
     /* Wait for in-flight x_proxy spec_io ONLY if we have spec_hits, rem_miss, or Phase-2 copies! */
-    if (spec_active && (n_spec_hits > 0 || n_rem_miss > 0 || g_batch_dcopy.n_copies > 0)) {
+    if (demand_handed_off) {
+        g_spec_io.active = 0;
+    } else if (spec_active && (n_spec_hits > 0 || n_rem_miss > 0 || g_batch_dcopy.n_copies > 0)) {
         double tsw0 = now_s();
         io_pool_wait();
         spec_wait_s = now_s() - tsw0;
@@ -8050,7 +8135,7 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
         g_spec_io.active = 0;
     }
 
-    /* O(1) zero-copy pointer swap for Tier-2 spec_hits (safe now that spec_io has completed!) */
+    /* Every matched speculative buffer has finished reading before its pointer is swapped. */
     for (int sw = 0; sw < n_spec_swaps; sw++) {
         int v = spec_swap_victim[sw];
         int s = spec_swap_slot[sw];
@@ -8065,24 +8150,13 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
     }
 
     if (n_rem_miss > 0) {
-        int pm = q4_io_coord_enabled();
-        g_f1a_io.ec         = ec;
-        g_f1a_io.layer      = l;
-        g_f1a_io.uexps      = uexps;
-        g_f1a_io.indices    = rem_indices;
-        g_f1a_io.miss_ptrs  = rem_miss_ptrs;
-        g_f1a_io.n_indices  = n_rem_miss;
-        g_f1a_io.piece_mode = pm;
-        atomic_init(&g_f1a_io.next_io, 0);
-        uint8_t n_parts = pm ? 3u : (uint8_t)expert_read_parts(n_rem_miss);
-        for (int j = 0; j < n_rem_miss; j++) {
-            atomic_init(&g_f1a_io.remaining[j], n_parts);
-            atomic_init(&g_f1a_io.piece_mask[j], 0);
-        }
-        if (g_batch_dcopy.n_copies > 0) {
-            io_pool_start_raw2(batch_miss_pure_io_worker, batch_miss_deferred_copy_worker, &g_f1a_io);
-        } else {
-            io_pool_start_raw(batch_miss_pure_io_worker, &g_f1a_io);
+        if (!demand_handed_off) {
+            batch_miss_io_prepare(ec, l, uexps, rem_indices, rem_miss_ptrs, n_rem_miss);
+            if (g_batch_dcopy.n_copies > 0) {
+                io_pool_start_raw2(batch_miss_pure_io_worker, batch_miss_deferred_copy_worker, &g_f1a_io);
+            } else {
+                io_pool_start_raw(batch_miss_pure_io_worker, &g_f1a_io);
+            }
         }
     } else if (g_batch_dcopy.n_copies > 0) {
         /* All misses were spec_hits or Tier-2 promotions -> run async Phase-2 copy only! */
@@ -8297,6 +8371,13 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
             double tiw0 = now_s();
             io_pool_wait(); /* Wait for Phase-1 pure IO; Phase-2 Tier-1/2 memcpy runs async in background! */
             io_tail = now_s() - tiw0;
+            if (g_prefetch_stats) {
+                q4_record_demand_wait(&m->demand_stats, route_ready_s, spec_wait_s,
+                                       spec_pending, spec_ready, demand_handed_off);
+            }
+            if (demand_handed_off && g_batch_dcopy.n_copies > 0) {
+                io_pool_start_raw2(NULL, batch_miss_deferred_copy_worker, NULL);
+            }
         }
         double tw_dt = now_s() - tw0;
         double iow = spec_wait_s + cw.t0_io_wait_s + io_tail;
