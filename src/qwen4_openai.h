@@ -717,6 +717,15 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
     memset(tcs, 0, sizeof(tcs));
     int n_tcs = 0;
 
+    uint64_t spec_launch_start = 0, spec_hit_start = 0, spec_read_start = 0;
+    double moe_wait_start = 0.0;
+    if (g_prefetch_stats) {
+        spec_launch_start = m->spec_launched;
+        spec_hit_start = m->spec_hits;
+        spec_read_start = atomic_load_explicit(&m->prefetch_read_bytes, memory_order_relaxed);
+        moe_wait_start = m->p_moe_io_wait_s;
+        memset(&m->prefetch_stats, 0, sizeof(m->prefetch_stats));
+    }
     double td0 = now_s();
 
     #define OAI_FLUSH_UTF_TO_FIELD(IS_THINK, IS_TC) do { \
@@ -1186,6 +1195,21 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
         char tjs[128];
         snprintf(tjs, sizeof(tjs), ",\"timings\":{\"tok_s\":%.2f,\"prefill_ms\":%.1f,\"decode_ms\":%.1f}}",
                  tok_s, prefill_ms, decode_s * 1000.0);
+        if (g_prefetch_stats) {
+            const q4_prefetch_stats_t *stats = &m->prefetch_stats;
+            uint64_t read_bytes = atomic_load_explicit(&m->prefetch_read_bytes, memory_order_relaxed);
+            char pf_json[384];
+            snprintf(pf_json, sizeof(pf_json),
+                     ",\"expert_prefetch\":{\"issued\":%" PRIu64 ",\"hits\":%" PRIu64
+                     ",\"read_bytes\":%" PRIu64 ",\"cold_misses\":%" PRIu64
+                     ",\"exposed_ms\":%.2f,\"cold_layer_p95_upper_ms\":%.2f,"
+                     "\"width_counts\":[%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "]}",
+                     m->spec_launched - spec_launch_start, m->spec_hits - spec_hit_start,
+                     read_bytes - spec_read_start, stats->cold_misses,
+                     (m->p_moe_io_wait_s - moe_wait_start) * 1000.0, q4_prefetch_layer_p95_ms(stats),
+                     stats->widths[0], stats->widths[1], stats->widths[2], stats->widths[3], stats->widths[4]);
+            oai_sb_appends(&resp, pf_json);
+        }
         oai_sb_appends(&resp, tjs);
         if (resp.buf) send_json_resp(cfd, 200, resp.buf);
         oai_sb_free(&resp);

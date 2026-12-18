@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <inttypes.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -677,6 +678,8 @@ static int g_lm_split_pct = 50; /* % of lm_head rows on Hexagon v79 (50% = 1 rpc
 #endif
 static int g_lm_split_user = 0;
 static int g_spec_p = 2;        /* F2a-2: x_proxy speculative UFS prefetch width (0..4, SM8750 warm+cold optimum = 2) */
+static int g_adaptive_prefetch = 0;
+static int g_prefetch_stats = 0;
 static int g_t2_npu_mode = 0;   /* 0=in-place CPU Tier-2 (fastest on Ventuno Q), 1..3=experimental Wave-2 NPU miss_buf staging */
 static int g_moe_active_k = Q4_TOP_K; /* active routed MoE experts per token (1..8, e.g. --top-k 4) */
 static int g_moe_eq4 = 0;             /* EMNLP 2026 Eq. 4 per-token rescaling: top_r(p) / top_8(p).sum() (--eq4) */
@@ -2806,6 +2809,20 @@ static void q4_state_destroy(q4_state_t *st) {
 #include "qwen4_loop.h"
 
 typedef struct {
+    float cold_misses;
+    float precision;
+    unsigned samples;
+    unsigned prediction_samples;
+} q4_prefetch_history_t;
+
+#define Q4_PREFETCH_WAIT_BUCKETS 10
+typedef struct {
+    uint64_t widths[5];
+    uint64_t cold_misses;
+    uint64_t waits[Q4_PREFETCH_WAIT_BUCKETS];
+} q4_prefetch_stats_t;
+
+typedef struct {
     dense_file_t dense;
     expert_cache_t experts;
     int fd_embed, fd_engram;
@@ -2839,6 +2856,9 @@ typedef struct {
     double p_router_s, p_sh_exp_s, p_moe_npu_s, p_ple_comp_s;
     double p_moe_io_wait_s, p_moe_t2_comp_s;
     uint64_t spec_launched, spec_hits;
+    q4_prefetch_history_t prefetch_history[2][Q4_LAYERS];
+    q4_prefetch_stats_t prefetch_stats;
+    _Atomic uint64_t prefetch_read_bytes;
     q4_loop_t loop;
     int loop_syn_log;
 #ifdef Q4_HAS_HEXAGON_NPU
@@ -3272,6 +3292,7 @@ static void hc_collapse(q4_model_t *m, const hc_weights_t *hc, const float *H,
 static int q4_model_load(q4_model_t *m, const char *dir, const char *dense_name, int nthreads, int cache_mb, int max_seq,
                          int use_npu, int npu_moe_only) {
     memset(m, 0, sizeof(*m));
+    atomic_init(&m->prefetch_read_bytes, 0);
     m->npu_hc = 1;       /* Verified winner on Hexagon v79: faster + cooler CPU */
     m->npu_gemm_out = 1; /* Single-read Hexagon v79 Q4_OP_Q4_GEMM for B=2..4 la_out/fa_o */
     m->lm_topk_hint = 2; /* Greedy default (CLI); server sets Q4_LM_TOPK (48) for sampling */
@@ -5503,6 +5524,10 @@ static int df2_speculative_step_greedy(q4_model_t *m, q4_df2_t *df, q4_mtp_snaps
 
 #ifndef HEXA_JNI_LIB
 int main(int argc, char **argv) {
+    const char *adaptive_prefetch = getenv("Q4_ADAPTIVE_PREFETCH");
+    const char *prefetch_stats = getenv("Q4_PREFETCH_STATS");
+    g_adaptive_prefetch = adaptive_prefetch && atoi(adaptive_prefetch) > 0;
+    g_prefetch_stats = prefetch_stats && atoi(prefetch_stats) > 0;
     const char *dir = "./packed";
     const char *dense_name = "qwen4_dense.bin";
     const char *prompt = "The capital of France is";

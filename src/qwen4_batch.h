@@ -6968,6 +6968,7 @@ static uint8_t *g_spec_buf[Q4_SPEC_MAX] = {0}; /* F2a-2: 4x 1.77 MB 4KB-aligned 
 
 typedef struct {
     expert_cache_t *ec;
+    _Atomic uint64_t *read_bytes;
     int layer;
     _Atomic int n_cand;
     int exp_ids[Q4_SPEC_MAX];
@@ -7023,6 +7024,7 @@ static void spec_pure_io_worker(int tid, int nt, void *vctx) {
     const int init_nc = atomic_load_explicit(&s->n_cand, memory_order_acquire);
     const int parts = s->piece_mode ? 3 : expert_read_parts(init_nc);
     const size_t bytes = Q4_EXPERT_STRIDE / parts;
+    uint64_t completed_bytes = 0;
     for (;;) {
         if (atomic_load_explicit(&s->cancel, memory_order_acquire)) break;
         int cur_nc = atomic_load_explicit(&s->n_cand, memory_order_acquire);
@@ -7055,6 +7057,10 @@ static void spec_pure_io_worker(int tid, int nt, void *vctx) {
         if (s->piece_mode) {
             atomic_fetch_or_explicit(&s->piece_mask[j], (uint8_t)(1u << p), memory_order_release);
         }
+        completed_bytes += bytes;
+    }
+    if (s->read_bytes && completed_bytes) {
+        atomic_fetch_add_explicit(s->read_bytes, completed_bytes, memory_order_relaxed);
     }
 }
 
@@ -7126,6 +7132,28 @@ static int x_proxy_predict_cands(q4_model_t *m, int l, const float *H_all, int B
     return nc;
 }
 
+/* Learn from the exact router, including passes where prefetch was skipped. */
+static void q4_prefetch_observe(q4_model_t *m, int layer, int rows, int misses, int candidates, int hits) {
+    q4_prefetch_history_t *h = &m->prefetch_history[rows > 1][layer];
+    const unsigned warmup = 6;
+    float miss_weight = h->samples < warmup ? 1.0f / (h->samples + 1) : 0.125f;
+    h->cold_misses += miss_weight * (misses - h->cold_misses);
+    if (h->samples < warmup) h->samples++;
+    if (candidates > 0) {
+        float hit_weight = h->prediction_samples < warmup ? 1.0f / (h->prediction_samples + 1) : 0.125f;
+        h->precision += hit_weight * ((float)hits / candidates - h->precision);
+        if (h->prediction_samples < warmup) h->prediction_samples++;
+    }
+}
+
+static int q4_prefetch_adaptive_width(const q4_model_t *m, int layer, int rows, int limit) {
+    const q4_prefetch_history_t *h = &m->prefetch_history[rows > 1][layer];
+    if (h->samples < 6) return limit < 2 ? limit : 2;
+    if (h->cold_misses < 0.25f) return 0;
+    if (h->prediction_samples >= 6 && h->precision < 0.25f) return 1;
+    return h->cold_misses >= (float)limit ? limit : (int)ceilf(h->cold_misses);
+}
+
 /* Launch or refine x_proxy speculative NVMe prefetch for layer l >= 1 (0 ms shadow during NPU attn_hc!) */
 static void x_proxy_prefetch_start(q4_model_t *m, int l, const float *H_all, int B) {
     int P = g_spec_p;
@@ -7134,6 +7162,10 @@ static void x_proxy_prefetch_start(q4_model_t *m, int l, const float *H_all, int
         return;
     }
     if (P > Q4_SPEC_MAX) P = Q4_SPEC_MAX;
+    if (g_adaptive_prefetch) P = q4_prefetch_adaptive_width(m, l, B, P);
+    if (g_prefetch_stats) m->prefetch_stats.widths[P]++;
+    /* Leave any in-flight L+1 predictions available to the exact router. */
+    if (P == 0) return;
     ensure_batch_scratch();
 
     int cands[Q4_SPEC_MAX];
@@ -7199,6 +7231,7 @@ static void x_proxy_prefetch_start(q4_model_t *m, int l, const float *H_all, int
     /* Wait for previous layer's Phase-2 memcpy before reusing io_pool & g_spec_buf */
     io_pool_wait_copy();
     g_spec_io.ec = &m->experts;
+    g_spec_io.read_bytes = g_prefetch_stats ? &m->prefetch_read_bytes : NULL;
     g_spec_io.layer = l;
     atomic_init(&g_spec_io.n_cand, nc);
     g_spec_io.piece_mode = q4_io_coord_enabled();
@@ -7489,6 +7522,22 @@ static void sh_exp_down_worker(int tid, int nt, void *vctx) {
     }
 }
 
+static const double q4_prefetch_wait_upper_ms[Q4_PREFETCH_WAIT_BUCKETS - 1] = {
+    0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0,
+};
+
+static double q4_prefetch_layer_p95_ms(const q4_prefetch_stats_t *stats) {
+    uint64_t total = 0, cumulative = 0;
+    for (int i = 0; i < Q4_PREFETCH_WAIT_BUCKETS; i++) total += stats->waits[i];
+    if (total == 0) return 0.0;
+    const uint64_t rank = (total * 95 + 99) / 100;
+    for (int i = 0; i < Q4_PREFETCH_WAIT_BUCKETS - 1; i++) {
+        cumulative += stats->waits[i];
+        if (cumulative >= rank) return q4_prefetch_wait_upper_ms[i];
+    }
+    return -1.0; /* Outside the histogram's 32 ms range. */
+}
+
 static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B, float *out_all,
                                  const float *H_post_attn) {
     int spec_active = (g_spec_io.active && g_spec_io.layer == l);
@@ -7659,6 +7708,9 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
         } else {
             rem_indices[n_rem_miss++] = u;
         }
+    }
+    if (g_adaptive_prefetch && l >= 1 && B <= 4) {
+        q4_prefetch_observe(m, l, B, n_miss, spec_nc, n_spec_hits);
     }
     /* Step 3 Immediate Settlement: cancel all unneeded speculative pieces RIGHT NOW before slot/NPU work! */
     if (spec_active && g_spec_io.piece_mode) {
@@ -7903,7 +7955,7 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
 
     /* 3. Quantize x_all ONCE, launch NPU (shared_expert + Tier-1 HITs) FIRST, then overlap spec_io finish + LBA-sorted rem_miss! */
     double tc0 = now_s();
-    double io_exposed = 0.0, spec_wait_s = 0.0;
+    double io_exposed = 0.0, spec_wait_s = 0.0, layer_io_wait_s = 0.0;
     xq_cpu_t xqs_small[4];
     xq_cpu_t *xqs = (B <= 4) ? xqs_small : (xq_cpu_t *)malloc((size_t)B * sizeof(xq_cpu_t));
     quantize_x_batch(x_all, B, Q4_D, 64, xqs);
@@ -8249,6 +8301,7 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
         double tw_dt = now_s() - tw0;
         double iow = spec_wait_s + cw.t0_io_wait_s + io_tail;
         if (iow > tw_dt + spec_wait_s) iow = tw_dt + spec_wait_s;
+        layer_io_wait_s = iow;
         double t2c = (tw_dt + spec_wait_s) - iow;
         if (t2c < 0.0) t2c = 0.0;
         m->p_moe_io_wait_s += iow;
@@ -8258,6 +8311,7 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
             ec->io_time_s += io_exposed;
         }
     } else if (spec_wait_s > 0.0) {
+        layer_io_wait_s = spec_wait_s;
         m->p_moe_io_wait_s += spec_wait_s;
         io_exposed = spec_wait_s;
         ec->io_time_s += spec_wait_s;
@@ -8286,6 +8340,13 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
             }
         }
         free(temp_miss_mem);
+    }
+    if (g_prefetch_stats && n_miss > 0) {
+        m->prefetch_stats.cold_misses += (uint64_t)n_miss;
+        int bucket = 0;
+        const double wait_ms = layer_io_wait_s * 1000.0;
+        while (bucket < Q4_PREFETCH_WAIT_BUCKETS - 1 && wait_ms > q4_prefetch_wait_upper_ms[bucket]) bucket++;
+        m->prefetch_stats.waits[bucket]++;
     }
     if (B > 4) free(xqs);
     m->moe_compute_s += (now_s() - tc0) - io_exposed;
