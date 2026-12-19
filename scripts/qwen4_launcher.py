@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from qwen4_weights import (
-    DOWNLOAD_ERRORS, DOWNLOADS, EMBED, EMBED_BF16, ENGRAM, ENGRAM_BF16,
+    BASE_ORIGIN, BASE_REV, DOWNLOAD_ERRORS, DOWNLOADS, EMBED, EMBED_BF16, ENGRAM, ENGRAM_BF16,
     LOOP, MTP_DENSE_Q4, MTP_DENSE_Q8, MTP_EXPERTS, VISION_Q4, VISION_Q8,
     download_destination, download_status, install_weights, weight_ready,
 )
@@ -292,7 +292,7 @@ VENTUNO_TEXT_PRESET = dataclasses.replace(
     STEP2B_PRESET,
     key="v75",
     title="VENTUNO Q Fast Text",
-    badge="Default",
+    badge="Text",
     summary="Q4 dense and experts + k=4 Eq. 4 + 100% NPU output head + adaptive expert prefetch + MTP and SAM",
     metrics="17.04 tok/s mean across four short API tasks on the Stock weights",
     t2_mb=6144,
@@ -304,7 +304,7 @@ VENTUNO_DEMAND_PRESET = dataclasses.replace(
     VENTUNO_TEXT_PRESET,
     key="v75-demand",
     title="VENTUNO Q Fast Text + Demand-First I/O",
-    badge="Text",
+    badge="Default",
     summary=VENTUNO_TEXT_PRESET.summary + " + demand-first expert reads",
     metrics="17.05 tok/s mean across four short API tasks on the Stock weights",
     demand_first=True,
@@ -319,9 +319,9 @@ TILE32_TEXT_ENV = {
     "Q4_SAM_MIN": "4",
     "Q4_SAM_COOLDOWN": "6",
 }
-PRESETS[:0] = [VENTUNO_TEXT_PRESET, VENTUNO_DEMAND_PRESET, STEP2B_PRESET]
+PRESETS[:0] = [VENTUNO_DEMAND_PRESET, VENTUNO_TEXT_PRESET, STEP2B_PRESET]
 PRESET_BY_KEY: Dict[str, Preset] = {p.key: p for p in PRESETS}
-PRESET_KEYS = "ufz123456789xy"
+PRESET_KEYS = "fuz123456789xy"
 MODEL_VARIANTS: Tuple[Tuple[str, str, str], ...] = (
     ("stock", "Stock (oQ4e-mtp)", "qwen4-stock-packed"),
     ("obliterated", "Obliterated (oQ4e-mtp)", "qwen4-packed"),
@@ -348,13 +348,13 @@ class LaunchConfig:
     port: int = 8765
     bind: str = "127.0.0.1"
     max_seq: int = 131072
-    vision_file: str = VENTUNO_TEXT_PRESET.vision_file
-    vit_split: int = VENTUNO_TEXT_PRESET.vit_split
+    vision_file: str = VENTUNO_DEMAND_PRESET.vision_file
+    vit_split: int = VENTUNO_DEMAND_PRESET.vit_split
     embed_file: str = EMBED
     engram_file: str = ENGRAM
     auto_embed: bool = True
     auto_engram: bool = True
-    mtp_k: int = VENTUNO_TEXT_PRESET.mtp
+    mtp_k: int = VENTUNO_DEMAND_PRESET.mtp
     router_bias: float = 0.0
     prewarm: bool = True
     preload: bool = True
@@ -485,6 +485,13 @@ def model_dir_has_core(path: Path) -> bool:
 
 def resolve_model_variant_dir(variant_key: str, current_model_dir: str = "") -> Path:
     _, dirname = MODEL_VARIANT_BY_KEY[variant_key]
+    if variant_key == "stock" and current_model_dir:
+        current = Path(current_model_dir).expanduser()
+        try:
+            if (current / BASE_ORIGIN).read_text().strip() == BASE_REV and model_dir_has_core(current):
+                return current.resolve()
+        except (OSError, UnicodeError):
+            pass
     roots = model_search_roots(current_model_dir)
     for root in roots:
         cand = root / dirname
@@ -524,7 +531,7 @@ def detect_model_dir(explicit: Optional[str], model_variant: Optional[str] = Non
     if explicit:
         return str(Path(explicit).expanduser().resolve())
     if model_variant:
-        return str(resolve_model_variant_dir(model_variant))
+        return str(resolve_model_variant_dir(model_variant, load_paths().get("model_dir", "")))
     env_dir = os.environ.get("QWEN4_PACKED_DIR")
     if env_dir:
         return str(Path(env_dir).expanduser().resolve())
@@ -559,7 +566,7 @@ def detect_model_dir(explicit: Optional[str], model_variant: Optional[str] = Non
     for p in candidates:
         if next(p.glob("qwen4_*.bin"), None) is not None or (p / ".qwen4-downloads").is_dir():
             return str(p.resolve())
-    return str(default_oblit)
+    return str(default_oblit if prefer_obliterated else default_stock)
 
 
 def detect_binary_path(bin_dir: str) -> Path:
@@ -1087,7 +1094,7 @@ def wait_and_print_ready(cfg: LaunchConfig, stop_ev: threading.Event) -> None:
                     )
                     print(clr("  Press Ctrl+C to stop gracefully and release Hexagon NPU resources.", C.DIM))
                     print(clr("========================================================================", C.GREEN))
-                    print("")
+                    print("", flush=True)
                     return
         except (urllib.error.URLError, OSError, ValueError):
             time.sleep(0.4)
@@ -1098,6 +1105,7 @@ def launch_server(cfg: LaunchConfig, dry_run: bool = False, *, require_features:
     if errs and not dry_run:
         for e in errs:
             print(clr(f"[ERROR] {e}", C.RED, C.BOLD), file=sys.stderr)
+        print("Run ./qwen4-serve --menu to set up weights or select the engine directory.", file=sys.stderr)
         return 1
 
     cmd, env = build_command(cfg)
@@ -1110,7 +1118,7 @@ def launch_server(cfg: LaunchConfig, dry_run: bool = False, *, require_features:
     print(clr(f"[LAUNCHER] Preset: {cfg.preset().title}", C.BOLD, C.CYAN))
     print(clr("[LAUNCHER] Command:", C.DIM))
     print(format_shell_cmd(cmd, env))
-    print("")
+    print("", flush=True)
 
     try:
         proc = subprocess.Popen(cmd, env=env)
@@ -1141,9 +1149,10 @@ def launch_server(cfg: LaunchConfig, dry_run: bool = False, *, require_features:
 
 def parse_args(argv: List[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="hexagon-qwen4-v75 Interactive CLI/TUI Server Launcher (Arduino VENTUNO Q / Hexagon v75)",
+        description="Serve Qwen4 on Arduino VENTUNO Q. The default launch uses v75-demand with Stock weights.",
     )
-    ap.add_argument("--preset", choices=list(PRESET_BY_KEY.keys()), help="Launch preset directly (skip interactive TUI)")
+    ap.add_argument("--menu", action="store_true", help="Open the interactive configuration and weight setup menu")
+    ap.add_argument("--preset", choices=list(PRESET_BY_KEY.keys()), help="Select a launch preset (default: v75-demand)")
     ap.add_argument("--model", choices=list(MODEL_VARIANT_BY_KEY.keys()), help="Select model weights variant: stock or obliterated")
     ap.add_argument("--list", action="store_true", help="List all optimized configuration presets")
     ap.add_argument("--dir", dest="model_dir", help="Packed model directory (overrides --model / auto-detection)")
@@ -1176,10 +1185,13 @@ def main(argv: List[str]) -> int:
             print(f"     Measured: {p.metrics}\n")
         return 0
 
-    preset = PRESET_BY_KEY[args.preset] if args.preset else VENTUNO_TEXT_PRESET
+    preset = PRESET_BY_KEY[args.preset] if args.preset else VENTUNO_DEMAND_PRESET
+    model_variant = args.model
+    if not args.preset and not args.menu and model_variant is None:
+        model_variant = "stock"
     cfg = LaunchConfig(
         bin_dir=detect_bin_dir(args.bin_dir),
-        model_dir=detect_model_dir(args.model_dir, args.model, prefer_obliterated=preset is STEP2B_PRESET),
+        model_dir=detect_model_dir(args.model_dir, model_variant, prefer_obliterated=preset is STEP2B_PRESET),
         port=args.port,
         bind=args.bind,
         preload=not args.no_preload,
@@ -1207,12 +1219,12 @@ def main(argv: List[str]) -> int:
         cfg.router_bias = args.router_bias
     cfg.prewarm = not args.no_prewarm
 
-    if not args.preset and not args.dry_run:
+    if args.menu and not args.dry_run:
         if not run_interactive_menu(cfg):
             print("Launch cancelled.")
             return 0
 
-    require_features = not args.preset or cfg.preset() in (VENTUNO_TEXT_PRESET, VENTUNO_DEMAND_PRESET, STEP2B_PRESET)
+    require_features = args.menu or preset in (VENTUNO_DEMAND_PRESET, VENTUNO_TEXT_PRESET, STEP2B_PRESET)
     return launch_server(cfg, dry_run=args.dry_run, require_features=require_features)
 
 

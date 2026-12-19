@@ -8,16 +8,16 @@ Full port details, hardware verification (`test_v75_verify`), and step-by-step r
 
 ### Current default and board benchmarks
 
-The default **`v75`** text preset adapts the number of experts it prefetches, with a cap of four. On the VENTUNO Q, it averaged **17.04 tok/s** across four short API tasks, up **3.45%** from **16.47 tok/s** with fixed-width prefetch. Prefetch reads fell **23.85%**. The 2026-12-18 comparison used the same host and DSP binaries and unmodified Stock Q4 weights for all 32 requests, with 6 GiB Tier-2, Step 3 I/O coordination, MTP K=2, and SAM K=3.
+The default **`v75-demand`** preset combines adaptive expert prefetch, capped at four, with demand-first reads. It averaged **17.05 tok/s** across four short API tasks on the VENTUNO Q. Adaptive prefetch alone (`v75`) reached **17.04 tok/s**, up **3.45%** from **16.47 tok/s** with fixed-width prefetch, and reduced prefetch reads by **23.85%**. The 2026-12-18 comparison used the same host and DSP binaries and unmodified Stock Q4 weights for all 32 requests, with 6 GiB Tier-2, Step 3 I/O coordination, MTP K=2, and SAM K=3.
 
 | Expert prefetch | Demand-first reads | Mean decode (tok/s) | Prefetch reads (MiB/token) | Exposed expert I/O (ms/token) |
 | --- | --- | ---: | ---: | ---: |
 | Fixed width 2 | Off | 16.47 | 27.83 | 12.53 |
-| **Adaptive, cap 4 (`v75` default)** | **Off** | **17.04** | **21.19** | **11.49** |
+| Adaptive, cap 4 (`v75`) | Off | 17.04 | 21.19 | 11.49 |
 | Fixed width 2 | On | 16.69 | 28.19 | 12.23 |
-| Adaptive, cap 4 (`v75-demand`) | On | 17.05 | 21.29 | 11.52 |
+| **Adaptive, cap 4 (`v75-demand` default)** | **On** | **17.05** | **21.29** | **11.52** |
 
-The `v75-demand` preset combines adaptive prefetch with demand-first expert reads. It had the highest mean decode rate and cut the prefetch barrier from 1.78 to 1.19 ms/token. In this run, the added decode gain was 0.10% and exposed expert I/O was essentially unchanged. All eight flight JSON responses passed field validation. [Board comparison and optimization history (中文)](docs/VENTUNO_Q_PERFORMANCE_ZH.md#自适应专家预取与需求读优先)
+Demand-first reads cut the prefetch barrier from 1.78 to 1.19 ms/token when combined with adaptive prefetch. In this run, the added decode gain was 0.10% and exposed expert I/O was essentially unchanged. All eight flight JSON responses passed field validation. [Board comparison and optimization history (中文)](docs/VENTUNO_Q_PERFORMANCE_ZH.md#自适应专家预取与需求读优先)
 
 #### Earlier `v75` cache and I/O comparison
 
@@ -78,13 +78,13 @@ All results were measured on physical **Arduino VENTUNO Q** (`QCS8275`, `4×A78C
 - **Zero-Copy `spec_hit -> Tier-2` Swap, Tier-1 Admission Hysteresis & Cancellable Prefetch** ([`src/qwen4_engine.c`](src/qwen4_engine.c), [`src/qwen4_batch.h`](src/qwen4_batch.h)): Allocates Tier-2 Host-RAM slots individually (4 KB-aligned) for O(1) pointer swapping on `spec_hit -> Tier-2`, enforces Tier-1 admission hysteresis (`cf >= vf1 + 3`) and demotion filtering (`old_f >= 3`), and cancels unused `spec_io` chunks immediately on 0-miss warm layers. Cuts Phase-2 A55 `memcpy` volume by `~74%` (`xp_wait` `4.6–11.3 ms → 0.3–1.6 ms/tok`), lifting Fast cold-start to **`13.54 tok/s`** (`+6.8%`), Fast `--prewarm` to **`13.42 tok/s`** (`+10.4%`, up to `15.00 tok/s` C code), Turbo zh to **`13.58 tok/s`** (`+16.6%`), and Stock `k=8` to **`10.07–10.59 tok/s`** (`+12.0–13.7%`) while increasing cache hit rate with zero math approximation.
 - **Persistent Hot-Expert Tier-1 Pre-Warm & Cache-Aware Router Bias** ([`src/qwen4_engine.c`](src/qwen4_engine.c), [`src/qwen4_batch.h`](src/qwen4_batch.h)): Persists cross-session expert hit counts to `qwen4_hot_experts.bin` (`40 KB`, `--save-hot`) and pre-warms all Tier-1 NPU `rpcmem` slots (`1,208` slots / `2.04 GB`) in `0.2–1.4 s` via 4-thread LBA-sorted reads (`--prewarm`, boosting unseen Turn-1 decode **`+9.4% to +11.7%`** and prefill **`+7.6% to +31.4%`**). Optional `--router-bias 0.15|0.30` biases RAM-resident expert selection while keeping routing weights unbiased, cutting NVMe `moe_io` by **`45–70%`** (up to `96.3%` hit rate and **`13.39 tok/s`** JSON / **`11.56 tok/s`** zh).
 - **Standard OpenAI-Compatible API (`GET /v1/models`, `POST /v1/chat/completions`)** ([`src/qwen4_openai.h`](src/qwen4_openai.h), [`src/qwen4_serve.h`](src/qwen4_serve.h)): Drop-in compatibility with OpenAI Python SDK, Open WebUI, Cline, Roo Code, Continue.dev, and LangChain. Supports streaming SSE & non-streaming JSON, **automatic multi-turn KV prefix cache reuse** (`prompt_tokens_details.cached_tokens`), OpenAI `tools[]` → `tool_calls` (`finish_reason: "tool_calls"`, supporting both JSON and Qwen4 native XML `<function=...>` formats) with `--auto-think-tools` + `reasoning_content`, and full MTP K=2 + Leviathan lossless rejection sampling.
-- **Interactive CLI Server Launcher (`./qwen4-serve`)** ([`scripts/qwen4_launcher.py`](scripts/qwen4_launcher.py), [`src/qwen4_serve.h`](src/qwen4_serve.h)): Launch without arguments to download weights, choose a ready-to-run combination, or tune vision, tables, MTP and server settings. The menu shows which files are needed for unavailable presets.
+- **Server Launcher (`./qwen4-serve`)** starts `v75-demand` with Stock weights. Use `--menu` to download weights, choose a preset, or tune vision, tables, MTP and server settings. The menu shows which files are needed for unavailable presets. [Launcher](scripts/qwen4_launcher.py)
 - **Lossless `SAM + Prompt-Lookup`, Persistent `.q4pc` KV Cache, `DFlash-2` & `MFlashKV-Edge`** ([`src/qwen4_sam.h`](src/qwen4_sam.h), [`src/qwen4_kvcache.h`](src/qwen4_kvcache.h), [`src/qwen4_dflash2.h`](src/qwen4_dflash2.h), [`src/qwen4_mflash_kv.h`](src/qwen4_mflash_kv.h)): Adds an online zero-weight Suffix Automaton + 64 KiB 4-way 3-gram Prompt-Lookup drafter (`code_edit` **`21.27 tok/s`**, `+22.3%`, 0-byte diff PASS), atomic NVMe `.q4pc` multi-prefix KV persistence (**`11.54×`** cold-restart TTFT speedup), active/idle `cpu_pool_t` spin-grace (`0%` idle CPU), an opt-in clean-room MIT `DFlash-2` parallel block-diffusion drafter (`--dflash2`, **`18.15 tok/s`** JSON / **`19.98 tok/s`** SAM+DF2), and a default-on `160 MiB` `QSA + MFlashKV-Edge` scan-resistant LRU-K 4 KiB block pool with QD=4 parallel `pread` (**`12.70 tok/s`** @ 16K `88.4%` hit, 0-byte diff PASS, freeing `~640 MiB` RAM at 128K).
 - **Runtime `k=4 + Eq. 4` Rescaling & Zero-`numpy` Packing**: Adds `--top-k <1..8> --eq4` (EMNLP 2026 *"Watch Your Norms"*), zero-dependency C packers ([`src/pack_engram_fast.c`](src/pack_engram_fast.c), [`src/pack_vision_fast.c`](src/pack_vision_fast.c)), pure-Python MTP shortlist packing, Docker cross-build ([`scripts/build_ventuno_v75.sh`](scripts/build_ventuno_v75.sh)), and hardware verification harness ([`src/test_v75_verify.c`](src/test_v75_verify.c)).
 
 ### Multi-turn thinking prefix cache
 
-On the default `v75` text preset, the live server checkpoints the end of a thinking-enabled prompt before decoding. If the next turn omits the previous assistant's `reasoning_content` and the checkpoint tokens still match, it reuses the previous prompt and prefills the changed suffix. Clients can also send `"preserve_thinking": false` to omit assistant reasoning before the last user message from the model input. The API still returns new `reasoning_content` in JSON and SSE. Inspect `usage.prompt_tokens_details.cached_tokens` to see how many tokens were reused.
+On the default `v75-demand` text preset, the live server checkpoints the end of a thinking-enabled prompt before decoding. If the next turn omits the previous assistant's `reasoning_content` and the checkpoint tokens still match, it reuses the previous prompt and prefills the changed suffix. Clients can also send `"preserve_thinking": false` to omit assistant reasoning before the last user message from the model input. The API still returns new `reasoning_content` in JSON and SSE. Inspect `usage.prompt_tokens_details.cached_tokens` to see how many tokens were reused.
 
 In a three-turn Stock Q4 board test with disk caching disabled, turns two and three reused all **4,369** and **4,399** tokens of their preceding prompts. Turn two prefilled 30 new tokens in **0.66 s** with the checkpoint, compared with **29.09 s** for full prefill. The visible reply matched. [Board regression test](tests/test_v75_think_prefix.py)
 
@@ -94,23 +94,21 @@ In a three-turn Stock Q4 board test with disk caching disabled, turns two and th
 ./scripts/build_ventuno_v75.sh
 # Copy build-ventuno-v75/* to ~/hexagon-qwen4/ on the board.
 
-# 2. On the board, open the launcher.
+# 2. On the board, start the server with the Stock weights.
 cd ~/hexagon-qwen4
 ./qwen4-serve
 ```
 
-Use **0** to download and pack the base model, MTP and vision weights, or to download the optional BF16 tables and Loop sidecar. Use **d** to choose your NVMe folder or point to an existing packed model. The launcher remembers that folder. Enabled presets reflect the files on disk, and unavailable presets show the missing weights. Use the arrow keys or a shortcut to select a combination, then press **Enter** to start the server. The base install needs about 72 GB of free space while packing. If the destination already contains a partial pack of unknown origin, the launcher installs the new pack in a subfolder and selects it. Loop packing uses NumPy.
+The no-argument command starts **VENTUNO Q Fast Text + Demand-First I/O** (`v75-demand`, menu shortcut **f**) with the unmodified Stock weights and uses BF16 embedding and Engram tables when installed. Wait for **`[READY]`** before sending requests to `http://127.0.0.1:8765/v1`. Use `--dir` for an explicit packed directory or `--model` to choose a different weight variant.
 
-**VENTUNO Q Fast Text** (`v75`, shortcut **u**) is the default launcher preset. It uses Q4 dense weights and experts, `top-k=4` with Eq. 4, a Q6 Tile32 output head fully on the NPU, four CPU threads, a 2048 MiB Tier-1 cache with prewarm, and an elastic Tier-2 cache with a 6144 MiB limit. It enables Step 3 expert I/O coordination, lookahead, and adaptive expert prefetch (`Q4_ADAPTIVE_PREFETCH=1`, `--spec-p 4`). Text generation uses MTP `K=2` and SAM with up to three drafts.
+`v75-demand` and `v75` (shortcut **u**) both use Q4 dense weights and experts, `top-k=4` with Eq. 4, a Q6 Tile32 output head fully on the NPU, four CPU threads, a prewarmed 2048 MiB Tier-1 cache, and an elastic Tier-2 cache with a 6144 MiB limit. Both enable Step 3 I/O coordination, lookahead, and adaptive expert prefetch with `--spec-p 4`. `v75-demand` also enables demand-first reads. Text generation uses MTP `K=2` and SAM with up to three drafts.
 
-Select **VENTUNO Q Fast Text + Demand-First I/O** (`v75-demand`, shortcut **f**) and press **Enter** to launch the highest-throughput combination from the four-task Stock benchmark. This preset enables both adaptive prefetch and demand-first reads.
-
-Automatic model discovery for `v75` prefers the unmodified Stock pack and its BF16 tables when available. The selected or remembered model directory takes precedence. Use `--model stock` to select that pack explicitly. The `step2b` reference (shortcut **z**) uses the original two 2048 MiB cache requests and prefers the Obliterated pack with Q8 embedding and Q4 Engram. The `fast` preset includes vision.
+If you need to install weights or change presets, run `./qwen4-serve --menu`. Use **0** for downloads, **d** to choose an NVMe folder, and **w** to switch models. Select a preset and press **Enter** to launch. The base install needs about 72 GB while packing. If the destination has a partial pack of unknown origin, the launcher installs into a subfolder. The optional Loop sidecar requires NumPy. The `step2b` reference (shortcut **z**) uses two 2048 MiB cache requests and prefers the Obliterated pack with Q8 embedding and Q4 Engram. The `fast` preset includes vision.
 
 ```bash
-# Start the v75 text server or preview its launch settings.
-./qwen4-serve --preset v75
+# Preview the no-argument launch settings or open the setup menu with Stock selected.
 ./qwen4-serve --dry-run
+./qwen4-serve --menu --model stock
 
 # Select the unmodified weight pack, the Step 2B reference, or Fast Daily with vision.
 ./qwen4-serve --preset v75 --model stock
@@ -124,7 +122,7 @@ Automatic model discovery for `v75` prefers the unmodified Stock pack and its BF
 export QWEN4_PACKED_DIR=/path/to/qwen4-stock-packed
 Q4_PREFILL_HMX=fp16 Q4_TILE32_DENSE=1 Q4_LM_TILE32=1 Q4_VTCM_PRELOAD=0 \
 Q4_SAM=on Q4_SAM_K=3 Q4_SAM_MIN=4 Q4_SAM_COOLDOWN=6 Q4_IO_COORD=1 Q4_L1_LOOKAHEAD=1 \
-Q4_ADAPTIVE_PREFETCH=1 Q4_DEMAND_FIRST=0 \
+Q4_ADAPTIVE_PREFETCH=1 Q4_DEMAND_FIRST=1 \
 ADSP_LIBRARY_PATH="$PWD;/usr/lib/rfsa/adsp;/usr/share/qcom/qcs8275/Arduino/ventunoq/dsp/cdsp;/dsp/cdsp" \
 ./qwen4_ventuno \
   --dir "$QWEN4_PACKED_DIR" --dense qwen4_dense_q4.bin \
