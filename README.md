@@ -15,9 +15,9 @@ The default **`v75`** text preset adapts the number of experts it prefetches, wi
 | Fixed width 2 | Off | 16.47 | 27.83 | 12.53 |
 | **Adaptive, cap 4 (`v75` default)** | **Off** | **17.04** | **21.19** | **11.49** |
 | Fixed width 2 | On | 16.69 | 28.19 | 12.23 |
-| Adaptive, cap 4 | On | 17.05 | 21.29 | 11.52 |
+| Adaptive, cap 4 (`v75-demand`) | On | 17.05 | 21.29 | 11.52 |
 
-Demand-first reads are opt-in via `Q4_DEMAND_FIRST=1`. With adaptive prefetch, they cut the prefetch barrier from 1.78 to 1.19 ms/token. In this run, the added decode gain was 0.10% and exposed expert I/O was essentially unchanged. All eight flight JSON responses passed field validation. [Board comparison and optimization history (中文)](docs/VENTUNO_Q_PERFORMANCE_ZH.md#自适应专家预取与需求读优先)
+The `v75-demand` preset combines adaptive prefetch with demand-first expert reads. It had the highest mean decode rate and cut the prefetch barrier from 1.78 to 1.19 ms/token. In this run, the added decode gain was 0.10% and exposed expert I/O was essentially unchanged. All eight flight JSON responses passed field validation. [Board comparison and optimization history (中文)](docs/VENTUNO_Q_PERFORMANCE_ZH.md#自适应专家预取与需求读优先)
 
 #### Earlier `v75` cache and I/O comparison
 
@@ -103,6 +103,8 @@ Use **0** to download and pack the base model, MTP and vision weights, or to dow
 
 **VENTUNO Q Fast Text** (`v75`, shortcut **u**) is the default launcher preset. It uses Q4 dense weights and experts, `top-k=4` with Eq. 4, a Q6 Tile32 output head fully on the NPU, four CPU threads, a 2048 MiB Tier-1 cache with prewarm, and an elastic Tier-2 cache with a 6144 MiB limit. It enables Step 3 expert I/O coordination, lookahead, and adaptive expert prefetch (`Q4_ADAPTIVE_PREFETCH=1`, `--spec-p 4`). Text generation uses MTP `K=2` and SAM with up to three drafts.
 
+Select **VENTUNO Q Fast Text + Demand-First I/O** (`v75-demand`, shortcut **f**) and press **Enter** to launch the highest-throughput combination from the four-task Stock benchmark. This preset enables both adaptive prefetch and demand-first reads.
+
 Automatic model discovery for `v75` prefers the unmodified Stock pack and its BF16 tables when available. The selected or remembered model directory takes precedence. Use `--model stock` to select that pack explicitly. The `step2b` reference (shortcut **z**) uses the original two 2048 MiB cache requests and prefers the Obliterated pack with Q8 embedding and Q4 Engram. The `fast` preset includes vision.
 
 ```bash
@@ -115,8 +117,8 @@ Automatic model discovery for `v75` prefers the unmodified Stock pack and its BF
 ./qwen4-serve --preset step2b
 ./qwen4-serve --preset fast --router-bias 0.15
 
-# Opt in to demand-first expert reads.
-Q4_DEMAND_FIRST=1 ./qwen4-serve --preset v75 --model stock
+# Start the combined preset with the same model as the board benchmark.
+./qwen4-serve --preset v75-demand --model stock
 
 # For a one-shot CLI run, stop the server first and set the packed weights directory.
 export QWEN4_PACKED_DIR=/path/to/qwen4-stock-packed

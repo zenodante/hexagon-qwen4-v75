@@ -91,6 +91,7 @@ class Preset:
     lm_split: Optional[int] = None
     io_coord: Optional[bool] = None
     adaptive_prefetch: bool = False
+    demand_first: bool = False
     save_hot: bool = True
 
 
@@ -299,6 +300,15 @@ VENTUNO_TEXT_PRESET = dataclasses.replace(
     io_coord=True,
     adaptive_prefetch=True,
 )
+VENTUNO_DEMAND_PRESET = dataclasses.replace(
+    VENTUNO_TEXT_PRESET,
+    key="v75-demand",
+    title="VENTUNO Q Fast Text + Demand-First I/O",
+    badge="Text",
+    summary=VENTUNO_TEXT_PRESET.summary + " + demand-first expert reads",
+    metrics="17.05 tok/s mean across four short API tasks on the Stock weights",
+    demand_first=True,
+)
 TILE32_TEXT_ENV = {
     "Q4_PREFILL_HMX": "fp16",
     "Q4_TILE32_DENSE": "1",
@@ -309,9 +319,9 @@ TILE32_TEXT_ENV = {
     "Q4_SAM_MIN": "4",
     "Q4_SAM_COOLDOWN": "6",
 }
-PRESETS[:0] = [VENTUNO_TEXT_PRESET, STEP2B_PRESET]
+PRESETS[:0] = [VENTUNO_TEXT_PRESET, VENTUNO_DEMAND_PRESET, STEP2B_PRESET]
 PRESET_BY_KEY: Dict[str, Preset] = {p.key: p for p in PRESETS}
-PRESET_KEYS = "uz123456789xy"
+PRESET_KEYS = "ufz123456789xy"
 MODEL_VARIANTS: Tuple[Tuple[str, str, str], ...] = (
     ("stock", "Stock (oQ4e-mtp)", "qwen4-stock-packed"),
     ("obliterated", "Obliterated (oQ4e-mtp)", "qwen4-packed"),
@@ -633,7 +643,10 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
     if p.io_coord is not None:
         env.update(TILE32_TEXT_ENV)
         env["Q4_IO_COORD"] = env["Q4_L1_LOOKAHEAD"] = str(int(p.io_coord))
-    if p.adaptive_prefetch:
+    if p.demand_first:
+        env["Q4_ADAPTIVE_PREFETCH"] = str(int(p.adaptive_prefetch))
+        env["Q4_DEMAND_FIRST"] = "1"
+    elif p.adaptive_prefetch:
         env.setdefault("Q4_ADAPTIVE_PREFETCH", "1")
         env.setdefault("Q4_DEMAND_FIRST", "0")
     adsp_parts = [
@@ -1199,7 +1212,7 @@ def main(argv: List[str]) -> int:
             print("Launch cancelled.")
             return 0
 
-    require_features = not args.preset or cfg.preset() in (VENTUNO_TEXT_PRESET, STEP2B_PRESET)
+    require_features = not args.preset or cfg.preset() in (VENTUNO_TEXT_PRESET, VENTUNO_DEMAND_PRESET, STEP2B_PRESET)
     return launch_server(cfg, dry_run=args.dry_run, require_features=require_features)
 
 
