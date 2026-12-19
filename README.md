@@ -8,7 +8,20 @@ Full port details, hardware verification (`test_v75_verify`), and step-by-step r
 
 ### Current default and board benchmarks
 
-On the VENTUNO Q, the default **`v75`** text preset averaged **16.87 tok/s**, up **30.8%** from **12.89 tok/s** with the previous default settings. The 2026-12-16 comparison covered 10 configurations and 68 API requests using the same engine and unmodified Stock model weights. The rows below use two passes of four short greedy prompts with MTP K=2, SAM K=3, `top-k=4 + Eq. 4`, and the Q6 Tile32 output head fully on the NPU.
+The default **`v75`** text preset adapts the number of experts it prefetches, with a cap of four. On the VENTUNO Q, it averaged **17.04 tok/s** across four short API tasks, up **3.45%** from **16.47 tok/s** with fixed-width prefetch. Prefetch reads fell **23.85%**. The 2026-12-18 comparison used the same host and DSP binaries and unmodified Stock Q4 weights for all 32 requests, with 6 GiB Tier-2, Step 3 I/O coordination, MTP K=2, and SAM K=3.
+
+| Expert prefetch | Demand-first reads | Mean decode (tok/s) | Prefetch reads (MiB/token) | Exposed expert I/O (ms/token) |
+| --- | --- | ---: | ---: | ---: |
+| Fixed width 2 | Off | 16.47 | 27.83 | 12.53 |
+| **Adaptive, cap 4 (`v75` default)** | **Off** | **17.04** | **21.19** | **11.49** |
+| Fixed width 2 | On | 16.69 | 28.19 | 12.23 |
+| Adaptive, cap 4 | On | 17.05 | 21.29 | 11.52 |
+
+Demand-first reads are opt-in via `Q4_DEMAND_FIRST=1`. With adaptive prefetch, they cut the prefetch barrier from 1.78 to 1.19 ms/token. In this run, the added decode gain was 0.10% and exposed expert I/O was essentially unchanged. All eight flight JSON responses passed field validation. [Board comparison and optimization history (中文)](docs/VENTUNO_Q_PERFORMANCE_ZH.md#自适应专家预取与需求读优先)
+
+#### Earlier `v75` cache and I/O comparison
+
+On 2026-12-16, the 6 GiB fixed-prefetch `v75` profile averaged **16.87 tok/s**, up **30.8%** from **12.89 tok/s** for the former 2 GiB default. That comparison covered 10 configurations and 68 API requests with the same engine and unmodified Stock weights. The rows below use two passes of four short greedy prompts with MTP K=2, SAM K=3, `top-k=4 + Eq. 4`, and the Q6 Tile32 output head fully on the NPU.
 
 | Settings | Tier-2 limit | Step 3 I/O | English | Chinese | C11 | Flight JSON | Mean | Total API time |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -17,9 +30,9 @@ On the VENTUNO Q, the default **`v75`** text preset averaged **16.87 tok/s**, up
 | 4 GiB I/O control | 4 GiB | Off | 15.00 | 13.57 | 17.38 | 16.82 | 15.70 | 34.32 s |
 | Step 3, 4 GiB | 4 GiB | On | 14.51 | 13.89 | 16.54 | 16.58 | 15.38 | 33.15 s |
 | 6 GiB I/O control | 6 GiB | Off | 16.26 | 15.44 | 17.06 | 17.75 | 16.62 | 32.69 s |
-| **Current `v75` default** | **6 GiB** | **On** | **16.43** | **15.12** | **17.66** | **18.24** | **16.87** | **32.29 s** |
+| **Earlier `v75`, fixed width 2** | **6 GiB** | **On** | **16.43** | **15.12** | **17.66** | **18.24** | **16.87** | **32.29 s** |
 
-Decode rates are in tok/s. Total API time is the median wall time for four complete responses, including prefill. All 17 flight JSON responses in the full comparison passed tool-name and argument checks. The default allocated 3,552 Tier-2 slots and kept at least 3,895 MiB of available RAM during the tests. The v75 hardware verifier reported zero failures. [Full board comparison and optimization history (中文)](docs/VENTUNO_Q_PERFORMANCE_ZH.md#主分支-api-对照)
+Decode rates are in tok/s. Total API time is the median wall time for four complete responses, including prefill. All 17 flight JSON responses in the full comparison passed tool-name and argument checks. The 6 GiB `v75` profile allocated 3,552 Tier-2 slots and kept at least 3,895 MiB of available RAM during the tests. The v75 hardware verifier reported zero failures. [Full cache and I/O comparison (中文)](docs/VENTUNO_Q_PERFORMANCE_ZH.md#主分支-api-对照)
 
 [Faster decode on VENTUNO Q](docs/VENTUNO_Q_DECODE.md) documents the earlier 13.39 → 15.39 tok/s CLI comparison, the 15–20 tok/s latency budget, and standalone v75 User DMA at 47.06 GB/s. [中文优化路线图与性能上限分析](docs/VENTUNO_Q_OPTIMIZATION_ZH.md) covers the bottlenecks and bandwidth estimates.
 
@@ -82,7 +95,7 @@ cd ~/hexagon-qwen4
 
 Use **0** to download and pack the base model, MTP and vision weights, or to download the optional BF16 tables and Loop sidecar. Use **d** to choose your NVMe folder or point to an existing packed model. The launcher remembers that folder. Enabled presets reflect the files on disk, and unavailable presets show the missing weights. Use the arrow keys or a shortcut to select a combination, then press **Enter** to start the server. The base install needs about 72 GB of free space while packing. If the destination already contains a partial pack of unknown origin, the launcher installs the new pack in a subfolder and selects it. Loop packing uses NumPy.
 
-**VENTUNO Q Fast Text** (`v75`, shortcut **u**) is the default launcher preset. It uses Q4 dense weights and experts, `top-k=4` with Eq. 4, a Q6 Tile32 output head fully on the NPU, four CPU threads, a 2048 MiB Tier-1 cache with prewarm, and an elastic Tier-2 cache with a 6144 MiB limit. It enables Step 3 expert I/O coordination and lookahead. Text generation uses MTP `K=2` and SAM with up to three drafts.
+**VENTUNO Q Fast Text** (`v75`, shortcut **u**) is the default launcher preset. It uses Q4 dense weights and experts, `top-k=4` with Eq. 4, a Q6 Tile32 output head fully on the NPU, four CPU threads, a 2048 MiB Tier-1 cache with prewarm, and an elastic Tier-2 cache with a 6144 MiB limit. It enables Step 3 expert I/O coordination, lookahead, and adaptive expert prefetch (`Q4_ADAPTIVE_PREFETCH=1`, `--spec-p 4`). Text generation uses MTP `K=2` and SAM with up to three drafts.
 
 Automatic model discovery for `v75` prefers the unmodified Stock pack and its BF16 tables when available. The selected or remembered model directory takes precedence. Use `--model stock` to select that pack explicitly. The `step2b` reference (shortcut **z**) uses the original two 2048 MiB cache requests and prefers the Obliterated pack with Q8 embedding and Q4 Engram. The `fast` preset includes vision.
 
@@ -96,16 +109,20 @@ Automatic model discovery for `v75` prefers the unmodified Stock pack and its BF
 ./qwen4-serve --preset step2b
 ./qwen4-serve --preset fast --router-bias 0.15
 
+# Opt in to demand-first expert reads.
+Q4_DEMAND_FIRST=1 ./qwen4-serve --preset v75 --model stock
+
 # For a one-shot CLI run, stop the server first and set the packed weights directory.
 export QWEN4_PACKED_DIR=/path/to/qwen4-stock-packed
 Q4_PREFILL_HMX=fp16 Q4_TILE32_DENSE=1 Q4_LM_TILE32=1 Q4_VTCM_PRELOAD=0 \
 Q4_SAM=on Q4_SAM_K=3 Q4_SAM_MIN=4 Q4_SAM_COOLDOWN=6 Q4_IO_COORD=1 Q4_L1_LOOKAHEAD=1 \
+Q4_ADAPTIVE_PREFETCH=1 Q4_DEMAND_FIRST=0 \
 ADSP_LIBRARY_PATH="$PWD;/usr/lib/rfsa/adsp;/usr/share/qcom/qcs8275/Arduino/ventunoq/dsp/cdsp;/dsp/cdsp" \
 ./qwen4_ventuno \
   --dir "$QWEN4_PACKED_DIR" --dense qwen4_dense_q4.bin \
   --embed qwen4_embed_bf16.bin --engram qwen4_engram_bf16.bin \
   --npu --lm-split 100 --threads 4 --cache-mb 2048 --t2-mb 6144 \
-  --top-k 4 --eq4 --mtp 2 --spec-p 2 --prewarm --chat --gen 112 \
+  --top-k 4 --eq4 --mtp 2 --spec-p 4 --prewarm --chat --gen 112 \
   --prompt "Explain how Hexagon HVX executes 4-bit groupwise matrix multiplication."
 ```
 

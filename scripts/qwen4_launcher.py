@@ -90,6 +90,7 @@ class Preset:
     requires_loop: bool = False
     lm_split: Optional[int] = None
     io_coord: Optional[bool] = None
+    adaptive_prefetch: bool = False
     save_hot: bool = True
 
 
@@ -291,10 +292,12 @@ VENTUNO_TEXT_PRESET = dataclasses.replace(
     key="v75",
     title="VENTUNO Q Fast Text",
     badge="Default",
-    summary="Q4 experts and dense + k=4 Eq. 4 + 100% NPU output head + MTP and SAM",
-    metrics="16.87 tok/s mean across four short API tasks on the Stock weights",
+    summary="Q4 dense and experts + k=4 Eq. 4 + 100% NPU output head + adaptive expert prefetch + MTP and SAM",
+    metrics="17.04 tok/s mean across four short API tasks on the Stock weights",
     t2_mb=6144,
+    spec_p=4,
     io_coord=True,
+    adaptive_prefetch=True,
 )
 TILE32_TEXT_ENV = {
     "Q4_PREFILL_HMX": "fp16",
@@ -630,6 +633,9 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
     if p.io_coord is not None:
         env.update(TILE32_TEXT_ENV)
         env["Q4_IO_COORD"] = env["Q4_L1_LOOKAHEAD"] = str(int(p.io_coord))
+    if p.adaptive_prefetch:
+        env.setdefault("Q4_ADAPTIVE_PREFETCH", "1")
+        env.setdefault("Q4_DEMAND_FIRST", "0")
     adsp_parts = [
         cfg.bin_dir,
         "/usr/lib/rfsa/adsp",
@@ -648,7 +654,10 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
 
 
 def format_shell_cmd(cmd: List[str], env: Dict[str, str]) -> str:
-    keys = ("ADSP_LIBRARY_PATH", *TILE32_TEXT_ENV, "Q4_IO_COORD", "Q4_L1_LOOKAHEAD")
+    keys = (
+        "ADSP_LIBRARY_PATH", *TILE32_TEXT_ENV, "Q4_IO_COORD", "Q4_L1_LOOKAHEAD",
+        "Q4_ADAPTIVE_PREFETCH", "Q4_DEMAND_FIRST",
+    )
     settings = " ".join(f"{key}={shlex.quote(env[key])}" for key in keys if key in env)
     quoted = " ".join(shlex.quote(x) for x in cmd)
     return f"{settings} \\\n  {quoted}"
