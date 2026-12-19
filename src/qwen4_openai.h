@@ -327,6 +327,60 @@ static void oai_record_prefix_id(int32_t tok_id, int pos_after) {
     g_srv.oai_n_ids = pos_after;
 }
 
+static void oai_save_prompt_state(const q4_model_t *m) {
+    if (!g_srv.oai_prompt) g_srv.oai_prompt = malloc(sizeof(*g_srv.oai_prompt));
+    q4_oai_prompt_state_t *saved = g_srv.oai_prompt;
+    if (!saved) return;
+    saved->pos = 0;
+
+    const q4_state_t *st = &m->state;
+    saved->ple_prev1 = st->ple_prev1;
+    saved->ple_prev2 = st->ple_prev2;
+    memcpy(saved->ple_conv, st->ple_conv_state, sizeof(saved->ple_conv));
+    int la = 0;
+    for (int l = 0; l < Q4_LAYERS; l++) {
+        if (m->layers[l].is_full_attn) continue;
+        if (la >= Q4_LAYERS - Q4_FA_NUM) return;
+        memcpy(saved->la_conv[la], st->la_conv[l], sizeof(saved->la_conv[la]));
+        memcpy(saved->la_S[la], st->la_S[l], sizeof(saved->la_S[la]));
+        la++;
+    }
+    memcpy(saved->qsa_pending_k, st->qsa_pending_k, sizeof(saved->qsa_pending_k));
+    memcpy(saved->qsa_blk_pos3d, st->qsa_blk_pos3d, sizeof(saved->qsa_blk_pos3d));
+    saved->epoch = st->kvlog_epoch;
+    saved->pos = st->pos;
+}
+
+static int oai_restore_prompt_state(q4_model_t *m, const int32_t *ids, int n_ids) {
+    const q4_oai_prompt_state_t *saved = g_srv.oai_prompt;
+    q4_state_t *st = &m->state;
+    if (!saved || saved->pos <= 0 || saved->pos >= n_ids || saved->pos >= st->pos ||
+        saved->epoch != st->kvlog_epoch || (m->loop.loaded && m->loop.mode != Q4_LOOP_OFF) ||
+        memcmp(ids, g_srv.oai_ids, (size_t)saved->pos * sizeof(int32_t)) != 0) return 0;
+
+    st->ple_prev1 = saved->ple_prev1;
+    st->ple_prev2 = saved->ple_prev2;
+    memcpy(st->ple_conv_state, saved->ple_conv, sizeof(saved->ple_conv));
+    int la = 0;
+    for (int l = 0; l < Q4_LAYERS; l++) {
+        if (m->layers[l].is_full_attn) continue;
+        memcpy(st->la_conv[l], saved->la_conv[la], sizeof(saved->la_conv[la]));
+        memcpy(st->la_S[l], saved->la_S[la], sizeof(saved->la_S[la]));
+        la++;
+    }
+    memcpy(st->qsa_pending_k, saved->qsa_pending_k, sizeof(saved->qsa_pending_k));
+    memcpy(st->qsa_blk_pos3d, saved->qsa_blk_pos3d, sizeof(saved->qsa_blk_pos3d));
+    st->pos = saved->pos;
+    if (st->kvlog_synced_pos > st->pos) {
+        st->kvlog_synced_pos = 0;
+        st->kvlog_file_off = 0;
+        st->kvlog_path[0] = 0;
+    }
+    /* MTP KV is conditioned on shifted tokens, including the discarded decode. */
+    q4_mtp_reset(&g_srv.mtp);
+    return st->pos;
+}
+
 static void handle_oai_models(int cfd) {
     const char *js =
         "{\"object\":\"list\",\"data\":["
@@ -373,6 +427,8 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
     }
 
     /* Build combined system prompt (user system/developer messages + Qwen4 <tools> block) */
+    int preserve_thinking = json_get_bool(body, "preserve_thinking", 1);
+    const char *last_user = NULL;
     oai_sb_t sys_sb;
     oai_sb_init(&sys_sb, 512);
     {
@@ -390,6 +446,7 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
                     if (sys_sb.len > 0) oai_sb_appends(&sys_sb, "\n\n");
                     oai_extract_content(cv, &sys_sb);
                 }
+                if (!preserve_thinking && rsb.buf && strcmp(rsb.buf, "user") == 0) last_user = p;
                 oai_sb_free(&rsb);
                 p = json_skip_value(p);
             } else {
@@ -522,7 +579,7 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
                         n_ids += q4_tok_encode(&m->tok, "assistant\n", ids + n_ids, ids_cap - n_ids - 32);
                         ids[n_ids++] = Q4_TOK_THINK_S;
                         const char *rcv = json_find_top_val(p, "reasoning_content");
-                        if (rcv && *json_skip_ws(rcv) == '"') {
+                        if ((!last_user || p > last_user) && rcv && *json_skip_ws(rcv) == '"') {
                             oai_sb_t rcsb; oai_sb_init(&rcsb, 128);
                             oai_json_decode_str(json_skip_ws(rcv), &rcsb);
                             if (rcsb.len > 0) n_ids += q4_tok_encode(&m->tok, rcsb.buf, ids + n_ids, ids_cap - n_ids - 32);
@@ -593,10 +650,15 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
     q4_pc_get_dir(g_srv.dir, pc_dir, sizeof(pc_dir));
     int cached_tokens = 0;
     if (g_srv.oai_ids && g_srv.oai_n_ids > 0 && m->state.pos == g_srv.oai_n_ids &&
-        g_srv.oai_n_ids < n_ids && n_ids + 64 < m->state.max_seq &&
-        memcmp(ids, g_srv.oai_ids, (size_t)g_srv.oai_n_ids * sizeof(int32_t)) == 0) {
-        cached_tokens = g_srv.oai_n_ids;
-    } else {
+        n_ids + 64 < m->state.max_seq) {
+        if (g_srv.oai_n_ids < n_ids &&
+            memcmp(ids, g_srv.oai_ids, (size_t)g_srv.oai_n_ids * sizeof(int32_t)) == 0) {
+            cached_tokens = g_srv.oai_n_ids;
+        } else {
+            cached_tokens = oai_restore_prompt_state(m, ids, n_ids);
+        }
+    }
+    if (!cached_tokens) {
         int disk_n = 0;
         double disk_ms = 0.0;
         uint64_t disk_bytes = 0;
@@ -618,6 +680,7 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
     const int32_t *prefill_ids = ids + cached_tokens;
 
     /* Record full prompt prefix into g_srv.oai_ids */
+    if (g_srv.oai_prompt) g_srv.oai_prompt->pos = 0;
     if (n_ids > g_srv.oai_cap) {
         int ncap = (g_srv.oai_cap > 0) ? g_srv.oai_cap * 2 : 4096;
         while (ncap < n_ids + 256) ncap *= 2;
@@ -627,6 +690,8 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
     if (g_srv.oai_ids && g_srv.oai_cap >= n_ids) {
         memcpy(g_srv.oai_ids, ids, (size_t)n_ids * sizeof(int32_t));
         g_srv.oai_n_ids = n_ids;
+    } else {
+        g_srv.oai_n_ids = 0;
     }
 
     char cmpl_id[64];
@@ -693,6 +758,10 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
         q4_prefill_chunked_vis_multi_ex(m, prefill_ids, prefill_n, NULL, 0,
                                         g_srv.logits, all_H, n_tail,
                                         &g_srv.abort_gen, NULL, NULL);
+    }
+    if (think && m->state.pos == n_ids && g_srv.oai_n_ids == n_ids &&
+        (!m->loop.loaded || m->loop.mode == Q4_LOOP_OFF) && !atomic_load(&g_srv.abort_gen)) {
+        oai_save_prompt_state(m);
     }
     double prefill_ms = (now_s() - tpf0) * 1000.0;
 

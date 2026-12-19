@@ -82,6 +82,12 @@ All results were measured on physical **Arduino VENTUNO Q** (`QCS8275`, `4×A78C
 - **Lossless `SAM + Prompt-Lookup`, Persistent `.q4pc` KV Cache, `DFlash-2` & `MFlashKV-Edge`** ([`src/qwen4_sam.h`](src/qwen4_sam.h), [`src/qwen4_kvcache.h`](src/qwen4_kvcache.h), [`src/qwen4_dflash2.h`](src/qwen4_dflash2.h), [`src/qwen4_mflash_kv.h`](src/qwen4_mflash_kv.h)): Adds an online zero-weight Suffix Automaton + 64 KiB 4-way 3-gram Prompt-Lookup drafter (`code_edit` **`21.27 tok/s`**, `+22.3%`, 0-byte diff PASS), atomic NVMe `.q4pc` multi-prefix KV persistence (**`11.54×`** cold-restart TTFT speedup), active/idle `cpu_pool_t` spin-grace (`0%` idle CPU), an opt-in clean-room MIT `DFlash-2` parallel block-diffusion drafter (`--dflash2`, **`18.15 tok/s`** JSON / **`19.98 tok/s`** SAM+DF2), and a default-on `160 MiB` `QSA + MFlashKV-Edge` scan-resistant LRU-K 4 KiB block pool with QD=4 parallel `pread` (**`12.70 tok/s`** @ 16K `88.4%` hit, 0-byte diff PASS, freeing `~640 MiB` RAM at 128K).
 - **Runtime `k=4 + Eq. 4` Rescaling & Zero-`numpy` Packing**: Adds `--top-k <1..8> --eq4` (EMNLP 2026 *"Watch Your Norms"*), zero-dependency C packers ([`src/pack_engram_fast.c`](src/pack_engram_fast.c), [`src/pack_vision_fast.c`](src/pack_vision_fast.c)), pure-Python MTP shortlist packing, Docker cross-build ([`scripts/build_ventuno_v75.sh`](scripts/build_ventuno_v75.sh)), and hardware verification harness ([`src/test_v75_verify.c`](src/test_v75_verify.c)).
 
+### Multi-turn thinking prefix cache
+
+On the default `v75` text preset, the live server checkpoints the end of a thinking-enabled prompt before decoding. If the next turn omits the previous assistant's `reasoning_content` and the checkpoint tokens still match, it reuses the previous prompt and prefills the changed suffix. Clients can also send `"preserve_thinking": false` to omit assistant reasoning before the last user message from the model input. The API still returns new `reasoning_content` in JSON and SSE. Inspect `usage.prompt_tokens_details.cached_tokens` to see how many tokens were reused.
+
+In a three-turn Stock Q4 board test with disk caching disabled, turns two and three reused all **4,369** and **4,399** tokens of their preceding prompts. Turn two prefilled 30 new tokens in **0.66 s** with the checkpoint, compared with **29.09 s** for full prefill. The visible reply matched. [Board regression test](tests/test_v75_think_prefix.py)
+
 ### Quick Start (VENTUNO Q / Hexagon v75 Linux)
 ```bash
 # 1. Cross-compile DSP skeleton, Linux aarch64 engine, packers & qwen4-serve launcher (via Docker)

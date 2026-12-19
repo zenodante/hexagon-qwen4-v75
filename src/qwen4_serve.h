@@ -23,6 +23,19 @@
 #define MSG_NOSIGNAL 0
 #endif
 
+/* One OpenAI prompt boundary. Full-attention pages and completed QSA blocks
+ * stay in the live sequence and are addressed by position. */
+typedef struct {
+    int pos;
+    uint64_t epoch;
+    int64_t ple_prev1, ple_prev2;
+    float ple_conv[9 * Q4_CD];
+    float la_conv[Q4_LAYERS - Q4_FA_NUM][3 * Q4_LA_QKV_DIM];
+    q4_state_f16_t la_S[Q4_LAYERS - Q4_FA_NUM][Q4_LA_HV * Q4_LA_DV * Q4_LA_DK];
+    float qsa_pending_k[Q4_FA_NUM][Q4_QSA_BLOCK][Q4_QSA_HD];
+    int qsa_blk_pos3d[Q4_FA_NUM][3];
+} q4_oai_prompt_state_t;
+
 typedef struct {
     char dir[256];
     char dense_name[128];
@@ -59,6 +72,7 @@ typedef struct {
     int32_t *oai_ids; /* Committed token IDs in live KV cache for OpenAI automatic prefix reuse */
     int      oai_n_ids;
     int      oai_cap;
+    q4_oai_prompt_state_t *oai_prompt;
     double last_tok_s;
     double last_active_s;
     _Atomic int abort_gen;
@@ -615,6 +629,8 @@ static void srv_unload_locked(void) {
     g_srv.loaded = 0;
     g_srv.active_state_id[0] = 0;
     g_srv.oai_n_ids = 0;
+    free(g_srv.oai_prompt);
+    g_srv.oai_prompt = NULL;
     HEXA_LOG("[HEXA-SRV] Model unloaded (MemAvail=%ld MB)", get_mem_avail_mb());
 }
 
@@ -2458,6 +2474,7 @@ static void *client_thread(void *arg) {
                 send_json_resp(cfd, 409, "{\"rewound\":false,\"error\":\"busy\"}");
             } else {
                 g_srv.busy = 1;
+                g_srv.oai_n_ids = 0;
                 int rewound = 0, was_reset = 0, new_pos = 0;
                 const char *err_msg = NULL;
                 if (access(prev_sp, R_OK) != 0) {
