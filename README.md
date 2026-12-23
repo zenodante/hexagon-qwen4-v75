@@ -2,9 +2,169 @@
 
 > **Upstream Project & Original Author**: This repository is a **Hexagon v75 + Linux aarch64** port of [**afsozer/hexagon-qwen4**](https://github.com/afsozer/hexagon-qwen4) by [**@afsozer**](https://github.com/afsozer) (MIT License). All core bare-metal Hexagon HVX kernels, Dual-Chip prefill, Asymmetric `g64` 128K KV cache, native 4-bit MTP speculative decoding, and `Q4LP` zero-LoRA recurrent depth (`40 → 72` layers) originate from upstream.
 
+[Quick start](#quick-start-ventuno-q--hexagon-v75-linux) · [Six modes / 六种模式](#choose-a-server-mode) · [Parameters / 参数](#mode-parameters) · [Multi-turn chat / 多轮对话](#multi-turn-thinking-prefix-cache) · [Image input](#image-input) · [Board results](#current-default-and-board-benchmarks)
+
+On VENTUNO Q, the default Stock server averaged [**17.05 tok/s decode**](#current-default-and-board-benchmarks) across four short tasks and reached [**151.2 tok/s prefill**](#multi-turn-thinking-prefix-cache) on a 4,399-token prompt. The separate [4K Fast benchmark](#ventuno-q-prefill-benchmarks) reached **156.12 tok/s**.
+
+## Quick Start (VENTUNO Q / Hexagon v75 Linux)
+
+On the board, run **`./qwen4-serve`** for fast text with the original Stock weights, or **`./qwen4-serve --menu`** to choose a mode. 无参数直接启动模式 1，使用 `--menu` 打开菜单。
+
+**First install.** On the build host, run `./scripts/build_ventuno_v75.sh` with Docker and copy the contents of `build-ventuno-v75/` to `~/hexagon-qwen4/` on the board. Keep the engine, DSP library and launcher from the same build. [Build and verification guide](docs/VENTUNO_Q_V75.md#3-build-pack--run-on-ventuno-q)
+
+```bash
+# On the board
+cd ~/hexagon-qwen4
+./qwen4-serve --menu --model stock
+```
+
+Press **d** to choose a weights folder on NVMe, then **0** to install the base model, MTP and vision weights. Allow about 72 GB during packing. The installer uses a subfolder if it finds an incomplete pack of unknown origin. Select a mode and press **Enter**. When **`[READY]`** appears, open a second terminal on the board to check the server and send a first message.
+
+```bash
+curl -sS http://127.0.0.1:8765/v1/status
+curl -sS http://127.0.0.1:8765/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"What is 2 + 3?"}],"max_tokens":64}'
+```
+
+### Choose a server mode
+
+Press **1–6** or **↑/↓** to select, **c** to preview the resolved command, **Enter** to start or **q** to quit. The menu shows missing files next to disabled modes. To skip the menu, run **one** of the commands below on the board.
+
+| Key | Mode | When to use it | Direct launch with Stock weights |
+| --- | --- | --- | --- |
+| **1** | Fast text · 日常高速纯文本 | Chat, writing and coding | `./qwen4-serve` |
+| **2** | Everyday multimodal · 日常多模态 | Photos and screenshots | `./qwen4-serve --preset v75-vision --model stock` |
+| **3** | Full routing · 原生完整路由 | Text with all eight routed experts | `./qwen4-serve --preset v75-stock --model stock` |
+| **4** | Adaptive reasoning · 自适应推理 | Vary the number of passes through the core | `./qwen4-serve --preset v75-loop-auto --model stock` |
+| **5** | Maximum depth · 最大深度推理 | Run three passes for harder text tasks | `./qwen4-serve --preset v75-loop-3x --model stock` |
+| **6** | High-precision multimodal · 高精度多模态 | Small print and fine image details | `./qwen4-serve --preset v75-precision --model stock` |
+
+**Weights and routing are separate choices.** `--model stock` selects the original weights. Mode 1 uses those weights with four routed experts. Mode 3 selects eight. A plain `--menu` can use a saved or environment-selected directory. Check the model at the top of the menu or press **w** to switch.
+
+### Mode parameters
+
+**T1 / T2** are the expert cache budgets in MiB (`--cache-mb` / `--t2-mb`). Vision percentages show the NPU share requested through `--vit-split`. Use `./qwen4-serve --preset v75-vision --model stock --dry-run` to see the exact command for mode 2, or substitute any preset below.
+
+| Key | `--preset` | Dense | Experts per token | Vision / NPU | `--loop-mode` | T1 / T2 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | `v75-demand` | Q4 | 4 + Eq. 4 | Off | Off | 2048 / 6144 |
+| 2 | `v75-vision` | Q4 | 4 + Eq. 4 | Q4 / 90% or Q8 / 72% | Off | 2048 / 6144 |
+| 3 | `v75-stock` | Q4 | 8 | Off | Off | 2048 / 6144 |
+| 4 | `v75-loop-auto` | Q4 | 4 + Eq. 4 | Off | `auto` | 2048 / 6144 |
+| 5 | `v75-loop-3x` | Q4 | 4 + Eq. 4 | Off | `t3` | 2048 / 6144 |
+| 6 | `v75-precision` | Q8 | 8 | Q8 / 72% | Off | 1024 / 4096 |
+
+- **Vision.** Mode 2 prefers `qwen4_vision_q4.bin` and falls back to `qwen4_vision.bin`. Mode 6 requires the Q8 vision file and Q8 dense weights (`qwen4_dense.bin`). The other modes use `--vision none`.
+- **Reasoning depth.** Modes 4 and 5 require `qwen4_loop.bin`. Press **0** to install the Loop adapter with NumPy. Mode 5 runs 72 effective layers. Loop depth is independent of the [API thinking options](#multi-turn-thinking-prefix-cache).
+- **Routing.** Four-expert modes use `--top-k 4 --eq4`. Eight-expert modes use the engine default of eight with Eq. 4 off. Router bias defaults to zero. Modes 1–5 set `--lm-split 100` for the output head. Mode 6 lets the engine choose the split.
+
+#### Shared settings / 六种模式的通用参数
+
+| Setting | Defaults passed by the [launcher](scripts/qwen4_launcher.py) |
+| --- | --- |
+| Compute and context | `--npu`, `--threads 4`, `--max-seq 131072` (128K) |
+| Model loading | `--preload`, `--prewarm`, `--idle-unload 0`, with CPU pinning enabled |
+| Drafting | `--mtp 2`, `Q4_SAM=on`, `Q4_SAM_K=3`, `Q4_SAM_MIN=4`, `Q4_SAM_COOLDOWN=6` |
+| Prefill and layout | `Q4_PREFILL_HMX=fp16`, `Q4_TILE32_DENSE=1`, `Q4_LM_TILE32=1`, `Q4_VTCM_PRELOAD=0` |
+| Expert reads | `--spec-p 4`, `Q4_ADAPTIVE_PREFETCH=1`, `Q4_DEMAND_FIRST=1`, `Q4_IO_COORD=1`, `Q4_L1_LOOKAHEAD=1` |
+| Embedding and Engram | Each uses BF16 when available. The respective fallbacks are Q8 and Q4. |
+
+<details>
+<summary>Menu keys, command-line overrides and reference presets / 菜单快捷键、命令行参数和测试预设</summary>
+
+| Menu | Launcher option | Purpose and default |
+| --- | --- | --- |
+| **w** / **Tab** | `--model stock` or `--model obliterated` | Select or cycle installed weight packs. |
+| **d** / **e** | `--dir PATH` / `--bin-dir PATH` | Choose the packed weights directory or the engine and DSP directory. An explicit `--dir` takes priority over `--model`. |
+| **p** / **b** | `--port 8765` / `--bind 127.0.0.1` | Change the port or bind address. The menu switches between localhost and all interfaces. |
+| **c** | `--dry-run` | Preview the engine command and environment without starting a server. |
+| CLI | `--max-seq 65536` / `--mtp 0` | Reduce context to 64K or disable MTP. Valid MTP depths are 0–3. |
+| CLI | `--vision FILE` / `--vit-split PERCENT` | Select a vision file or `none`. Use 0 for CPU vision or 100 for NPU only. |
+| CLI | `--embed FILE` / `--engram FILE` | Override automatic table selection. |
+| CLI | `--router-bias 0.15` | Favor cached experts. Changes routing decisions. |
+| CLI | `--no-preload` / `--no-prewarm` / `--no-pin` | Disable eager loading, expert cache warmup or CPU pinning individually. |
+| CLI | `--idle-unload SECONDS` | Unload an idle model after the specified interval. The default `0` keeps it resident. |
+
+Use `--list` for the six menu modes and additional CLI-only profiles. Existing scripts can still use `fast`, `stock`, `loop-auto`, `loop-3x` and `precision` with their earlier settings. Use the `v75-*` names above to reproduce menu settings. Engine flags such as `--top-k`, `--cache-mb` and `--t2-mb` appear in the preview and are handled by `qwen4_ventuno`.
+
+```bash
+./qwen4-serve --list
+./qwen4-serve --preset v75-demand --model stock --dry-run
+./qwen4-serve --preset v75-vision --model stock --max-seq 65536 --port 8766 --dry-run
+./qwen4-serve --preset step2b --dry-run
+```
+
+</details>
+
+### Multi-turn thinking prefix cache
+
+**For everyday multi-turn chat, we recommend `preserve_thinking=false`.** This keeps previous answers in context and saves tokens when your client sends past reasoning. All six modes default to `true`. Send the conversation history in `messages` and set the following fields at the **top level of each `POST /v1/chat/completions` request**.
+
+**日常多轮对话建议设置 `"preserve_thinking": false`。** 六种模式默认都保留客户端回传的历史推理内容。设为 `false` 可保留之前的正式回答，减少历史推理占用的上下文。若希望本轮继续思考，同时设置 `"enable_thinking": true`。这两个参数随请求发送，无需重启服务。
+
+| Request field | Default | Effect |
+| --- | --- | --- |
+| `enable_thinking` | `false` for ordinary chat | Controls thinking on this turn. With a nonempty `tools` array, modes 1, 2, 4 and 5 automatically enable thinking unless explicitly overridden. |
+| `preserve_thinking` | **`true`** in all six modes | Set to `false` to skip assistant `reasoning_content` before the last user message. Reasoning after that message stays available during the current tool exchange. |
+
+The following request enables thinking for the new answer and omits reasoning from the earlier turn. To skip thinking on this turn too, set `"enable_thinking": false`.
+
+```bash
+curl -sS http://127.0.0.1:8765/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "qwen4-35b-a3b",
+    "enable_thinking": true,
+    "preserve_thinking": false,
+    "messages": [
+      {"role":"user","content":"What is 2 + 3?"},
+      {"role":"assistant","content":"5","reasoning_content":"..."},
+      {"role":"user","content":"Now multiply that by 4."}
+    ]
+  }'
+```
+
+The example keeps the answer `5` and skips the previous reasoning. Clients may also omit `reasoning_content` when resending history. For skipped reasoning, the prompt template still contains an empty `<think></think>` pair. Literal `<think>…</think>` text embedded inside `content` passes through unchanged. New reasoning, when generated, is returned separately in `reasoning_content` for JSON and streaming responses. [Request handling](src/qwen4_openai.h)
+
+**Prefix reuse is automatic.** With thinking enabled and Loop off (modes 1, 2, 3 and 6), the live server saves the prompt state before decoding. If the previous reasoning is omitted and the prompt tokens still match, it can reuse that checkpoint and prefill only the changed suffix. Modes 4 and 5 skip this extra checkpoint while Loop is active. Check `usage.prompt_tokens_details.cached_tokens` for the actual hit count.
+
+In a [three-turn Stock Q4 board test](tests/test_v75_think_prefix.py) with disk caching disabled (`Q4_KVCACHE=0`), turn two used `preserve_thinking=false` and turn three omitted `reasoning_content` on the client. They reused **4,369** and **4,399** tokens respectively. Both runs of the second prompt below excluded prior reasoning and produced the same visible answer.
+
+| Second turn | Cached tokens | Tokens to prefill | Prefill time |
+| --- | ---: | ---: | ---: |
+| Fresh prefill | 0 | 4,399 | 29.09 s |
+| Matching live checkpoint | 4,369 | 30 | **0.66 s** |
+
+**前缀缓存会自动尝试复用。** 两次对照都已省略历史推理。第二轮预填充从 29.09 秒缩短到 0.66 秒，是因为命中了 4,369 个前缀 token，只需处理新增的 30 个 token。可通过 `usage.prompt_tokens_details.cached_tokens` 查看实际命中量。
+
+### Image input
+
+Modes **2** and **6** accept images on the native streaming endpoint **`POST /v1/chat`**. Use `message` and an `images` array with up to four entries. Each entry contains `w`, `h` and `b64` (base64-encoded raw RGB24 pixels). Both dimensions must be positive multiples of 32 and each image can contain up to 1,048,576 pixels. The OpenAI-compatible `/v1/chat/completions` endpoint reads text parts only. [Native request parser](src/qwen4_serve.h)
+
+<details>
+<summary>Send a 448 × 256 RGB24 image on the board</summary>
+
+Use a raw `image.rgb` file containing exactly 344,064 bytes (448 × 256 × 3). For JPEG or PNG input, decode the file to RGB pixels first.
+
+```bash
+{
+  printf '%s' '{"message":"Describe this image.","images":[{"w":448,"h":256,"b64":"'
+  base64 < image.rgb | tr -d '\n'
+  printf '%s' '"}],"max_tokens":128}'
+} | curl -sSN http://127.0.0.1:8765/v1/chat \
+  -H 'Content-Type: application/json' --data-binary @-
+```
+
+</details>
+
 ## Arduino VENTUNO Q (`QCS8275` / Hexagon v75 / Ubuntu 24.04 aarch64) Highlights
 
 Full port details, hardware verification (`test_v75_verify`), and step-by-step reproduction guide: **[docs/VENTUNO_Q_V75.md](docs/VENTUNO_Q_V75.md)**
+
+> **VENTUNO Q prefill · 4K at 156.12 tok/s, 2K at 166.45–167.14 tok/s.** The Fast runs used Direct FP16 HMX and four routed experts with Eq. 4. HMX sparse QSA accelerates the second 2K chunk. [Run the prefill benchmarks](#ventuno-q-prefill-benchmarks) · [中文说明](docs/VENTUNO_Q_PREFILL_ZH.md#稀疏-qsa-的-hmx-加速)
+
+The default `v75-demand` server already enables Direct FP16 HMX and uses HMX sparse QSA for eligible batches through 4K. In the [multi-turn test](#multi-turn-thinking-prefix-cache), a full prefill of 4,399 tokens took 29.09 s (about **151.2 tok/s**) on Stock weights. Only 30 new tokens needed prefill when the prefix was reused. For API requests, divide uncached prompt tokens by `timings.prefill_ms / 1000`.
 
 ### Current default and board benchmarks
 
@@ -78,46 +238,13 @@ All results were measured on physical **Arduino VENTUNO Q** (`QCS8275`, `4×A78C
 - **Zero-Copy `spec_hit -> Tier-2` Swap, Tier-1 Admission Hysteresis & Cancellable Prefetch** ([`src/qwen4_engine.c`](src/qwen4_engine.c), [`src/qwen4_batch.h`](src/qwen4_batch.h)): Allocates Tier-2 Host-RAM slots individually (4 KB-aligned) for O(1) pointer swapping on `spec_hit -> Tier-2`, enforces Tier-1 admission hysteresis (`cf >= vf1 + 3`) and demotion filtering (`old_f >= 3`), and cancels unused `spec_io` chunks immediately on 0-miss warm layers. Cuts Phase-2 A55 `memcpy` volume by `~74%` (`xp_wait` `4.6–11.3 ms → 0.3–1.6 ms/tok`), lifting Fast cold-start to **`13.54 tok/s`** (`+6.8%`), Fast `--prewarm` to **`13.42 tok/s`** (`+10.4%`, up to `15.00 tok/s` C code), Turbo zh to **`13.58 tok/s`** (`+16.6%`), and Stock `k=8` to **`10.07–10.59 tok/s`** (`+12.0–13.7%`) while increasing cache hit rate with zero math approximation.
 - **Persistent Hot-Expert Tier-1 Pre-Warm & Cache-Aware Router Bias** ([`src/qwen4_engine.c`](src/qwen4_engine.c), [`src/qwen4_batch.h`](src/qwen4_batch.h)): Persists cross-session expert hit counts to `qwen4_hot_experts.bin` (`40 KB`, `--save-hot`) and pre-warms all Tier-1 NPU `rpcmem` slots (`1,208` slots / `2.04 GB`) in `0.2–1.4 s` via 4-thread LBA-sorted reads (`--prewarm`, boosting unseen Turn-1 decode **`+9.4% to +11.7%`** and prefill **`+7.6% to +31.4%`**). Optional `--router-bias 0.15|0.30` biases RAM-resident expert selection while keeping routing weights unbiased, cutting NVMe `moe_io` by **`45–70%`** (up to `96.3%` hit rate and **`13.39 tok/s`** JSON / **`11.56 tok/s`** zh).
 - **Standard OpenAI-Compatible API (`GET /v1/models`, `POST /v1/chat/completions`)** ([`src/qwen4_openai.h`](src/qwen4_openai.h), [`src/qwen4_serve.h`](src/qwen4_serve.h)): Drop-in compatibility with OpenAI Python SDK, Open WebUI, Cline, Roo Code, Continue.dev, and LangChain. Supports streaming SSE & non-streaming JSON, **automatic multi-turn KV prefix cache reuse** (`prompt_tokens_details.cached_tokens`), OpenAI `tools[]` → `tool_calls` (`finish_reason: "tool_calls"`, supporting both JSON and Qwen4 native XML `<function=...>` formats) with `--auto-think-tools` + `reasoning_content`, and full MTP K=2 + Leviathan lossless rejection sampling.
-- **Server Launcher (`./qwen4-serve`)** starts `v75-demand` with Stock weights. Use `--menu` to download weights, choose a preset, or tune vision, tables, MTP and server settings. The menu shows which files are needed for unavailable presets. [Launcher](scripts/qwen4_launcher.py)
+- **Server Launcher (`./qwen4-serve`)** starts `v75-demand` with Stock weights. Use `--menu` to choose a mode, install weights or configure the server. Use `--list` for all command-line presets. [Launcher](scripts/qwen4_launcher.py)
 - **Lossless `SAM + Prompt-Lookup`, Persistent `.q4pc` KV Cache, `DFlash-2` & `MFlashKV-Edge`** ([`src/qwen4_sam.h`](src/qwen4_sam.h), [`src/qwen4_kvcache.h`](src/qwen4_kvcache.h), [`src/qwen4_dflash2.h`](src/qwen4_dflash2.h), [`src/qwen4_mflash_kv.h`](src/qwen4_mflash_kv.h)): Adds an online zero-weight Suffix Automaton + 64 KiB 4-way 3-gram Prompt-Lookup drafter (`code_edit` **`21.27 tok/s`**, `+22.3%`, 0-byte diff PASS), atomic NVMe `.q4pc` multi-prefix KV persistence (**`11.54×`** cold-restart TTFT speedup), active/idle `cpu_pool_t` spin-grace (`0%` idle CPU), an opt-in clean-room MIT `DFlash-2` parallel block-diffusion drafter (`--dflash2`, **`18.15 tok/s`** JSON / **`19.98 tok/s`** SAM+DF2), and a default-on `160 MiB` `QSA + MFlashKV-Edge` scan-resistant LRU-K 4 KiB block pool with QD=4 parallel `pread` (**`12.70 tok/s`** @ 16K `88.4%` hit, 0-byte diff PASS, freeing `~640 MiB` RAM at 128K).
 - **Runtime `k=4 + Eq. 4` Rescaling & Zero-`numpy` Packing**: Adds `--top-k <1..8> --eq4` (EMNLP 2026 *"Watch Your Norms"*), zero-dependency C packers ([`src/pack_engram_fast.c`](src/pack_engram_fast.c), [`src/pack_vision_fast.c`](src/pack_vision_fast.c)), pure-Python MTP shortlist packing, Docker cross-build ([`scripts/build_ventuno_v75.sh`](scripts/build_ventuno_v75.sh)), and hardware verification harness ([`src/test_v75_verify.c`](src/test_v75_verify.c)).
 
-### Multi-turn thinking prefix cache
-
-On the default `v75-demand` text preset, the live server checkpoints the end of a thinking-enabled prompt before decoding. If the next turn omits the previous assistant's `reasoning_content` and the checkpoint tokens still match, it reuses the previous prompt and prefills the changed suffix. Clients can also send `"preserve_thinking": false` to omit assistant reasoning before the last user message from the model input. The API still returns new `reasoning_content` in JSON and SSE. Inspect `usage.prompt_tokens_details.cached_tokens` to see how many tokens were reused.
-
-In a three-turn Stock Q4 board test with disk caching disabled, turns two and three reused all **4,369** and **4,399** tokens of their preceding prompts. Turn two prefilled 30 new tokens in **0.66 s** with the checkpoint, compared with **29.09 s** for full prefill. The visible reply matched. [Board regression test](tests/test_v75_think_prefix.py)
-
-### Quick Start (VENTUNO Q / Hexagon v75 Linux)
-```bash
-# 1. Cross-compile DSP skeleton, Linux aarch64 engine, packers & qwen4-serve launcher (via Docker)
-./scripts/build_ventuno_v75.sh
-# Copy build-ventuno-v75/* to ~/hexagon-qwen4/ on the board.
-
-# 2. On the board, start the server with the Stock weights.
-cd ~/hexagon-qwen4
-./qwen4-serve
-```
-
-The no-argument command starts **VENTUNO Q Fast Text + Demand-First I/O** (`v75-demand`, menu shortcut **f**) with the unmodified Stock weights and uses BF16 embedding and Engram tables when installed. Wait for **`[READY]`** before sending requests to `http://127.0.0.1:8765/v1`. Use `--dir` for an explicit packed directory or `--model` to choose a different weight variant.
-
-`v75-demand` and `v75` (shortcut **u**) both use Q4 dense weights and experts, `top-k=4` with Eq. 4, a Q6 Tile32 output head fully on the NPU, four CPU threads, a prewarmed 2048 MiB Tier-1 cache, and an elastic Tier-2 cache with a 6144 MiB limit. Both enable Step 3 I/O coordination, lookahead, and adaptive expert prefetch with `--spec-p 4`. `v75-demand` also enables demand-first reads. Text generation uses MTP `K=2` and SAM with up to three drafts.
-
-If you need to install weights or change presets, run `./qwen4-serve --menu`. Use **0** for downloads, **d** to choose an NVMe folder, and **w** to switch models. Select a preset and press **Enter** to launch. The base install needs about 72 GB while packing. If the destination has a partial pack of unknown origin, the launcher installs into a subfolder. The optional Loop sidecar requires NumPy. The `step2b` reference (shortcut **z**) uses two 2048 MiB cache requests and prefers the Obliterated pack with Q8 embedding and Q4 Engram. The `fast` preset includes vision.
+#### One-shot engine benchmark
 
 ```bash
-# Preview the no-argument launch settings or open the setup menu with Stock selected.
-./qwen4-serve --dry-run
-./qwen4-serve --menu --model stock
-
-# Select the unmodified weight pack, the Step 2B reference, or Fast Daily with vision.
-./qwen4-serve --preset v75 --model stock
-./qwen4-serve --preset step2b
-./qwen4-serve --preset fast --router-bias 0.15
-
-# Start the combined preset with the same model as the board benchmark.
-./qwen4-serve --preset v75-demand --model stock
-
 # For a one-shot CLI run, stop the server first and set the packed weights directory.
 export QWEN4_PACKED_DIR=/path/to/qwen4-stock-packed
 Q4_PREFILL_HMX=fp16 Q4_TILE32_DENSE=1 Q4_LM_TILE32=1 Q4_VTCM_PRELOAD=0 \
@@ -132,18 +259,32 @@ ADSP_LIBRARY_PATH="$PWD;/usr/lib/rfsa/adsp;/usr/share/qcom/qcs8275/Arduino/ventu
   --prompt "Explain how Hexagon HVX executes 4-bit groupwise matrix multiplication."
 ```
 
-To reproduce 2K Fast Direct FP16 prefill on the board, use the matching host executable and DSP skeleton from the same build. For Stock, use `--top-k 8` and omit `--eq4`.
+### VENTUNO Q prefill benchmarks
+
+The 4,096-token needle test took **26.24 s (156.12 tok/s)** with the v75 prefill defaults. Switching sparse attention to the CPU took 33.39 s (122.68 tok/s). Both returned `849271.` The separate **150.14 tok/s** run used `Q4_PF_MOE_LIST=0 Q4_PF_QSA_HMX=check` to compare sampled attention batches against the CPU. Use `Q4_PF_QSA_HMX=1` for normal HMX execution.
+
+Run from the board directory containing a matching `qwen4_ventuno` and `libqwen4_skel.so`, with the server stopped. The December 14 tests used the `qwen4-packed` (Obliterated) weights, before Tile32. The commands below explicitly select the same prefill paths. Change `packed` for a different weights directory. Newer builds and Stock weights can give different timings and tokens.
 
 ```bash
-ADSP_LIBRARY_PATH="$PWD;/usr/lib/rfsa/adsp;/dsp/cdsp" \
-./qwen4_ventuno \
-  --dir "$QWEN4_PACKED_DIR" --dense qwen4_dense_q4.bin \
-  --embed qwen4_embed_bf16.bin --engram qwen4_engram_bf16.bin \
-  --npu --threads 4 --cache-mb 1792 --t2-mb 4096 \
-  --top-k 4 --eq4 --router-bias 0 --mtp 0 --temp 0 --gen 4 --prefill-bench 2048
+packed="$HOME/ventuno-q-qwen4/models/qwen4-packed"
+export ADSP_LIBRARY_PATH="$PWD;/usr/lib/rfsa/adsp;/usr/share/qcom/qcs8275/Arduino/ventunoq/dsp/cdsp;/dsp/cdsp"
+common=(--dir "$packed" --dense qwen4_dense_q4.bin
+        --embed qwen4_embed_bf16.bin --engram qwen4_engram_bf16.bin
+        --npu --threads 4 --cache-mb 1792 --t2-mb 4096
+        --router-bias 0 --mtp 0)
+
+# 4K Fast, with the diagnostics used in the default-path run
+Q4_PREFILL_HMX=fp16 Q4_PF_QSA_HMX=1 Q4_PF_MOE_LIST=1 Q4_PF_PROF=1 Q4_PREFILL_CHECK=1 \
+  ./qwen4_ventuno "${common[@]}" --top-k 4 --eq4 --gen 8 --needle-bench 4096 --needle-pos 2048
+
+# 2K Fast, with diagnostics disabled
+Q4_PREFILL_HMX=fp16 Q4_PF_PROF=0 Q4_PREFILL_CHECK=0 \
+  ./qwen4_ventuno "${common[@]}" --top-k 4 --eq4 --gen 4 --prefill-bench 2048
 ```
 
-For the 4K Fast QSA A/B, add `Q4_PF_MOE_LIST=0 Q4_PF_PROF=1 Q4_PREFILL_CHECK=1`, run with `Q4_PF_QSA_HMX=0` and `1`, and replace `--gen 4 --prefill-bench 2048` with `--gen 8 --needle-bench 4096 --needle-pos 2048`. For the 4,225-token Stock test, use `--top-k 8` without `--eq4` and `--needle-bench 4225 --needle-pos 3073`.
+Read the `Prefill ... tok in ...` line for input throughput. Check for `[HMX] mode=fp16`, `fallback=0`, and no missing-QSA-mask warning. `Q4_PREFILL_HMX=on` selects the older integer reconstruction path. The `hmx` mode in `tests/bench_v75_prefill.sh` tests that older path.
+
+For the paired 4K sweep (156.08–156.53 tok/s), set `Q4_PF_MOE_LIST=0` and compare `Q4_PF_QSA_HMX=0` with `1`. For full eight-expert routing, replace `--top-k 4 --eq4` with `--top-k 8`. It measured 144.49–144.83 tok/s at 2K. The longer eight-expert sweep used `--needle-bench 4225 --needle-pos 3073`. In these historical tests “Stock” denotes eight-expert routing on the same weights.
 
 The v75 verifier reported `failures=0`, including the masked attention check at 0.152% peak-normalized maximum error against FP32. Against the CPU attention path on the board, the sampled batches had relative L2 errors of 0.283–0.458% at 4K and 0.300–0.483% in the 25-query tail. The generated IDs matched. Rounding changed the hidden and recurrent hashes in the HMX sparse chunk. The final 129 tokens in the Stock test used CPU attention.
 

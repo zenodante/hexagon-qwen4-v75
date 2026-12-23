@@ -205,33 +205,37 @@ python3 scripts/pack_loop_sidecar.py /path/to/loop_adapter_dir -o "$QWEN4_PACKED
 
 ### 3.4 Launch HTTP/SSE Server with Interactive TUI Launcher (`./qwen4-serve`)
 
-`build_ventuno_v75.sh` bundles the launcher and its download helpers into `build-ventuno-v75/`. Run `./qwen4-serve` to start the `v75-demand` text server with Stock weights on `127.0.0.1:8765`. Use `./qwen4-serve --menu` for setup. Press **0** for downloads and **d** to choose a packed directory or an NVMe destination. The launcher remembers the directory and refreshes available presets after a download. Missing or incomplete weights disable their presets. **v**, **t**, and **n** select vision, MTP, and table combinations. The base install uses about 72 GB during packing and releases the source shards once the pack is installed. The Loop download requires NumPy. [Launcher](../scripts/qwen4_launcher.py)
+`build_ventuno_v75.sh` bundles the [launcher](../scripts/qwen4_launcher.py) and its download helpers into `build-ventuno-v75/`. Run `./qwen4-serve` for Fast text with Stock weights on `127.0.0.1:8765`. Use `./qwen4-serve --menu` for the [six server modes](../README.md#choose-a-server-mode). Select a number or use the arrow keys. Press **Enter** to launch, **c** to inspect the command or **q** to quit.
 
-The presets include Fast, Turbo, Stock, two Loop modes, Q8 Precision, Low-RAM Compact, and text-only modes with and without MTP. The table records a subset of the board benchmarks.
+Press **0** for downloads, **d** for the packed weights folder or **w** to switch models. The launcher remembers the directory and refreshes available modes after downloads. **e** sets the engine folder, **p** the port and **b** the bind address. Missing files appear next to disabled modes. The base install uses about 72 GB during packing and releases the source shards once the pack is installed. The Loop download requires NumPy.
 
-| Preset Key | Description | Key Configuration | Measured VENTUNO Q Performance |
-| --- | --- | --- | --- |
-| `v75-demand` *(Default)* | Fast Text + Demand-First I/O | Stock Q4, 6 GiB Tier-2, `k=4 + Eq. 4`, MTP K=2, SAM K=3, adaptive prefetch cap 4 | `17.05 tok/s` four-task decode mean |
-| `fast` | Fast Daily (`k=4 + Eq. 4`) | `dense_q4`, NPU, `T1=2100 / T2=4096 MB`, `k=4 + Eq. 4`, MTP, Q8 ViT (`72%`) | `10.63 tok/s` four-task decode mean · `29.2 tok/s` prefill · `3.82 s` ViT · `128K` KV |
-| `stock` | Stock `k=8` Routing | `dense_q4`, NPU, `T1=2100 / T2=4096 MB`, full `k=8`, MTP, Q8 ViT (`72%`) | `6.47 tok/s` decode · `25.5 tok/s` prefill · `3.82 s` ViT · `128K` KV |
-| `loop-auto` | Adaptive Loop (`40→~63L`) | `dense_q4`, `qwen4_loop.bin` (`auto`), `k=4 + Eq. 4`, Strict MTP, `1.00×` KV | `5.82 tok/s` decode · `88.9%` MTP accept · `~63L` |
-| `loop-3x` | Full Loop `3x` (`72L`) | `dense_q4`, `qwen4_loop.bin` (`t3`), `k=4 + Eq. 4`, Strict MTP, `1.00×` KV | `4.97 tok/s` decode · `85.5%` MTP accept · full `72L` |
-| `precision` | 8-bit Dense Precision | `qwen4_dense.bin`, `k=8`, `T1=1024 / T2=4096 MB`, MTP, Q8 ViT | Highest numerical precision baseline (`~4.8–5.5 tok/s`) |
-| `compact` | Low-RAM Compact | `dense_q4`, `T1=1024 / T2=1024 MB`, `64K` KV, `qwen4_vision_q4.bin` (`75%`) | Half RAM footprint · `3.71 s` Q4 ViT (`277 MB`) |
+All six modes request a 128K context, four compute threads, MTP K=2, SAM K=3, prewarming, adaptive prefetch capped at four and demand-first expert reads. They prefer BF16 tables when installed. Modes 1–5 request 2048 MiB Tier-1 and up to 6144 MiB Tier-2 with the output head on the NPU. Mode 6 keeps the smaller Q8 cache budget of 1024 and 4096 MiB. The 17.05 tok/s four-task result applies to mode 1 with Stock weights. The other combinations need separate board measurements.
+
+| Key | `--preset` | Dense | Routing | Vision | Loop |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `v75-demand` | Q4 | 4 + Eq. 4 | Off | Off |
+| 2 | `v75-vision` | Q4 | 4 + Eq. 4 | Q4 at 90% NPU, Q8 at 72% if needed | Off |
+| 3 | `v75-stock` | Q4 | 8 | Off | Off |
+| 4 | `v75-loop-auto` | Q4 | 4 + Eq. 4 | Off | `auto` |
+| 5 | `v75-loop-3x` | Q4 | 4 + Eq. 4 | Off | `t3` |
+| 6 | `v75-precision` | Q8 | 8 | Q8 at 72% NPU | Off |
+
+Use `--list` for additional command-line profiles. For example, `--preset v75` runs the adaptive-prefetch comparison and `--preset step2b` prefers the Obliterated pack with Q8 embedding, Q4 Engram and two 2048 MiB caches. The original `fast`, `stock`, `loop-auto`, `loop-3x` and `precision` names still select their older settings. Set `--vision`, `--vit-split`, `--mtp`, `--max-seq`, `--embed`, `--engram` or `--router-bias` on the command line for manual tuning.
 
 ```bash
 # Start the default Stock text server.
 ./qwen4-serve
 
-# Open the setup menu. Use c to preview the command or Enter to start.
-./qwen4-serve --menu
+# Open the menu with the Stock pack selected.
+./qwen4-serve --menu --model stock
 
-# Launch the vision preset with a custom bind address.
-./qwen4-serve --preset fast --port 8765 --bind 0.0.0.0
+# Start everyday multimodal on a different port.
+./qwen4-serve --preset v75-vision --port 8766
 
-# List presets or preview exact command without starting:
+# Preview a reasoning mode or run a comparison with MTP disabled.
 ./qwen4-serve --list
-./qwen4-serve --preset loop-auto --dry-run
+./qwen4-serve --preset v75-loop-auto --dry-run
+./qwen4-serve --preset v75-demand --model stock --mtp 0
 
 # Verify live server & stream chat via SSE:
 curl -s http://127.0.0.1:8765/v1/status
