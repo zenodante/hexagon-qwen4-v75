@@ -71,8 +71,26 @@ static void oai_sb_append_json_str(oai_sb_t *sb, const uint8_t *s, size_t n) {
             char esc[8];
             int el = snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
             oai_sb_append(sb, esc, (size_t)el);
-        } else {
+        } else if (c < 0x80) {
             oai_sb_append(sb, (const char *)&c, 1);
+        } else {
+            /* Validate UTF-8 sequence so truncated multi-byte tokens (e.g. max_tokens mid-CJK)
+             * never emit malformed UTF-8 into JSON responses (MobiInfer #493 hygiene). */
+            size_t need = 0;
+            if ((c & 0xE0) == 0xC0 && c >= 0xC2) need = 2;
+            else if ((c & 0xF0) == 0xE0) need = 3;
+            else if ((c & 0xF8) == 0xF0 && c <= 0xF4) need = 4;
+            int valid = (need > 0 && i + need <= n);
+            for (size_t k = 1; valid && k < need; k++) {
+                if ((s[i + k] & 0xC0) != 0x80) valid = 0;
+            }
+            if (valid) {
+                oai_sb_append(sb, (const char *)(s + i), need);
+                i += need - 1;
+            } else {
+                static const char rep[3] = { (char)0xEF, (char)0xBF, (char)0xBD };
+                oai_sb_append(sb, rep, 3);
+            }
         }
     }
     oai_sb_append(sb, "\"", 1);

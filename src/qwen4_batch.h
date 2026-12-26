@@ -3203,6 +3203,123 @@ static void deltanet_batch_worker(int tid, int nt, void *vctx) {
         float ss[Q4_MAX_BATCH];
         for (int t = 0; t < B; t++) ss[t] = 0.0f;
 
+#if defined(__aarch64__)
+        static int s_gdn_wy_dec = -1;
+        if (s_gdn_wy_dec < 0) {
+            const char *ev = getenv("Q4_GDN_WY_DEC");
+            s_gdn_wy_dec = (ev && (strcmp(ev, "0") == 0 || strcmp(ev, "off") == 0)) ? 0 : 1;
+        }
+        if (s_gdn_wy_dec && B >= 2 && B <= 4) {
+            /* Division-free FP32 WY 2-pass NEON fast path (MobiInfer #401):
+             * Precompute per-head kk[u][t], kq[u][t], and cumulative decay products G[t], P[t][u],
+             * turning 2*B sequential stack-row passes into 2 streaming passes with S_in prefetch! */
+            const float *qh_p[4], *kh_p[4], *vh_p[4];
+            float G[4], P[4][4], kk[4][4], kq[4][4];
+            for (int t = 0; t < B; t++) {
+                qh_p[t] = q_all + (size_t)t * Q4_LA_QKV_DIM + hk * Q4_LA_DK;
+                kh_p[t] = k_all + (size_t)t * Q4_LA_QKV_DIM + hk * Q4_LA_DK;
+                vh_p[t] = v_all + (size_t)t * Q4_LA_QKV_DIM + hv * Q4_LA_DV;
+                G[t] = (t == 0) ? decays[0] : (G[t - 1] * decays[t]);
+                P[t][t] = 1.0f;
+                for (int u = 0; u < t; u++) P[t][u] = P[t - 1][u] * decays[t];
+            }
+            for (int u = 0; u < B; u++) {
+                for (int t = u; t < B; t++) {
+                    float32x4_t ak0 = vdupq_n_f32(0.0f), ak1 = vdupq_n_f32(0.0f);
+                    float32x4_t aq0 = vdupq_n_f32(0.0f), aq1 = vdupq_n_f32(0.0f);
+                    for (int dk = 0; dk < Q4_LA_DK; dk += 8) {
+                        float32x4_t ku0 = vld1q_f32(kh_p[u] + dk), ku1 = vld1q_f32(kh_p[u] + dk + 4);
+                        ak0 = vfmaq_f32(ak0, ku0, vld1q_f32(kh_p[t] + dk));
+                        ak1 = vfmaq_f32(ak1, ku1, vld1q_f32(kh_p[t] + dk + 4));
+                        aq0 = vfmaq_f32(aq0, ku0, vld1q_f32(qh_p[t] + dk));
+                        aq1 = vfmaq_f32(aq1, ku1, vld1q_f32(qh_p[t] + dk + 4));
+                    }
+                    kk[u][t] = vaddvq_f32(vaddq_f32(ak0, ak1));
+                    kq[u][t] = vaddvq_f32(vaddq_f32(aq0, aq1));
+                }
+            }
+            float row[Q4_LA_DK] __attribute__((aligned(64)));
+            const float g_tot = G[B - 1];
+            const float32x4_t vg_tot = vdupq_n_f32(g_tot);
+            for (int dv = 0; dv < Q4_LA_DV; dv++) {
+                const q4_state_f16_t *Sr_in  = S_in  + dv * Q4_LA_DK;
+                q4_state_f16_t       *Sr_out = S_out + dv * Q4_LA_DK;
+                if (dv + 2 < Q4_LA_DV) __builtin_prefetch(S_in + (dv + 2) * Q4_LA_DK, 0, 1);
+                float32x4_t vk[4], vq[4];
+                for (int t = 0; t < B; t++) { vk[t] = vdupq_n_f32(0.0f); vq[t] = vdupq_n_f32(0.0f); }
+                /* Pass 1: FP16 -> FP32 load + simultaneous M_K[0..B-1] and M_Q[0..B-1] dots */
+                for (int dk = 0; dk < Q4_LA_DK; dk += 8) {
+                    float16x8_t h8 = vld1q_f16(Sr_in + dk);
+                    float32x4_t s0 = vcvt_f32_f16(vget_low_f16(h8));
+                    float32x4_t s1 = vcvt_f32_f16(vget_high_f16(h8));
+                    vst1q_f32(row + dk, s0);
+                    vst1q_f32(row + dk + 4, s1);
+                    for (int t = 0; t < B; t++) {
+                        vk[t] = vfmaq_f32(vk[t], s0, vld1q_f32(kh_p[t] + dk));
+                        vk[t] = vfmaq_f32(vk[t], s1, vld1q_f32(kh_p[t] + dk + 4));
+                        vq[t] = vfmaq_f32(vq[t], s0, vld1q_f32(qh_p[t] + dk));
+                        vq[t] = vfmaq_f32(vq[t], s1, vld1q_f32(qh_p[t] + dk + 4));
+                    }
+                }
+                /* Scalar division-free WY recurrence */
+                float delta[4], cw[4];
+                for (int t = 0; t < B; t++) {
+                    float mk_t = vaddvq_f32(vk[t]);
+                    float mq_t = vaddvq_f32(vq[t]);
+                    float kv_mem = G[t] * mk_t;
+                    for (int u = 0; u < t; u++) kv_mem += (delta[u] * P[t][u]) * kk[u][t];
+                    delta[t] = (vh_p[t][dv] - kv_mem) * betas[t];
+                    float yv = G[t] * mq_t;
+                    for (int u = 0; u <= t; u++) yv += (delta[u] * P[t][u]) * kq[u][t];
+                    yh[t][dv] = yv;
+                    ss[t] += yv * yv;
+                }
+                for (int u = 0; u < B; u++) cw[u] = delta[u] * P[B - 1][u];
+                /* Pass 2: Fused single-pass S_B = G[B-1]*S_0 + sum_u (cw[u]*k_u) -> FP16 */
+                if (B == 2) {
+                    float32x4_t vc0 = vdupq_n_f32(cw[0]), vc1 = vdupq_n_f32(cw[1]);
+                    for (int dk = 0; dk < Q4_LA_DK; dk += 8) {
+                        float32x4_t s0 = vmulq_f32(vld1q_f32(row + dk),     vg_tot);
+                        float32x4_t s1 = vmulq_f32(vld1q_f32(row + dk + 4), vg_tot);
+                        s0 = vfmaq_f32(s0, vc0, vld1q_f32(kh_p[0] + dk));
+                        s1 = vfmaq_f32(s1, vc0, vld1q_f32(kh_p[0] + dk + 4));
+                        s0 = vfmaq_f32(s0, vc1, vld1q_f32(kh_p[1] + dk));
+                        s1 = vfmaq_f32(s1, vc1, vld1q_f32(kh_p[1] + dk + 4));
+                        vst1q_f16(Sr_out + dk, vcombine_f16(vcvt_f16_f32(s0), vcvt_f16_f32(s1)));
+                    }
+                } else if (B == 3) {
+                    float32x4_t vc0 = vdupq_n_f32(cw[0]), vc1 = vdupq_n_f32(cw[1]), vc2 = vdupq_n_f32(cw[2]);
+                    for (int dk = 0; dk < Q4_LA_DK; dk += 8) {
+                        float32x4_t s0 = vmulq_f32(vld1q_f32(row + dk),     vg_tot);
+                        float32x4_t s1 = vmulq_f32(vld1q_f32(row + dk + 4), vg_tot);
+                        s0 = vfmaq_f32(s0, vc0, vld1q_f32(kh_p[0] + dk));
+                        s1 = vfmaq_f32(s1, vc0, vld1q_f32(kh_p[0] + dk + 4));
+                        s0 = vfmaq_f32(s0, vc1, vld1q_f32(kh_p[1] + dk));
+                        s1 = vfmaq_f32(s1, vc1, vld1q_f32(kh_p[1] + dk + 4));
+                        s0 = vfmaq_f32(s0, vc2, vld1q_f32(kh_p[2] + dk));
+                        s1 = vfmaq_f32(s1, vc2, vld1q_f32(kh_p[2] + dk + 4));
+                        vst1q_f16(Sr_out + dk, vcombine_f16(vcvt_f16_f32(s0), vcvt_f16_f32(s1)));
+                    }
+                } else {
+                    float32x4_t vc0 = vdupq_n_f32(cw[0]), vc1 = vdupq_n_f32(cw[1]), vc2 = vdupq_n_f32(cw[2]), vc3 = vdupq_n_f32(cw[3]);
+                    for (int dk = 0; dk < Q4_LA_DK; dk += 8) {
+                        float32x4_t s0 = vmulq_f32(vld1q_f32(row + dk),     vg_tot);
+                        float32x4_t s1 = vmulq_f32(vld1q_f32(row + dk + 4), vg_tot);
+                        s0 = vfmaq_f32(s0, vc0, vld1q_f32(kh_p[0] + dk));
+                        s1 = vfmaq_f32(s1, vc0, vld1q_f32(kh_p[0] + dk + 4));
+                        s0 = vfmaq_f32(s0, vc1, vld1q_f32(kh_p[1] + dk));
+                        s1 = vfmaq_f32(s1, vc1, vld1q_f32(kh_p[1] + dk + 4));
+                        s0 = vfmaq_f32(s0, vc2, vld1q_f32(kh_p[2] + dk));
+                        s1 = vfmaq_f32(s1, vc2, vld1q_f32(kh_p[2] + dk + 4));
+                        s0 = vfmaq_f32(s0, vc3, vld1q_f32(kh_p[3] + dk));
+                        s1 = vfmaq_f32(s1, vc3, vld1q_f32(kh_p[3] + dk + 4));
+                        vst1q_f16(Sr_out + dk, vcombine_f16(vcvt_f16_f32(s0), vcvt_f16_f32(s1)));
+                    }
+                }
+            }
+        } else
+#endif
+        {
         float row[Q4_LA_DK] __attribute__((aligned(64)));
         for (int dv = 0; dv < Q4_LA_DV; dv++) {
             const q4_state_f16_t *Sr_in  = S_in  + dv * Q4_LA_DK;
@@ -3258,6 +3375,7 @@ static void deltanet_batch_worker(int tid, int nt, void *vctx) {
 #else
             for (int dk = 0; dk < Q4_LA_DK; dk++) Sr_out[dk] = row[dk];
 #endif
+        }
         }
 
         for (int t = 0; t < B; t++) {
@@ -10399,7 +10517,13 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
     /* Direct FP16 HMX path: fuse sh_exp into Phase 0 of npu_macro_moe_thread so it overlaps 100%
      * behind CPU macro_moe_worker AND the 2-thread A55 NVMe prefetcher (saves ~0.44s)! */
     if (use_f16_router) {
-        if (sh_fused_macro && M >= 128 && g_ventuno_fast && ordered != NULL) {
+        static int s_pf_sh_min_m = -1;
+        if (s_pf_sh_min_m < 0) {
+            const char *ev = getenv("Q4_PF_SH_MIN_M");
+            s_pf_sh_min_m = (ev && *ev) ? atoi(ev) : 32;
+            if (s_pf_sh_min_m < 1) s_pf_sh_min_m = 128;
+        }
+        if (sh_fused_macro && M >= s_pf_sh_min_m && g_ventuno_fast && ordered != NULL) {
             g_raw_all = (float *)malloc((size_t)M * sizeof(float));
             if (g_raw_all) {
                 qmat_gemm_cpu_preq(&m->pool, &lw->sh_exp_gate, x_all, xqs, M, g_raw_all);
@@ -10421,17 +10545,41 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
         exps[j + 1] = tmp;
     }
 
-    /* 1b. Zero-cost prefill cache warming: fill empty Tier-1 / Tier-2 slots evenly across 40 layers
-     * with the highest-frequency uncached experts from this prefill (0 extra UFS reads!) */
+    /* 1b. Zero-cost prefill cache warming (MobiInfer #398 tail-warm + 1x..4x recency ramp + full T2 quota):
+     * fill empty Tier-1 / Tier-2 slots evenly across 40 layers with highest recency-weighted uncached experts
+     * (0 extra UFS reads!), and on full cache during long prompts pin resident tail experts & refresh cold victims. */
     if (ec->n_slots > 0) {
+        static int s_pf_tail_warm = -1;
+        if (s_pf_tail_warm < 0) {
+            const char *ev = getenv("Q4_PF_TAIL_WARM");
+            s_pf_tail_warm = (ev && (strcmp(ev, "0") == 0 || strcmp(ev, "off") == 0)) ? 0 : 1;
+        }
         ec->clock++;
-        int empty_t1[64], n_et1 = 0;
-        int empty_t2[64], n_et2 = 0;
+        /* MobiInfer #398: preserve conservative 64-slot quota on short prompts (M < 128) to avoid
+         * polluting Tier-2 with 1-hit prompt experts; enable full 128-slot quota + 1x..4x recency
+         * ramp + resident tail pinning strictly on long prompts (M >= 128). */
+        const int long_tail_warm = (s_pf_tail_warm && M >= 128);
+        int warm_score[Q4_N_EXPERTS];
+        for (int u = 0; u < n_exps; u++) {
+            if (long_tail_warm) {
+                int sc = 0;
+                const int denom = M - 1;
+                for (int p = 0; p < exps[u].n_toks; p++) {
+                    sc += 1 + (3 * (int)exps[u].tok_idx[p]) / denom; /* 1x..4x linear recency ramp */
+                }
+                warm_score[u] = sc;
+            } else {
+                warm_score[u] = exps[u].n_toks;
+            }
+        }
+        int empty_t1[128], n_et1 = 0;
+        int empty_t2[128], n_et2 = 0;
+        int cap_per_layer = long_tail_warm ? 128 : 64;
         int q_t1 = (ec->n_tier1 > 0) ? ((ec->n_tier1 + Q4_LAYERS - 1) / Q4_LAYERS) : 0;
         int n_t2_tot = ec->n_slots - ec->n_tier1;
         int q_t2 = (n_t2_tot > 0) ? ((n_t2_tot + Q4_LAYERS - 1) / Q4_LAYERS) : 0;
-        if (q_t1 > 64) q_t1 = 64;
-        if (q_t2 > 64) q_t2 = 64;
+        if (q_t1 > cap_per_layer) q_t1 = cap_per_layer;
+        if (q_t2 > cap_per_layer) q_t2 = cap_per_layer;
         for (int s = 0; s < ec->n_tier1 && n_et1 < q_t1; s++) {
             if (ec->slot_key[s] < 0) empty_t1[n_et1++] = s;
         }
@@ -10441,42 +10589,56 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
         int total_warm = n_et1 + n_et2;
         uint8_t picked[Q4_N_EXPERTS] = {0};
         if (total_warm > 0) {
+            int chosen_u[256], chosen_ws[256], n_chosen = 0;
             for (int w = 0; w < total_warm; w++) {
-                int best_u = -1, best_nt = 0;
+                int best_u = -1, best_sc = 0;
                 for (int u = 0; u < n_exps; u++) {
-                    if (!picked[u] && !exps[u].cached_ptr && exps[u].n_toks > best_nt) {
-                        best_nt = exps[u].n_toks;
+                    if (!picked[u] && !exps[u].cached_ptr && warm_score[u] > best_sc) {
+                        best_sc = warm_score[u];
                         best_u = u;
                     }
                 }
                 if (best_u < 0) break;
                 picked[best_u] = 1;
-                int ws = (w < n_et1) ? empty_t1[w] : empty_t2[w - n_et1];
-                int key = l * Q4_N_EXPERTS + exps[best_u].exp_id;
+                chosen_u[n_chosen]  = best_u;
+                chosen_ws[n_chosen] = (w < n_et1) ? empty_t1[w] : empty_t2[w - n_et1];
+                n_chosen++;
+            }
+            /* Reverse-priority LRU touch so the hottest tail expert lands at MRU head */
+            for (int i = n_chosen - 1; i >= 0; i--) {
+                int u = chosen_u[i], ws = chosen_ws[i];
+                int key = l * Q4_N_EXPERTS + exps[u].exp_id;
                 ec->slot_key[ws] = key;
-                ec->slot_lru[ws] = ec->clock;
+                ec->slot_lru[ws] = ++ec->clock;
                 ec->key_to_slot[key] = ws;
-                ec_touch_freq(ec, key, best_nt > 8 ? 8 : best_nt);
+                int fadd = exps[u].n_toks > 8 ? 8 : exps[u].n_toks;
+                ec_touch_freq(ec, key, fadd);
                 if (ws < ec->n_tier1 && ec->slot_dirty) ec->slot_dirty[ws] = 1;
-                exps[best_u].warm_slot = ws;
+                exps[u].warm_slot = ws;
             }
         } else {
-            /* F2b-1: Even when cache is full, allow up to 4 very hot uncached prefill experts (n_toks >= 16)
-             * to replace cold freq<=1 victims via W-TinyLFU (0 extra UFS reads!) */
-            int replaced = 0;
-            for (int w = 0; w < 4; w++) {
-                int best_u = -1, best_nt = 15;
+            /* Pin already-resident hot tail experts on long prompts so tail refresh never evicts them */
+            if (s_pf_tail_warm && M >= 128) {
                 for (int u = 0; u < n_exps; u++) {
-                    if (!picked[u] && !exps[u].cached_ptr && exps[u].n_toks > best_nt) {
-                        best_nt = exps[u].n_toks;
+                    if (exps[u].cached_ptr && exps[u].cache_slot >= 0 && warm_score[u] >= 4) {
+                        ec->slot_lru[exps[u].cache_slot] = ec->clock;
+                    }
+                }
+            }
+            /* F2b-1 / Tail Refresh: allow up to max_rep hottest uncached prefill experts to replace cold freq<=1 victims */
+            int max_rep = (s_pf_tail_warm && M >= 128) ? 8 : 4;
+            int min_sc  = (s_pf_tail_warm && M >= 128) ? 16 : 15;
+            int rep_u[8], rep_ws[8], n_rep = 0;
+            for (int w = 0; w < max_rep; w++) {
+                int best_u = -1, best_sc = min_sc;
+                for (int u = 0; u < n_exps; u++) {
+                    if (!picked[u] && !exps[u].cached_ptr && warm_score[u] > best_sc) {
+                        best_sc = warm_score[u];
                         best_u = u;
                     }
                 }
                 if (best_u < 0) break;
                 picked[best_u] = 1;
-                int key = l * Q4_N_EXPERTS + exps[best_u].exp_id;
-                ec_touch_freq(ec, key, best_nt > 8 ? 8 : best_nt);
-                /* Prefer cold Tier-2 victim first, else cold Tier-1 victim (freq <= 1, oldest LRU) */
                 int ws = -1;
                 uint64_t best_lru = UINT64_MAX;
                 for (int s = ec->n_tier1; s < ec->n_slots; s++) {
@@ -10498,14 +10660,18 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
                 if (ws < 0) break;
                 int old_key = ec->slot_key[ws];
                 if (old_key >= 0) ec->key_to_slot[old_key] = -1;
+                int key = l * Q4_N_EXPERTS + exps[best_u].exp_id;
                 ec->slot_key[ws] = key;
-                ec->slot_lru[ws] = ec->clock;
                 ec->key_to_slot[key] = ws;
+                ec_touch_freq(ec, key, exps[best_u].n_toks > 8 ? 8 : exps[best_u].n_toks);
                 if (ws < ec->n_tier1 && ec->slot_dirty) ec->slot_dirty[ws] = 1;
                 exps[best_u].warm_slot = ws;
-                replaced++;
+                rep_u[n_rep] = best_u; rep_ws[n_rep] = ws; n_rep++;
             }
-            (void)replaced;
+            for (int i = n_rep - 1; i >= 0; i--) {
+                ec->slot_lru[rep_ws[i]] = ++ec->clock;
+            }
+            (void)rep_u;
         }
     }
 

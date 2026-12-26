@@ -63,6 +63,8 @@ typedef struct {
     float k3_third_thr;  /* adaptive K=3 gate on 2nd/3rd draft margin (default 1.2f stock) */
     int user_thr_override; /* 1 if CLI explicitly set --mtp-margin / --k2-margin / --k3-margin */
     float ema_accept;
+    float p_geo_ema;        /* isolated MTP censored-geometric survival EMA (never polluted by SAM) */
+    int   synergy_enabled;  /* Q4_SAM_SYNERGY=1: neural preemption gate + k=0 SAM fallback + adaptive k2 */
     float seed_H[Q4_CD];
 
     /* Rollback snapshots for main model's DeltaNet/PLE state */
@@ -97,6 +99,11 @@ static void q4_mtp_reset(q4_mtp_t *mtp) {
     mtp->seed_tok = 0;
     mtp->seed_margin = 10.0f;
     mtp->ema_accept = 0.80f;
+    mtp->p_geo_ema = 0.60f;
+    {
+        const char *ev = getenv("Q4_SAM_SYNERGY");
+        mtp->synergy_enabled = (ev && (strcmp(ev, "1") == 0 || strcmp(ev, "on") == 0 || strcmp(ev, "true") == 0)) ? 1 : 0;
+    }
     mtp->rounds = mtp->skipped_rounds = mtp->total_drafts = mtp->total_accepted = 0;
     mtp->draft_time_s = mtp->verify_time_s = 0.0;
     mtp->sam_pending = 0;
@@ -104,6 +111,20 @@ static void q4_mtp_reset(q4_mtp_t *mtp) {
         q4_sam_reset_state(&mtp->sam);
         q4_sam_reset_stats(&mtp->sam);
     }
+}
+
+/* Isolated constant-ESS censored-geometric acceptance EMA (MobiInfer #389/#395).
+ * Updated ONLY on neural MTP rounds (never polluted by SAM hits). */
+static inline void mtp_update_p_geo_ema(q4_mtp_t *mtp, int K, int accepted) {
+    if (!mtp || K <= 0) return;
+    int trials = (accepted + 1 < K) ? (accepted + 1) : K;
+    if (trials < 1) trials = 1;
+    float p_obs = (float)accepted / (float)trials;
+    float decay = 1.0f;
+    for (int i = 0; i < trials; i++) decay *= 0.92f;
+    mtp->p_geo_ema = decay * mtp->p_geo_ema + (1.0f - decay) * p_obs;
+    if (mtp->p_geo_ema < 0.05f) mtp->p_geo_ema = 0.05f;
+    if (mtp->p_geo_ema > 0.98f) mtp->p_geo_ema = 0.98f;
 }
 
 static void q4_mtp_free(q4_mtp_t *mtp) {
@@ -354,6 +375,11 @@ static int q4_mtp_load(q4_mtp_t *mtp, q4_model_t *main_m, const char *dir, int m
     mtp->k3_margin_thr = 2.6f;  /* K=3 (B=4 verify) gate on high-confidence 1st draft */
     mtp->k3_third_thr  = 1.2f;  /* K=3 gate on 2nd/3rd draft confidence */
     mtp->ema_accept = 0.80f;
+    mtp->p_geo_ema = 0.60f;
+    {
+        const char *ev = getenv("Q4_SAM_SYNERGY");
+        mtp->synergy_enabled = (ev && (strcmp(ev, "1") == 0 || strcmp(ev, "on") == 0 || strcmp(ev, "true") == 0)) ? 1 : 0;
+    }
 
     /* F1b: Zero-copy shared 65K shortlist prefix of main lm_head_lo (+104 MiB rpcmem saved!) */
 #ifdef Q4_HAS_HEXAGON_NPU

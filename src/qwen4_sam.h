@@ -441,9 +441,10 @@ static inline void q4_sam_sync_prefix(q4_sam_t *s, const int32_t *ids, int n_ids
 }
 
 /* Query SAM + 4-way 3-gram Prompt-Lookup for up to `max_k` draft tokens.
+ * `min_match_override` > 0 raises the cold-entry match threshold (used by neural preemption gating).
  * Returns number of proposed drafts (0 .. max_k).
  * Guaranteed zero-weight, O(1), and strictly bounded by stop tokens. */
-static inline int q4_sam_draft(q4_sam_t *s, int32_t *out_drafts, int max_k) {
+static inline int q4_sam_draft_ex(q4_sam_t *s, int32_t *out_drafts, int max_k, int min_match_override) {
     if (!s || !s->enabled || !s->hist || s->hist_len < 4) return 0;
     if (s->cooldown > 0) {
         s->cooldown--;
@@ -460,10 +461,11 @@ static inline int q4_sam_draft(q4_sam_t *s, int32_t *out_drafts, int max_k) {
     int32_t best_end = -1;
     int from_pl = 0;
 
-    /* Precision-first threshold: require full `min_match` (default 5) on cold entry so we
-     * never interrupt neural MTP on short coincidental phrases; relax by 1 (min 3) once in
+    /* Precision-first threshold: require full `min_match` (or neural preemption floor) on cold entry
+     * so we never interrupt hot neural MTP on short coincidental phrases; relax by 1 (min 3) once in
      * a confirmed verbatim-copy streak! */
     int req_match = s->min_match;
+    if (s->streak == 0 && min_match_override > req_match) req_match = min_match_override;
     if (s->streak >= 1 && req_match > 3) req_match -= 1;
 
     /* Candidate 1: Online Suffix Automaton (exact longest earlier suffix) */
@@ -519,6 +521,10 @@ static inline int q4_sam_draft(q4_sam_t *s, int32_t *out_drafts, int max_k) {
     }
     if (n_out > 0 && from_pl) s->pl_hits++;
     return n_out;
+}
+
+static inline int q4_sam_draft(q4_sam_t *s, int32_t *out_drafts, int max_k) {
+    return q4_sam_draft_ex(s, out_drafts, max_k, 0);
 }
 
 static inline void q4_sam_feedback(q4_sam_t *s, int n_drafted, int n_accepted) {

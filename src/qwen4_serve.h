@@ -1722,8 +1722,32 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                 }
 
                 if (!used_sam) {
-                    /* K=0 gate: skip verify when drafter margin is below effective threshold (or no seed) */
+                    /* K=0 gate: when MTP margin is below effective threshold, try zero-cost SAM fallback
+                     * (MobiInfer #382 Synergy #1) before dropping to B=1 single-token forward. */
                     if (!g_srv.mtp.has_seed || (eff_margin > 0.0f && g_srv.mtp.seed_margin < eff_margin)) {
+                        if (g_srv.mtp.synergy_enabled && g_srv.mtp.sam.enabled && generated + 1 < max_tokens) {
+                            int32_t k0_sam[Q4_MTP_MAX_SNAPS];
+                            int nk0 = q4_sam_draft_ex(&g_srv.mtp.sam, k0_sam, g_srv.mtp.snaps.n_snaps, 0);
+                            int rem_d = max_tokens - generated - 1;
+                            if (nk0 > rem_d) nk0 = rem_d;
+                            if (nk0 > 0) {
+                                for (int i = 0; i < nk0; i++) {
+                                    drafts[i] = k0_sam[i];
+                                    if (use_rej) {
+                                        draft_q[i].n = 1;
+                                        draft_q[i].ids[0] = drafts[i];
+                                        draft_q[i].probs[0] = 1.0f;
+                                    }
+                                }
+                                K = nk0;
+                                used_sam = 1;
+                                g_srv.mtp.sam_pending = 0;
+                                g_srv.mtp.has_seed = 0;
+                                g_srv.mtp.round_appended = 0;
+                            }
+                        }
+                    }
+                    if (!used_sam && (!g_srv.mtp.has_seed || (eff_margin > 0.0f && g_srv.mtp.seed_margin < eff_margin))) {
                         q4_forward_token_h(m, tok, g_srv.logits, g_srv.verify_H, 0);
                         int32_t next_t = srv_sample_token_m(m, 0, g_srv.logits, temp, recent, n_recent);
                         SRV_EMIT_TOKEN(next_t);
@@ -1758,7 +1782,8 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                                 g_srv.mtp.has_seed = 1;
                                 if (g_srv.mtp.sam.enabled) {
                                     int32_t cd[Q4_MTP_MAX_SNAPS];
-                                    int nc = q4_sam_draft(&g_srv.mtp.sam, cd, g_srv.mtp.snaps.n_snaps);
+                                    int min_ov = (g_srv.mtp.synergy_enabled && g_srv.mtp.p_geo_ema >= 0.65f) ? 6 : 0;
+                                    int nc = q4_sam_draft_ex(&g_srv.mtp.sam, cd, g_srv.mtp.snaps.n_snaps, min_ov);
                                     if (nc >= 2 && cd[0] == g_srv.mtp.seed_tok) {
                                         for (int i = 0; i < nc; i++) g_srv.mtp.sam_drafts[i] = cd[i];
                                         g_srv.mtp.sam_pending = nc;
@@ -1769,14 +1794,28 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                         g_srv.mtp.skipped_rounds++;
                         continue;
                     }
+                }
 
+                if (!used_sam) {
                     drafts[0] = g_srv.mtp.seed_tok;
                     if (use_rej && has_seed_q) draft_q[0] = seed_q;
                     K = 1;
                     g_srv.mtp.round_appended = 0;
 
+                    float step_k2_m1 = eff_k2_m1;
+                    float step_k2_m2 = eff_k2_m2;
+                    if (g_srv.mtp.synergy_enabled && !g_srv.mtp.user_thr_override) {
+                        if (g_srv.mtp.p_geo_ema < 0.45f) {
+                            step_k2_m1 += 0.50f;
+                            step_k2_m2 += 0.35f;
+                        } else if (g_srv.mtp.p_geo_ema >= 0.78f) {
+                            step_k2_m1 *= 0.70f;
+                            step_k2_m2 *= 0.65f;
+                        }
+                    }
+
                     int eff_max_k = max_k;
-                    if (eff_max_k >= 2 && eff_k2_m1 > 0.0f && g_srv.mtp.seed_margin < eff_k2_m1) eff_max_k = 1;
+                    if (eff_max_k >= 2 && step_k2_m1 > 0.0f && g_srv.mtp.seed_margin < step_k2_m1) eff_max_k = 1;
                     else if (eff_max_k >= 3 && eff_k3_m1 > 0.0f && g_srv.mtp.seed_margin < eff_k3_m1) eff_max_k = 2;
 
                     float h_prev[Q4_CD];
@@ -1799,7 +1838,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                         } else {
                             mtp_draft_argmax(m, &g_srv.mtp, x_dk, g_srv.logits, &dk, &mk);
                         }
-                        float gate = (K == 1) ? eff_k2_m2 : eff_k3_m3;
+                        float gate = (K == 1) ? step_k2_m2 : eff_k3_m3;
                         if (gate > 0.0f && mk < gate) {
                             g_srv.mtp.pos--;
                             int rel_end = g_srv.mtp.pos - g_srv.mtp.kv_base;
@@ -1950,7 +1989,8 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                         g_srv.mtp.has_seed = 1;
                         if (g_srv.mtp.sam.enabled) {
                             int32_t cd[Q4_MTP_MAX_SNAPS];
-                            int nc = q4_sam_draft(&g_srv.mtp.sam, cd, g_srv.mtp.snaps.n_snaps);
+                            int min_ov = (g_srv.mtp.synergy_enabled && g_srv.mtp.p_geo_ema >= 0.65f) ? 6 : 0;
+                            int nc = q4_sam_draft_ex(&g_srv.mtp.sam, cd, g_srv.mtp.snaps.n_snaps, min_ov);
                             if (nc >= 2 && cd[0] == g_srv.mtp.seed_tok) {
                                 for (int i = 0; i < nc; i++) g_srv.mtp.sam_drafts[i] = cd[i];
                                 g_srv.mtp.sam_pending = nc;
@@ -1958,6 +1998,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                         }
                     }
                 }
+                if (!used_sam) mtp_update_p_geo_ema(&g_srv.mtp, K, accepted);
                 g_srv.mtp.rounds++;
                 g_srv.mtp.total_drafts += (uint64_t)K;
                 g_srv.mtp.total_accepted += (uint64_t)accepted;
