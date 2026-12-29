@@ -1,0 +1,70 @@
+=== V6-5: LA=0 + A55_MOE=1 + NPU_MOE=0 (English k=6, 128 tok) ===
+Hexagon v75 NPU init failed!
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+
+=== V6-6: LA=0 + A55_MOE=1 + NPU_MOE=1 (English k=6, 128 tok) ===
+Hexagon v75 NPU init failed!
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+
+=== V6-7: LA=0 + A55_MOE=1 + NPU_MOE=0 (Chinese k=6, 96 tok) ===
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.84 GiB IOVA in 23 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0
+[INIT] Ready in 2.75 s (top_k=6, engram=ON)
+
+[PROMPT] 21 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "请用三点简明解释为什么FlashAttention能大幅减少GPU显存带宽瓶颈。"
+[PROMPT_IDS] 0 128803 2788 642 49338 98581 9068 6656 66315 108558 659 22997 8009 90738 2664 2141 70359 63954 320 128804 128822
+[OUTPUT] FlashAttention 能大幅减少 GPU 显存带宽瓶颈，核心原因可归纳为三点：
+
+1. **分块计算 + 片上缓存复用（Tiling & SRAM Reuse）**  
+   将 Q、K、V 按块切分，使每个小块能装入 GPU 的片上 SRAM/寄存器中，注意力计算在片上完成，避免反复从 HBM（显存）读写中间矩阵（如完整的注意力分数矩阵 S 
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (21 tok): 13115.6 ms (1.60 tok/s) | Cache hit=51.7% | SSD=20.98 GB
+  Decode  (96 tok, 95 steps): 453.6 ms/tok -> 2.20 tok/s | Cache hit=68.0% (15500/22800) | SSD=0.66 GB/tok
+  Breakdown (ms/tok): dense=62.2  attn=30.6  pref=0.0  mhc=10.1  engram=4.4  router=7.1  io_sub=4.6  q8x=0.1  moe_hit=180.2  miss_comp=102.3  io_wait=37.6  het_wait=0.5  head=13.2  misc=0.3
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=39.6/tok | NPU_exp=0.0/tok
+
+=== V6-8: LA=0 + A55_MOE=1 + NPU_MOE=1 (Chinese k=6, 96 tok) ===
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM
+[NPU] Allocated 11.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfcc00000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=1 lookahead=0
+[INIT] Ready in 10.44 s (top_k=6, engram=ON)
+
+[PROMPT] 21 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "请用三点简明解释为什么FlashAttention能大幅减少GPU显存带宽瓶颈。"
+[PROMPT_IDS] 0 128803 2788 642 49338 98581 9068 6656 66315 108558 659 22997 8009 90738 2664 2141 70359 63954 320 128804 128822
+[OUTPUT] FlashAttention 能大幅减少 GPU 显存带宽瓶颈，核心原因可归纳为三点：
+
+1. **分块计算 + 片上缓存复用（Tiling & SRAM Reuse）**  
+   将 Q、K、V 按块切分，使每个小块能装入 GPU 的片上 SRAM/寄存器中，注意力计算在片上完成，避免反复从 HBM（显存）读写中间矩阵（如完整的 S×S 注意力
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (21 tok): 13932.6 ms (1.51 tok/s) | Cache hit=51.3% | SSD=21.16 GB
+  Decode  (96 tok, 95 steps): 469.1 ms/tok -> 2.13 tok/s | Cache hit=67.4% (15365/22800) | SSD=0.67 GB/tok
+  Breakdown (ms/tok): dense=56.9  attn=30.8  pref=0.0  mhc=10.2  engram=4.0  router=7.1  io_sub=13.0  q8x=0.1  moe_hit=130.2  miss_comp=107.9  io_wait=45.8  het_wait=50.1  head=12.0  misc=0.4
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=39.5/tok | NPU_exp=38.0/tok

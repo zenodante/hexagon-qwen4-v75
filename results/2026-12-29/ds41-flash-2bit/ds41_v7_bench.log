@@ -1,0 +1,211 @@
+=== V7-1: Pure B=1 Exact k=6, Engram ON, English (18->128) ===
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM
+[NPU] Allocated 11.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfcc00000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 4.48 s (top_k=6, engram=ON)
+
+[PROMPT] 18 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Explain why FlashAttention reduces HBM traffic in 3 bullet points."
+[PROMPT_IDS] 0 128803 65106 3939 32958 108558 18749 45936 47 11843 295 223 21 37561 4365 16 128804 128822
+[OUTPUT] - **Tiling keeps attention blocks in on-chip SRAM:** FlashAttention splits Q, K, and V into tiles sized to fit in fast on-chip memory, so each tile is loaded once and reused across many attention computations instead of repeatedly streaming full matrices from HBM.
+
+- **Online softmax avoids materializing the full attention matrix:** It computes softmax incrementally per tile (rescaling partial results as it goes), so the N×N attention scores are never written to and read back from HBM — eliminating a large intermediate memory round-trip.
+
+- **Fused, IO-aware kernel minimizes reads/writes:** The whole attention
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (18 tok, B=4): 10830.1 ms (1.66 tok/s) | Cache hit=30.6% | SSD=20.90 GB
+  Decode  (128 tok, 127 steps): 481.0 ms/tok -> 2.08 tok/s | Cache hit=60.6% (18475/30480) | SSD=0.81 GB/tok
+  Breakdown (ms/tok): dense=61.3  attn=36.1  pref=0.0  mhc=10.3  engram=4.4  router=7.1  io_sub=3.2  q8x=0.1  moe_hit=166.8  miss_comp=127.2  io_wait=49.9  het_wait=0.6  head=13.2  misc=0.4
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=36.1/tok | NPU_exp=0.0/tok
+
+=== V7-2: Pure B=1 Exact k=6, Engram ON, Chinese (21->96) ===
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM
+[NPU] Allocated 11.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfcc00000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 9.79 s (top_k=6, engram=ON)
+
+[PROMPT] 21 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "请用三点简明解释为什么FlashAttention能大幅减少GPU显存带宽瓶颈。"
+[PROMPT_IDS] 0 128803 2788 642 49338 98581 9068 6656 66315 108558 659 22997 8009 90738 2664 2141 70359 63954 320 128804 128822
+[OUTPUT] FlashAttention 能大幅减少 GPU 显存带宽瓶颈，核心原因可归纳为三点：
+
+1. **分块计算 + 片上缓存复用（Tiling & SRAM Reuse）**  
+   将 Q、K、V 按块切分，使每个小块能装入 GPU 的片上 SRAM/寄存器中，注意力计算在片上完成，避免反复从 HBM（显存）读写中间矩阵（如完整的注意力分数矩阵 S 
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (21 tok, B=4): 11653.6 ms (1.80 tok/s) | Cache hit=37.5% | SSD=20.70 GB
+  Decode  (96 tok, 95 steps): 452.6 ms/tok -> 2.21 tok/s | Cache hit=68.1% (15527/22800) | SSD=0.66 GB/tok
+  Breakdown (ms/tok): dense=62.2  attn=30.6  pref=0.0  mhc=10.2  engram=4.4  router=6.9  io_sub=1.2  q8x=0.1  moe_hit=184.4  miss_comp=101.6  io_wait=36.8  het_wait=0.2  head=13.3  misc=0.4
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=38.2/tok | NPU_exp=0.0/tok
+
+=== V7-3: Pure B=1 LUMI k=5, Engram ON, English (18->128) ===
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM
+[NPU] Allocated 11.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfd000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 9.72 s (top_k=5, engram=ON)
+
+[PROMPT] 18 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Explain why FlashAttention reduces HBM traffic in 3 bullet points."
+[PROMPT_IDS] 0 128803 65106 3939 32958 108558 18749 45936 47 11843 295 223 21 37561 4365 16 128804 128822
+[OUTPUT] - **Fuses attention into one kernel instead of materializing intermediates.** Standard attention writes the full \(QK^T\) score matrix and softmax probabilities to HBM, then reads them back for the \(V\) multiply. FlashAttention tiles the computation and keeps scores/probabilities in on-chip SRAM, so those \(O(N^2)\) tensors never touch HBM.
+
+- **Recomputes instead of storing for the backward pass.** Rather than saving the attention matrices for backprop, FlashAttention stores only the softmax normalization statistics (logsumexp) and recomputes tiles during the backward pass. This trades extra
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (18 tok, B=4): 9982.7 ms (1.80 tok/s) | Cache hit=31.3% | SSD=17.35 GB
+  Decode  (128 tok, 127 steps): 428.8 ms/tok -> 2.33 tok/s | Cache hit=62.2% (15804/25400) | SSD=0.65 GB/tok
+  Breakdown (ms/tok): dense=60.9  attn=36.4  pref=0.0  mhc=10.2  engram=4.5  router=7.1  io_sub=3.1  q8x=0.1  moe_hit=135.3  miss_comp=101.6  io_wait=50.1  het_wait=5.7  head=13.2  misc=0.3
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=34.7/tok | NPU_exp=0.0/tok
+
+=== V7-4: Pure B=1 Eq.4 k=4, Engram ON, English (18->128) ===
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM
+[NPU] Allocated 11.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfd000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 9.61 s (top_k=4, engram=ON)
+
+[PROMPT] 18 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Explain why FlashAttention reduces HBM traffic in 3 bullet points."
+[PROMPT_IDS] 0 128803 65106 3939 32958 108558 18749 45936 47 11843 295 223 21 37561 4365 16 128804 128822
+[OUTPUT] FlashAttention reduces HBM traffic primarily by restructuring how attention is computed so that intermediate data stays in on-chip SRAM rather than being repeatedly written to and read from HBM. Here are three key reasons:
+
+- **Tiling keeps attention intermediates on-chip:** Instead of materializing the full \(N \times N\) attention matrix (scores, softmax weights) in HBM, FlashAttention processes attention in blocks/tiles that fit in SRAM. The \(QK^T\) scores and softmax normalization are computed and consumed block-by-block, so the large \(O(N^2)\) intermediate matrices never need to be written to
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (18 tok, B=4): 8928.6 ms (2.02 tok/s) | Cache hit=32.9% | SSD=13.49 GB
+  Decode  (128 tok, 127 steps): 397.9 ms/tok -> 2.51 tok/s | Cache hit=62.7% (12734/20320) | SSD=0.51 GB/tok
+  Breakdown (ms/tok): dense=61.1  attn=36.2  pref=0.0  mhc=10.2  engram=4.4  router=7.0  io_sub=3.8  q8x=0.1  moe_hit=144.3  miss_comp=79.1  io_wait=37.9  het_wait=0.0  head=13.3  misc=0.3
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=0.0/tok | NPU_exp=0.0/tok
+
+=== V7-5: CED L20 B=4 Prefill + Lossless --spec Summarization (k=6, 96 tok) ===
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM
+[NPU] Allocated 11.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfd000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=1(max=3,n>=3)
+[INIT] Ready in 9.29 s (top_k=6, engram=ON)
+
+[PROMPT] 439 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Summarize the following architecture specification in 3 concise bullet points preserving exact numbers and component names: DeepSeek-V4.1-Flash-1214 is a 40-layer sparse Mixture-of-Experts language model with hidden dimension 5120, 4-stream Single-Pass Manifold-Constrained Hyper-Connections (mHC) using 20 Sinkhorn-Knopp iterations, and Compressed Sparse Attention v2 (CSA2) with 64 query heads of dimension 512, sliding window attention of 128 tokens, YaRN RoPE, and Two-Level Lightning Indexer selecting 512 compressed KV blocks across layers 2, 8, 14, and 20. Every layer contains 384 routed SwiGLU experts of intermediate dimension 2304 with Top-6 routing using sqrt(softplus) scores plus exp_probs_b bias and one dense shared expert, plus two 110.6 GB Engram IQ4_NL N-gram memory tables attached at layers 1 and 14. On the Arduino VENTUNO Q (Qualcomm QCS8275 with 4x Cortex-A78C, 4x Cortex-A55, Hexagon v75 NPU with 8 MiB VTCM, 16 GB LPDDR5, and PCIe Gen4 NVMe SSD), the bare-metal engine packs 37 of 40 dense layers plus both Engram KV projections and the 3-chunk Q6 lm_head into 3.82 GiB of Hexagon v75 FastRPC IOVA, caches 1,040 routed experts in 8.38 GiB of LPDDR5 RAM, streams cold experts directly from unmodified GGUF shards via Linux io_uring O_DIRECT, and executes routed experts across 4x Cortex-A78C, 4x Cortex-A55, and Hexagon v75 concurrently. Key goals for edge deployment include maintaining lossless 2-bit GSQ-RCO accuracy while maximizing prefill and decode throughput under the 16 GB RAM envelope and PCIe Gen4 NVMe read budget."
+[PROMPT_IDS] 0 128803 101859 1387 270 2502 13973 31122 295 223 21 47468 37561 4365 36506 6319 3737 305 7552 6362 28 22651 10478 77 ...
+[OUTPUT] - DeepSeeK-V4.1-Flash-1214 is a 40-layer sparse Mixture-of-Experts language model with hidden dimension 5120, 4-stream Single-Pass Manifold-Constrained Hyper-Connections (mHC) using 20 Sinkhorn-Knopp iterations, and Compressed Sparse Attention v2 (CSA2) with 64 query heads of dimension 512, sliding window attention of 128 tokens, YaRN
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (439 tok, B=4): 133106.8 ms (3.30 tok/s) | Cache hit=53.5% | SSD=230.13 GB
+  Decode  (96 tok, 50 steps): 628.7 ms/tok -> 1.59 tok/s | Cache hit=55.9% (14346/25680) | SSD=0.91 GB/tok
+  Breakdown (ms/tok): dense=43.7  attn=146.1  pref=0.0  mhc=10.3  engram=2.8  router=8.1  io_sub=0.5  q8x=0.2  moe_hit=163.4  miss_comp=150.6  io_wait=94.9  het_wait=0.0  head=7.7  misc=0.2
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=27.3/tok | NPU_exp=7.6/tok
+  Spec stats (Prompt-Lookup N-gram): batches=19 | accepted=45/57 (78.9%) | tok/step=1.90
+
+=== V7-6: CED L20 B=4 Prefill + --no-spec Baseline Summarization (k=6, 96 tok) ===
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM
+[NPU] Allocated 11.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfcc00000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 9.57 s (top_k=6, engram=ON)
+
+[PROMPT] 439 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Summarize the following architecture specification in 3 concise bullet points preserving exact numbers and component names: DeepSeek-V4.1-Flash-1214 is a 40-layer sparse Mixture-of-Experts language model with hidden dimension 5120, 4-stream Single-Pass Manifold-Constrained Hyper-Connections (mHC) using 20 Sinkhorn-Knopp iterations, and Compressed Sparse Attention v2 (CSA2) with 64 query heads of dimension 512, sliding window attention of 128 tokens, YaRN RoPE, and Two-Level Lightning Indexer selecting 512 compressed KV blocks across layers 2, 8, 14, and 20. Every layer contains 384 routed SwiGLU experts of intermediate dimension 2304 with Top-6 routing using sqrt(softplus) scores plus exp_probs_b bias and one dense shared expert, plus two 110.6 GB Engram IQ4_NL N-gram memory tables attached at layers 1 and 14. On the Arduino VENTUNO Q (Qualcomm QCS8275 with 4x Cortex-A78C, 4x Cortex-A55, Hexagon v75 NPU with 8 MiB VTCM, 16 GB LPDDR5, and PCIe Gen4 NVMe SSD), the bare-metal engine packs 37 of 40 dense layers plus both Engram KV projections and the 3-chunk Q6 lm_head into 3.82 GiB of Hexagon v75 FastRPC IOVA, caches 1,040 routed experts in 8.38 GiB of LPDDR5 RAM, streams cold experts directly from unmodified GGUF shards via Linux io_uring O_DIRECT, and executes routed experts across 4x Cortex-A78C, 4x Cortex-A55, and Hexagon v75 concurrently. Key goals for edge deployment include maintaining lossless 2-bit GSQ-RCO accuracy while maximizing prefill and decode throughput under the 16 GB RAM envelope and PCIe Gen4 NVMe read budget."
+[PROMPT_IDS] 0 128803 101859 1387 270 2502 13973 31122 295 223 21 47468 37561 4365 36506 6319 3737 305 7552 6362 28 22651 10478 77 ...
+[OUTPUT] - DeepSeeK-V4.1-Flash-1214 is a 40-layer sparse Mixture-of-Experts language model with hidden dimension 5120, 4-stream Single-Pass Manifold-Constrained Hyper-Connections (mHC) using 20 Sinkhorn-Knopp iterations, and Compressed Sparse Attention v2 (CSA2) with 64 query heads of dimension 512, sliding window attention of 128 tokens, YaRN
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (439 tok, B=4): 143932.8 ms (3.05 tok/s) | Cache hit=53.4% | SSD=230.50 GB
+  Decode  (96 tok, 95 steps): 633.5 ms/tok -> 1.58 tok/s | Cache hit=57.8% (13173/22800) | SSD=0.87 GB/tok
+  Breakdown (ms/tok): dense=54.8  attn=130.5  pref=0.0  mhc=10.3  engram=4.4  router=7.1  io_sub=3.1  q8x=0.1  moe_hit=161.2  miss_comp=130.8  io_wait=117.3  het_wait=0.1  head=13.2  misc=0.1
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=35.8/tok | NPU_exp=0.0/tok
+
+=== V7-7: Code Refactoring Exact k=6 with Lossless --spec (128 tok) ===
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM
+[NPU] Allocated 11.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfcc00000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=1(max=3,n>=2)
+[INIT] Ready in 10.54 s (top_k=6, engram=ON)
+
+[PROMPT] 305 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Refactor the following C function to take an additional float scale parameter and multiply each accumulated dot product by scale before storing into out[r], keeping all other variable names, loop bounds, and comments identical. Output only the updated C code:
+```c
+static void matvec_f32_rows(const float *W, const float *x, float *out, int r0, int r1, int K) {
+    for (int r = r0; r < r1; r++) {
+        const float *wr = W + (size_t)r * (size_t)K;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        int c = 0;
+        for (; c + 3 < K; c += 4) {
+            acc0 += wr[c + 0] * x[c + 0];
+            acc1 += wr[c + 1] * x[c + 1];
+            acc2 += wr[c + 2] * x[c + 2];
+            acc3 += wr[c + 3] * x[c + 3];
+        }
+        float sum = (acc0 + acc1) + (acc2 + acc3);
+        for (; c < K; c++) sum += wr[c] * x[c];
+        out[r] = sum;
+    }
+}
+```"
+[PROMPT_IDS] 0 128803 7657 15753 270 2502 345 2019 304 2188 411 5974 12249 7617 10767 305 17290 1660 37707 19223 2499 513 7617 1936 ...
+[OUTPUT] ```c
+static void matvec_f32_rows(const float *W, const float *x, float *out, int r0, int r1, int K, float scale) {
+     for (int r = r0; r < r1; r++) {
+         const float *wr = W + (size_t)r * (size_t)K;
+         float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+         int c = 0;
+         for (; c + 
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (305 tok, B=4): 100043.6 ms (3.05 tok/s) | Cache hit=56.5% | SSD=166.89 GB
+  Decode  (128 tok, 51 steps): 664.4 ms/tok -> 1.51 tok/s | Cache hit=57.4% (22996/40080) | SSD=1.01 GB/tok
+  Breakdown (ms/tok): dense=45.2  attn=138.3  pref=0.0  mhc=11.5  engram=2.5  router=9.3  io_sub=0.1  q8x=0.2  moe_hit=194.2  miss_comp=169.0  io_wait=87.3  het_wait=0.1  head=6.3  misc=0.0
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=27.6/tok | NPU_exp=11.7/tok
+  Spec stats (Prompt-Lookup N-gram): batches=39 | accepted=76/116 (65.5%) | tok/step=2.49

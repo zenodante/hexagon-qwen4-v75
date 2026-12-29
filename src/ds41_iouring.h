@@ -21,9 +21,22 @@
 #ifndef __NR_io_uring_enter
 #define __NR_io_uring_enter 426
 #endif
+#ifndef IORING_SETUP_SQPOLL
+#define IORING_SETUP_SQPOLL (1U << 1)
+#endif
+#ifndef IORING_SETUP_SQ_AFF
+#define IORING_SETUP_SQ_AFF (1U << 2)
+#endif
+#ifndef IORING_SQ_NEED_WAKEUP
+#define IORING_SQ_NEED_WAKEUP (1U << 0)
+#endif
+#ifndef IORING_ENTER_SQ_WAKEUP
+#define IORING_ENTER_SQ_WAKEUP (1U << 1)
+#endif
 
 typedef struct {
     int ring_fd;
+    int sqpoll;
     uint32_t sq_entries;
     uint32_t cq_entries;
     uint32_t sq_mask;
@@ -38,6 +51,7 @@ typedef struct {
 
     uint32_t *sq_head;
     uint32_t *sq_tail;
+    uint32_t *sq_flags;
     uint32_t *sq_array;
     uint32_t *cq_head;
     uint32_t *cq_tail;
@@ -46,14 +60,34 @@ typedef struct {
     uint32_t sq_pending;
 } ds41_uring_t;
 
-static inline int ds41_uring_init(ds41_uring_t *r, uint32_t entries) {
+static inline int ds41_uring_init_ex(ds41_uring_t *r, uint32_t entries, int try_sqpoll, int sq_cpu) {
     memset(r, 0, sizeof(*r));
     r->ring_fd = -1;
 
     struct io_uring_params p;
-    memset(&p, 0, sizeof(p));
-    int fd = (int)syscall(__NR_io_uring_setup, entries, &p);
-    if (fd < 0) return -errno;
+    int fd = -1;
+    if (try_sqpoll) {
+        memset(&p, 0, sizeof(p));
+        p.flags = IORING_SETUP_SQPOLL | (sq_cpu >= 0 ? IORING_SETUP_SQ_AFF : 0u);
+        if (sq_cpu >= 0) p.sq_thread_cpu = (uint32_t)sq_cpu;
+        p.sq_thread_idle = 2000u; /* 2 s spin before kernel SQ thread sleeps */
+        fd = (int)syscall(__NR_io_uring_setup, entries, &p);
+        if (fd >= 0) {
+            r->sqpoll = 1;
+        } else if (sq_cpu >= 0) {
+            memset(&p, 0, sizeof(p));
+            p.flags = IORING_SETUP_SQPOLL;
+            p.sq_thread_idle = 2000u;
+            fd = (int)syscall(__NR_io_uring_setup, entries, &p);
+            if (fd >= 0) r->sqpoll = 1;
+        }
+    }
+    if (fd < 0) {
+        memset(&p, 0, sizeof(p));
+        fd = (int)syscall(__NR_io_uring_setup, entries, &p);
+        if (fd < 0) return -errno;
+        r->sqpoll = 0;
+    }
     r->ring_fd = fd;
     r->sq_entries = p.sq_entries;
     r->cq_entries = p.cq_entries;
@@ -108,6 +142,7 @@ static inline int ds41_uring_init(ds41_uring_t *r, uint32_t entries) {
 
     r->sq_head  = (uint32_t *)((uint8_t *)sq_ptr + p.sq_off.head);
     r->sq_tail  = (uint32_t *)((uint8_t *)sq_ptr + p.sq_off.tail);
+    r->sq_flags = (uint32_t *)((uint8_t *)sq_ptr + p.sq_off.flags);
     r->sq_mask  = *(uint32_t *)((uint8_t *)sq_ptr + p.sq_off.ring_mask);
     r->sq_array = (uint32_t *)((uint8_t *)sq_ptr + p.sq_off.array);
 
@@ -116,6 +151,10 @@ static inline int ds41_uring_init(ds41_uring_t *r, uint32_t entries) {
     r->cq_mask  = *(uint32_t *)((uint8_t *)cq_ptr + p.cq_off.ring_mask);
     r->cqes     = (struct io_uring_cqe *)((uint8_t *)cq_ptr + p.cq_off.cqes);
     return 0;
+}
+
+static inline int ds41_uring_init(ds41_uring_t *r, uint32_t entries) {
+    return ds41_uring_init_ex(r, entries, 0, -1);
 }
 
 static inline void ds41_uring_destroy(ds41_uring_t *r) {
@@ -151,6 +190,16 @@ static inline int ds41_uring_prep_read(ds41_uring_t *r, int fd, void *buf,
 }
 
 static inline int ds41_uring_submit(ds41_uring_t *r, uint32_t min_complete) {
+    if (r->sqpoll) {
+        r->sq_pending = 0;
+        uint32_t sfl = __atomic_load_n(r->sq_flags, __ATOMIC_ACQUIRE);
+        uint32_t efl = (min_complete > 0 ? IORING_ENTER_GETEVENTS : 0u) |
+                       ((sfl & IORING_SQ_NEED_WAKEUP) ? IORING_ENTER_SQ_WAKEUP : 0u);
+        if (efl == 0u) return 0; /* ZERO-syscall submit: kernel SQPOLL thread on A55 consumes SQ immediately! */
+        int ret = (int)syscall(__NR_io_uring_enter, r->ring_fd, 0u,
+                               min_complete, efl, NULL, (size_t)0);
+        return ret < 0 ? -errno : ret;
+    }
     uint32_t to_submit = r->sq_pending;
     uint32_t flags = min_complete > 0 ? IORING_ENTER_GETEVENTS : 0u;
     int ret = (int)syscall(__NR_io_uring_enter, r->ring_fd, to_submit,

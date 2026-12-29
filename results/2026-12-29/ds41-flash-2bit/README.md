@@ -1,33 +1,36 @@
 # DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS + 110.6 GB Engram) on Arduino VENTUNO Q
 
-- **Hardware**: Arduino VENTUNO Q (`Qualcomm QCS8275`: 2× Cortex-A78C @ 2.11 GHz + 2× Cortex-A78C @ 2.36 GHz + 4× Cortex-A55 @ 1.96 GHz, Hexagon v75 HVX/HMX NPU w/ 8 MiB VTCM, 16 GB LPDDR5 [~14 GiB usable], PCIe Gen4 NVMe SSD)
+- **Hardware**: Arduino VENTUNO Q (`Qualcomm QCS8275`: 2× Cortex-A78C @ 2.11 GHz + 2× Cortex-A78C @ 2.36 GHz + 4× Cortex-A55 @ 1.96 GHz w/ `asimddp`, Hexagon v75 HVX/HMX NPU w/ 8 MiB VTCM, 16 GB LPDDR5 [~14 GiB usable], PCIe Gen4 NVMe SSD)
 - **Model**: `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF` (`IQ2_XXS` 5 shards + shared `Engram-IQ4_NL.gguf`, 7 files = **249.40 GB**, 100% SHA-256 verified)
-- **Runtime**: Bare-metal C99 engine [`ds41_ventuno.c`](../../../experiments/ds41-flash-2bit/src/ds41_ventuno.c) + Hexagon v75 skeleton [`qwen4_skel.c`](../../../experiments/ds41-flash-2bit/src/qwen4_skel.c) + dense packer [`ds41_pack_dense.c`](../../../experiments/ds41-flash-2bit/src/ds41_pack_dense.c) (zero `llama.cpp`, zero `liburing`, zero Python runtime deps; 100% unmodified GGUF shards on NVMe)
+- **Runtime**: Bare-metal C99 engine [`ds41_ventuno.c`](../../../experiments/ds41-flash-2bit/src/ds41_ventuno.c) + NEON `DOTPROD` quant kernels [`ds41_quants.h`](../../../experiments/ds41-flash-2bit/src/ds41_quants.h) + `io_uring` wrapper [`ds41_iouring.h`](../../../experiments/ds41-flash-2bit/src/ds41_iouring.h) + Hexagon v75 skeleton [`qwen4_skel.c`](../../../experiments/ds41-flash-2bit/src/qwen4_skel.c) + dense packer [`ds41_pack_dense.c`](../../../experiments/ds41-flash-2bit/src/ds41_pack_dense.c) (zero `llama.cpp`, zero `liburing`, zero Python runtime deps; 100% unmodified GGUF shards on NVMe)
 - **Branch**: `exp/v75-ds41-flash-2bit`
 
-## 1. End-to-End Physical Board Benchmark (V4b Final — 37/40L Hexagon v75 NPU, 3.84 GiB IOVA, 1,000-slot / 8.05 GiB Expert Cache, Direct `io_uring`)
+## 1. Final Physical Board Benchmark (V7 / V7b / V7c — 3-Way Heterogeneous `4×A78C + 4×A55 + Hexagon v75`, 1,040-Slot / 8.38 GiB Expert Cache, Batched `B=4` Prefill + 8-Head MQA FlashAttention)
 
-| Experiment | Mode / Prompt | Tokens | Prefill | Decode | Cache Hit | SSD Traffic | `io_wait` | `engram` | Log |
+| Benchmark | Mode / Prompt | Tokens | Prefill (`B=4`) | Best Decode (`V7/V7b/V7c`) | vs V4b | Cache Hit | SSD Traffic | `attn` | Log |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|
-| **V4b-1 (Exact)** | `k=6`, Engram ON, English Chat | 18 → 128 | `1.33 tok/s` | **`1.70 tok/s`** (`588.1 ms/tok`) | `59.2%` | `0.84 GB/tok` | `12.2 ms` | `4.0 ms` | [ds41_v4b_final.log](ds41_v4b_final.log) |
-| **V4b-4 (Exact)** | `k=6`, Engram ON, Chinese Chat | 19 → 96 | `1.38 tok/s` | **`1.76 tok/s`** (`568.8 ms/tok`) | `68.4%` | `0.65 GB/tok` | `3.8 ms` | `4.4 ms` | [ds41_v4b_final.log](ds41_v4b_final.log) |
-| **V4b-2 (LUMI)** | `k=5`, Engram ON, English Chat | 18 → 128 | `1.45 tok/s` | **`1.87 tok/s`** (`534.1 ms/tok`) | `61.2%` | `0.67 GB/tok` | `34.6 ms` | `4.0 ms` | [ds41_v4b_final.log](ds41_v4b_final.log) |
-| **V4b-3 (Eq.4)** | `k=4`, Engram ON, English Chat | 18 → 128 | `1.65 tok/s` | **`2.19 tok/s`** (`456.6 ms/tok`) | `62.4%` | `0.52 GB/tok` | `28.7 ms` | `4.0 ms` | [ds41_v4b_final.log](ds41_v4b_final.log) |
-| **V4b-5 (CED L20)** | `k=6`, Engram ON, 372-tok Summary | 372 → 48 | **`2.23 tok/s`** | `1.42 tok/s` (`704.7 ms/tok`) | `58.0%` | `0.87 GB/tok` | `46.6 ms` | `4.4 ms` | [ds41_v4b_final.log](ds41_v4b_final.log) |
-| **V4a-4 (No Engram)** | `k=6`, Engram OFF, English Chat | 18 → 96 | `1.26 tok/s` | `1.62 tok/s` (`617.1 ms/tok`) | `59.5%` | `0.83 GB/tok` | `3.3 ms` | `0.0 ms` | [ds41_v4a_ablations.log](ds41_v4a_ablations.log) |
-| **V4a-6 (Thinking)** | `k=6`, Engram ON, `--think` Logic | 56 → 96 | `1.49 tok/s` | `1.58 tok/s` (`634.7 ms/tok`) | `66.5%` | `0.69 GB/tok` | `4.1 ms` | `4.4 ms` | [ds41_v4a_ablations.log](ds41_v4a_ablations.log) |
+| **Exact `k=6` EN** | Pure `B=1`, Engram ON, English Chat | 18 → 128 | `1.66 tok/s` | **`2.11 tok/s`** (`473.9 ms/tok`, V7b) | **+24.1%** | `60.1%` | `0.82 GB/tok` | `22.6 ms` | [ds41_v7b_bench.log](ds41_v7b_bench.log) |
+| **Exact `k=6` ZH** | Pure `B=1`, Engram ON, Chinese Chat | 21 → 96 | `1.81 tok/s` | **`2.21 tok/s`** (`452.6 ms/tok`, V7) | **+25.6%** | `68.1%` | `0.66 GB/tok` | `21.2–30.6 ms` | [ds41_v7_bench.log](ds41_v7_bench.log) |
+| **LUMI `k=5` EN** | Pure `B=1`, Engram ON, English Chat | 18 → 128 | `1.80 tok/s` | **`2.33 tok/s`** (`428.8 ms/tok`, V7) | **+24.6%** | `62.2%` | `0.65 GB/tok` | `22.7–36.4 ms` | [ds41_v7_bench.log](ds41_v7_bench.log) |
+| **Eq.4 `k=4` EN** | Pure `B=1`, Engram ON, English Chat | 18 → 128 | `2.04 tok/s` | **`2.56 tok/s`** (`390.1 ms/tok`, V7c) | **+16.9%** | `63.2%` | `0.51 GB/tok` | `23.0 ms` | [ds41_v7c_bench.log](ds41_v7c_bench.log) |
+| **Long Context CED L20** | Exact `k=6`, Engram ON, 439-tok Summary (`--no-spec`) | 439 → 96 | **`3.20–3.30 tok/s`** | **`1.79 tok/s`** (`557.4 ms/tok`, V7c) | **+26.1% dec / +48% pf** | `57.8%` | `0.87 GB/tok` | **`54.4 ms`** (was `130.5`) | [ds41_v7c_bench.log](ds41_v7c_bench.log) |
+| **Code Refactoring** | Exact `k=6`, Engram ON, 305-tok C Refactor (`--no-spec`) | 305 → 128 | `2.79–3.05 tok/s` | **`1.79 tok/s`** (`557.8 ms/tok`, V7c) | — | `58.4%` | `0.87 GB/tok` | **`45.3 ms`** (was `138.3`) | [ds41_v7c_bench.log](ds41_v7c_bench.log) |
+| **Long Context `--spec`** | Exact `k=6`, Lossless Prompt-Lookup (`accepted=78.9%`, `1.90 tok/step`) | 439 → 96 | **`3.30 tok/s`** | `1.59 tok/s` (V7) / `1.47 tok/s` (V7c) | — | `55.9%` | `0.91 GB/tok` | `57.9 ms` (V7c) | [ds41_v7_bench.log](ds41_v7_bench.log) |
+| **Code Refactor `--spec`** | Exact `k=6`, Lossless Prompt-Lookup (`accepted=65.5%`, `2.49 tok/step`) | 305 → 128 | `3.05 tok/s` | `1.51 tok/s` (V7) / `1.42 tok/s` (V7c) | — | `57.4%` | `1.01 GB/tok` | `56.8 ms` (V7c) | [ds41_v7c_bench.log](ds41_v7c_bench.log) |
 
-### Per-Stage Breakdown (V4b-1 Exact `k=6` English, `588.1 ms/tok`)
-- `dense` (37L Hexagon v75 Q4_Tile32 + 3L CPU + async shared expert): **`75.2 ms/tok`**
-- `attn` (4-core NEON 64-head CSA2 + SWA 128 + Lightning Indexer + De-RoPE): **`29.4 ms/tok`**
-- `mhc` (Single-Pass 4-stream Sinkhorn 20 iters, NEON 4-row matvec): **`10.1 ms/tok`**
-- `engram` (110.6 GB NVMe `IQ4_NL` 48×4 KiB async `io_uring` overlapped w/ L0 + 2× NPU `engram_kv`): **`4.0 ms/tok`**
-- `router` (40L NEON BF16 `sqrtsoftplus` + `exp_probs_b`): **`6.9 ms/tok`**
-- `moe_hit` + `miss_comp` (4×A78C fused 64-row load-balanced `gate+up+SiLU+NEON Q8_K` + `down`, 240 experts): **`391.7 ms/tok`** (`233.1 + 158.6`, **`1.63 ms/expert`**)
-- `io_wait` (unhidden NVMe stall after direct `io_uring` overlap): **`12.2 ms/tok`** (**2.1%** of total time!)
-- `head` (Hexagon v75 3-chunk `Q6_TILE32_DMA` `129,280 × 5,120`): **`12.8 ms/tok`** (`47.2 GB/s` peak in microbench)
+### Per-Stage Breakdown Comparison (Exact `k=6`, Engram ON)
+- **Short Context English (`18→128`, V7b-1, `473.9 ms/tok` = `2.11 tok/s`, vs V4b-1 `588.1 ms/tok`)**:
+  - `dense` (37/40L Hexagon v75 Q4_Tile32 + 3L CPU + async `attn_q_b`/`wo_a`/`shexp`): **`65.5 ms/tok`** (V4b: `75.2 ms`)
+  - `attn` (8-head L1D-tiled Online-Softmax MQA FlashAttention): **`22.6 ms/tok`** (V7: `36.1 ms`, `-37.4%`)
+  - `mhc` (`10.0 ms`), `engram` (`4.0 ms`), `router` (`7.0 ms`), `head` (`12.0 ms`)
+  - `io_sub` (overlapped on CPU 3 with `hit[0]` on CPUs `0..2`): **`3.4 ms/tok`** (V4b: `43.6 ms` hidden inside `misc/io_sub`, **`-40 ms/tok`!**)
+  - `moe_hit` + `miss_comp` (`4×A78C` register-only `IQ1_M`/integer-reduced `IQ2_XXS` 2-row NEON + `4×A55` asymmetric `35.9 exp/tok` w/ `het_wait=0.7 ms`): **`295.5 ms/tok`** (`167.6 + 127.9`, vs V4b `391.7 ms`, **`-96.2 ms/tok`!**)
+  - `io_wait`: `52.6 ms/tok`
+- **Long Context 439-tok Summarization (`439→96`, V7c-5, `557.4 ms/tok` = `1.79 tok/s`, vs V7-6 `633.5 ms/tok`)**:
+  - `dense + attn`: dropped from **`185.3 ms/tok`** (`54.8 + 130.5`) to **`110.5 ms/tok`** (`56.1 + 54.4`, **`-74.8 ms/tok`!**) via 8-head MQA FlashAttention (`2.40×` faster attention!) + 4-group async `wo_a[0..3]` overlap on Hexagon v75 driven by idle CPU 4!
+  - `Prefill (439 tok, B=4 + CED L20)`: **`3.20–3.30 tok/s`** (`133–137 s`, **+43%–48%** over V4b's `2.23 tok/s`) with 100% bit-exact parity (`ds41_v7_parity.log`).
 
-## 2. Optimization Progression (`k=6`, Engram ON, FlashAttention Prompt)
+## 2. Full Optimization Progression (`k=6`, Engram ON, FlashAttention Prompt)
 
 | Version | Key Changes | Decode (`ms/tok`) | Speed (`tok/s`) | Speedup | Log |
 |---|---|---:|---:|---:|---|
@@ -36,11 +39,21 @@
 | **V3** | Exact per-layer stride cache (`1,000` slots / `8.05 GiB`) + 4T A55 | `687.2 ms` | `1.46 tok/s` | `1.92×` | [ds41_v3_profile.log](ds41_v3_profile.log) |
 | **V3+uring** | Direct `io_uring` SQE submit (slashed `io_wait` `167.9 -> 14.2 ms/tok`) + Lookahead probe (`84.5%` 1st-miss precision) | `600.7 ms` | `1.66 tok/s` | `2.19×` | [ds41_v3_uring_probe.log](ds41_v3_uring_probe.log) |
 | **V4a** | Best-Fit NPU packing (`37/40L` on Hexagon v75, `3.84 GiB IOVA`) + dedicated `ring_moe` + 9-block fused kernel | `628.9 ms` | `1.59 tok/s` | `2.10×` | [ds41_v4a_ablations.log](ds41_v4a_ablations.log) |
-| **V4b** | 36-chunk (64-row) load-balanced fused `gate+up+SiLU+NEON Q8_K` (eliminated 33% 9-block tail stall) | **`588.1 ms`** | **`1.70 tok/s`** | **`2.24×`** | [ds41_v4b_final.log](ds41_v4b_final.log) |
+| **V4b** | 36-chunk (64-row) load-balanced fused `gate+up+SiLU+NEON Q8_K` (eliminated 33% 9-block tail stall) | `588.1 ms` | `1.70 tok/s` | `2.24×` | [ds41_v4b_final.log](ds41_v4b_final.log) |
+| **V5** | Register-only `IQ1_M` (`-29.1%`), integer-reduced `IQ2_XXS` (`-13.8%`), 2-row `_b1_2r` kernels, overlapped `io_uring_submit` (`43.6 -> 3.2 ms`), `1,040`-slot cache (`8.38 GiB`), async `attn_q_b`/`wo_a` | `536.2 ms` | `1.86 tok/s` | `2.46×` | [ds41_v5_bench.log](ds41_v5_bench.log) |
+| **V6** | Asymmetric 4-core Cortex-A55 MoE (`a55_moe_pool_t`, 36–39 exp/tok w/ `0.2–0.7 ms` wait) + Hexagon v75 `11 MiB` uncached staging (`Q4_OP_DS41_IQ_GEMV`) | `495.5 ms` | `2.02 tok/s` (ZH `2.20`) | `2.66×` | [ds41_v6_ablations.log](ds41_v6_ablations.log) / [ds41_v6_la0.log](ds41_v6_la0.log) |
+| **V7** | Batched `B=1..4` engine (`ds41_forward_batch`), Batched `B=4` Prefill w/ CED L20 (`3.30 tok/s`, +48%), deduplicated MoE (`CJOB_IQ_BN` + `4×A55` + `Hexagon v75` `7.6–11.7 NPU_exp/tok`), 100% lossless `--spec` w/ exact SWA+CSA2 rollback | `481.0 ms` | `2.08 tok/s` (ZH `2.21`, `k=5` `2.33`, `k=4` `2.51`) | `2.74×` | [ds41_v7_bench.log](ds41_v7_bench.log) / [ds41_v7_parity.log](ds41_v7_parity.log) |
+| **V7b / V7c** | Exact Online-Softmax 8-Head L1D-Tiled MQA FlashAttention (`attn_mqa_block`: long-ctx `attn` `130.5 -> 53.4 ms`, `2.44×`!) + 4-group async `wo_a[0..3]` overlap via idle CPU 4 | **`473.9 ms`** | **`2.11 tok/s`** (`k=4` **`2.56`**, 439-tok **`1.79`**) | **`2.78×`** | [ds41_v7b_bench.log](ds41_v7b_bench.log) / [ds41_v7c_bench.log](ds41_v7c_bench.log) |
 
-## 3. Standalone Hardware Microbenchmark Highlights ([microbench_full.log](microbench_full.log))
-- **Hexagon v75 `Q6_TILE32_DMA` `lm_head [129280×5120]`** (537.8 MB, 3 chunks): `11.41 ms` `B=1` / `11.46 ms` `B=3` (**`47.15 GB/s`** = 92.1% LPDDR5 peak, `max_rel=0.0000%`)
-- **Hexagon v75 `Q4_TILE32_DMA` full DS4.1 dense layer** (91.13 MB): `2.14 ms` `B=1` (`42.66 GB/s`) / `2.49 ms` `B=3`
-- **4×A78C ARMv8.2 `DOTPROD` on unmodified GGUF experts**: `IQ1_M` `1.920 ms`, `IQ2_XXS` `1.466 ms`, `IQ2_XS` `1.449 ms` (`B=1`, `cos=0.999995–6`); weighted DS4.1 avg `1.70 ms/exp` (`B=3` = `3.15 ms/exp`, 1.62× cheaper per token)
-- **Hexagon v75 native `VGATHER+VRMPY` (`Q4_OP_DS41_IQ_GEMV`)**: `4.10–4.48 ms/exp` `B=1`, `4.69–5.07 ms/exp` `B=3` (`cos=0.999995–6`)
-- **NVMe `O_DIRECT` (1.036 GB real expert slices)**: `4T A55 pread` `2.773 GB/s`, `io_uring QD=4` `2.343 GB/s`; `110.6 GB Engram IQ4_NL` 48×4 KiB random `io_uring QD=16`: `5.46 ms/tok` (hidden behind L0 in V2–V4b -> `4.0 ms/tok` net including 2× NPU `engram_kv` projections).
+## 3. Standalone Hardware Microbenchmark & Negative Ablation Findings
+- **V5 NEON `DOTPROD` Quant Kernel Speedups ([ds41_v5_bench.log](ds41_v5_bench.log), `cos=0.999995–6`)**:
+  - `IQ1_M` (`52.5%` of DS4.1 expert slices): **`1.920 ms → 1.362 ms/expert`** (**`-29.1%`**, faster than unpacked `T2_IQ1M` `1.420 ms`!)
+  - `IQ2_XXS`: **`1.466 ms → 1.264 ms/expert`** (**`-13.8%`**)
+  - `IQ2_XS`: **`1.449 ms → 1.355 ms/expert`** (**`-6.5%`**)
+- **Hexagon v75 Dense & Head Microbenchmark ([microbench_full.log](microbench_full.log))**:
+  - `Q6_TILE32_DMA` `lm_head [129280×5120]` (537.8 MB, 3 chunks): `11.41 ms` `B=1` / `11.46 ms` `B=3` (**`47.15 GB/s`** = 92.1% LPDDR5 peak)
+  - `Q4_TILE32_DMA` full DS4.1 dense layer (91.13 MB): `2.14 ms` `B=1` (`42.66 GB/s`) / `2.49 ms` `B=3`
+  - `Q4_OP_DS41_IQ_GEMV` (native HVX `VGATHER+VRMPY`): `4.10–4.48 ms/exp` `B=1`, `4.69–5.07 ms/exp` `B=3` -> ideal for `B=2..4` shared experts (`het_wait = 0.0–0.1 ms`), off by default for `B=1` (collides with `4×A78C` `5.0 ms` tail).
+- **Verified Negative Ablations (Why Defaults Are `--no-sqpoll --lookahead 0 --no-spec --prefill-batch 4 --a55-moe`)**:
+  - **`IORING_SETUP_SQPOLL` & Lookahead Prefetch on Cortex-A55** ([ds41_v5_bench.log](ds41_v5_bench.log), [ds41_v6_ablations.log](ds41_v6_ablations.log), [ds41_v6b_bench.log](ds41_v6b_bench.log)): NVMe `max_hw_sectors_kb=128` splits each ~3 MB O_DIRECT slice into 24 BIOs (~8,000 BIOs/tok); pinning BIO submission to in-order Cortex-A55 took `~130 ms` vs `43 ms` on A78C (`~1–3 ms` net once overlapped with `hit[0]` on CPUs `0..2`).
+  - **Lossless Prompt-Lookup `--spec` on 384-Expert SSD-Streamed MoE** ([ds41_v7_bench.log](ds41_v7_bench.log), [ds41_v7c_bench.log](ds41_v7c_bench.log)): Even with `65.5–78.9%` acceptance (`1.90–2.49 tok/step`) and `0.0 ms` NPU/A55 wait, 384-expert routing diversity causes `B=4` batches with `21–34%` rejections to raise SSD reads (`0.87 → 0.92–1.01 GB/tok`) and trigger NVMe burst `io_wait` (`115 → 214–230 ms/tok`), whereas **Batched `B=4` Prefill + CED L20** has **0% rejection** and jumps prefill **+48% (`2.23 → 3.30 tok/s`)**.
