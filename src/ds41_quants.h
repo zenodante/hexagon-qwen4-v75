@@ -501,12 +501,12 @@ static inline void ds41_dot_iq2_xxs_bN(int n, int B, const void *vx,
     const uint8_t *aux8 = (const uint8_t *)aux32;
     const int32x4_t mzero = vdupq_n_s32(0);
 
-    float sumf[4] = {0, 0, 0, 0};
+    float sumf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (int i = 0; i < nb; i++) {
         if (i + 2 < nb) __builtin_prefetch(&x[i + 2], 0, 0);
         const float dx = ds41_fp16_to_f32(x[i].d);
         const uint8_t *q2 = (const uint8_t *)x[i].qs;
-        int32x4_t sumi[4] = {mzero, mzero, mzero, mzero};
+        int32x4_t sumi[8] = {mzero, mzero, mzero, mzero, mzero, mzero, mzero, mzero};
         for (int ib32 = 0; ib32 < 8; ib32 += 2) {
             memcpy(aux32, q2, 16);
             q2 += 16;
@@ -722,7 +722,7 @@ static inline void ds41_dot_iq2_xs_bN(int n, int B, const void *vx,
     const uint64_t *signs64 = (const uint64_t *)keven_signs_q2xs;
     const int32x4_t mzero = vdupq_n_s32(0);
 
-    float sumf[4] = {0, 0, 0, 0};
+    float sumf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (int i = 0; i < nb; i++) {
         if (i + 2 < nb) __builtin_prefetch(&x[i + 2], 0, 0);
         const float dx = ds41_fp16_to_f32(x[i].d);
@@ -739,7 +739,7 @@ static inline void ds41_dot_iq2_xs_bN(int n, int B, const void *vx,
             vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(sc2))),
             vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(sc2))),
         };
-        int32x4_t sumi[4] = {mzero, mzero, mzero, mzero};
+        int32x4_t sumi[8] = {mzero, mzero, mzero, mzero, mzero, mzero, mzero, mzero};
         for (int ib64 = 0; ib64 < 4; ib64++) {
             uint16_t q2[8];
             memcpy(q2, q2p, 16);
@@ -953,7 +953,7 @@ static inline void ds41_dot_iq1_m_bN(int n, int B, const void *vx,
     const int32x4_t mone    = vdupq_n_s32(1);
     const int32x4_t mzero   = vdupq_n_s32(0);
 
-    float sumf[4] = {0, 0, 0, 0};
+    float sumf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (int i = 0; i < nb; i++) {
         if (i + 2 < nb) __builtin_prefetch(&x[i + 2], 0, 0);
         const uint8_t *qs = x[i].qs;
@@ -963,8 +963,8 @@ static inline void ds41_dot_iq1_m_bN(int n, int B, const void *vx,
         uint16_t d16 = (uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0u) |
                                   ((sc[2] >> 4) & 0x0f00u) | (sc[3] & 0xf000u));
         const float dx = ds41_fp16_to_f32(d16);
-        int32x4_t sumi1[4] = {mzero, mzero, mzero, mzero};
-        int32x4_t sumi2[4] = {mzero, mzero, mzero, mzero};
+        int32x4_t sumi1[8] = {mzero, mzero, mzero, mzero, mzero, mzero, mzero, mzero};
+        int32x4_t sumi2[8] = {mzero, mzero, mzero, mzero, mzero, mzero, mzero, mzero};
         for (int ib = 0; ib < 4; ib++) {
             uint32_t qh4;
             memcpy(&qh4, qh, 4);
@@ -1414,7 +1414,11 @@ static inline void ds41_gemv_iq_rows(int qtype, const uint8_t *W, int r0, int r1
 static inline void ds41_gemm_iq_rows_bN(int qtype, const uint8_t *W, int r0, int r1, int K,
                                         int B, const ds41_block_q8_k_t *const *xqs,
                                         float *const *ys) {
-    float tmp[4];
+    float tmp[8];
+    if (B == 1) {
+        ds41_gemv_iq_rows(qtype, W, r0, r1, K, xqs[0], ys[0]);
+        return;
+    }
     if (qtype == DS41_TYPE_T2_IQ1M) {
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
         const size_t rb = (size_t)(K / DS41_QK_K) * sizeof(ds41_block_t2_iq1m_t);
@@ -1437,20 +1441,66 @@ static inline void ds41_gemm_iq_rows_bN(int qtype, const uint8_t *W, int r0, int
     }
     const size_t rb = ds41_type_row_bytes(qtype, K);
     if (qtype == DS41_TYPE_IQ1_M) {
-        for (int r = r0; r < r1; r++) {
-            ds41_dot_iq1_m_bN(K, B, W + (size_t)r * rb, xqs, tmp);
-            for (int b = 0; b < B; b++) ys[b][r] = tmp[b];
+        if (B == 8) {
+            for (int r = r0; r < r1; r++) {
+                ds41_dot_iq1_m_bN(K, 8, W + (size_t)r * rb, xqs, tmp);
+                for (int b = 0; b < 8; b++) ys[b][r] = tmp[b];
+            }
+        } else if (B == 4) {
+            for (int r = r0; r < r1; r++) {
+                ds41_dot_iq1_m_bN(K, 4, W + (size_t)r * rb, xqs, tmp);
+                for (int b = 0; b < 4; b++) ys[b][r] = tmp[b];
+            }
+        } else {
+            for (int r = r0; r < r1; r++) {
+                ds41_dot_iq1_m_bN(K, B, W + (size_t)r * rb, xqs, tmp);
+                for (int b = 0; b < B; b++) ys[b][r] = tmp[b];
+            }
         }
     } else if (qtype == DS41_TYPE_IQ2_XXS) {
-        for (int r = r0; r < r1; r++) {
-            ds41_dot_iq2_xxs_bN(K, B, W + (size_t)r * rb, xqs, tmp);
-            for (int b = 0; b < B; b++) ys[b][r] = tmp[b];
+        if (B == 8) {
+            for (int r = r0; r < r1; r++) {
+                ds41_dot_iq2_xxs_bN(K, 8, W + (size_t)r * rb, xqs, tmp);
+                for (int b = 0; b < 8; b++) ys[b][r] = tmp[b];
+            }
+        } else if (B == 4) {
+            for (int r = r0; r < r1; r++) {
+                ds41_dot_iq2_xxs_bN(K, 4, W + (size_t)r * rb, xqs, tmp);
+                for (int b = 0; b < 4; b++) ys[b][r] = tmp[b];
+            }
+        } else {
+            for (int r = r0; r < r1; r++) {
+                ds41_dot_iq2_xxs_bN(K, B, W + (size_t)r * rb, xqs, tmp);
+                for (int b = 0; b < B; b++) ys[b][r] = tmp[b];
+            }
         }
     } else if (qtype == DS41_TYPE_IQ2_XS) {
-        for (int r = r0; r < r1; r++) {
-            ds41_dot_iq2_xs_bN(K, B, W + (size_t)r * rb, xqs, tmp);
-            for (int b = 0; b < B; b++) ys[b][r] = tmp[b];
+        if (B == 8) {
+            for (int r = r0; r < r1; r++) {
+                ds41_dot_iq2_xs_bN(K, 8, W + (size_t)r * rb, xqs, tmp);
+                for (int b = 0; b < 8; b++) ys[b][r] = tmp[b];
+            }
+        } else if (B == 4) {
+            for (int r = r0; r < r1; r++) {
+                ds41_dot_iq2_xs_bN(K, 4, W + (size_t)r * rb, xqs, tmp);
+                for (int b = 0; b < 4; b++) ys[b][r] = tmp[b];
+            }
+        } else {
+            for (int r = r0; r < r1; r++) {
+                ds41_dot_iq2_xs_bN(K, B, W + (size_t)r * rb, xqs, tmp);
+                for (int b = 0; b < B; b++) ys[b][r] = tmp[b];
+            }
         }
+    }
+}
+
+/* L2-resident 64-row tiled Macro-Batch IQ GEMM: streams weight strip [r0..r1) ONCE across arbitrary T_e tokens! */
+static inline void ds41_gemm_iq_rows_macro(int qtype, const uint8_t *W, int r0, int r1, int K,
+                                           int T_e, const ds41_block_q8_k_t *const *xqs_all,
+                                           float *const *ys_all) {
+    for (int tb = 0; tb < T_e; tb += 8) {
+        int cb = (tb + 8 <= T_e) ? 8 : (T_e - tb);
+        ds41_gemm_iq_rows_bN(qtype, W, r0, r1, K, cb, xqs_all + tb, ys_all + tb);
     }
 }
 

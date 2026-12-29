@@ -470,6 +470,7 @@ enum {
     JOB_HMX_F16_HC_SILU, JOB_HMX_F16_HC_STORE, JOB_HMX_F16_MOE_SILU,
     JOB_HMX_DN_CONV, JOB_HMX_DN_STEP1, JOB_HMX_DN_STEP3, JOB_HMX_DN_STEP5, JOB_HMX_DN_STEP7,
     JOB_HMX_FA_INIT, JOB_HMX_FA_PACK_KV, JOB_HMX_FA_SOFTMAX, JOB_HMX_FA_FINISH,
+    JOB_HMX_DS41_MQA_INIT, JOB_HMX_DS41_MQA_PACK_KV, JOB_HMX_DS41_MQA_SOFTMAX, JOB_HMX_DS41_MQA_FINISH,
 #endif
 };
 
@@ -5392,8 +5393,12 @@ static void run_job_slice(int tid) {
         case JOB_HMX_DN_STEP7:     hmx_dn_step7_hvx(tid);      break;
         case JOB_HMX_FA_INIT:      hmx_fa_init_hvx(tid);       break;
         case JOB_HMX_FA_PACK_KV:   hmx_fa_pack_kv_hvx(tid);    break;
-        case JOB_HMX_FA_SOFTMAX:   hmx_fa_softmax_hvx(tid);    break;
-        case JOB_HMX_FA_FINISH:    hmx_fa_finish_hvx(tid);     break;
+        case JOB_HMX_FA_SOFTMAX:       hmx_fa_softmax_hvx(tid);       break;
+        case JOB_HMX_FA_FINISH:        hmx_fa_finish_hvx(tid);        break;
+        case JOB_HMX_DS41_MQA_INIT:    hmx_ds41_mqa_init_hvx(tid);    break;
+        case JOB_HMX_DS41_MQA_PACK_KV: hmx_ds41_mqa_pack_kv_hvx(tid); break;
+        case JOB_HMX_DS41_MQA_SOFTMAX: hmx_ds41_mqa_softmax_hvx(tid); break;
+        case JOB_HMX_DS41_MQA_FINISH:  hmx_ds41_mqa_finish_hvx(tid);  break;
 #endif
         case JOB_Q8_GEMM_L:    exec_q8_gemm_large(tid);    break;
         case JOB_DMA_PROBE:    exec_dma_probe(tid);        break;
@@ -7514,6 +7519,20 @@ static void dsp_queue_loop(void *arg) {
                     tx_bufs[n_tx_bufs].address = 0;
                     n_tx_bufs++;
                 }
+            }
+#else
+            resp.status = -1;
+#endif
+        } else if (cmd.hdr.op == Q4_OP_DS41_HMX_MQA && g_io_base) {
+#ifdef Q4_EXPERIMENTAL_HMX
+            g_cur_fa = cmd.fa;
+            if (hmx_ds41_mqa_cmd(&resp)) {
+                tx_bufs[n_tx_bufs].fd      = g_io_fd;
+                tx_bufs[n_tx_bufs].offset  = g_cur_fa.o_off;
+                tx_bufs[n_tx_bufs].size    = g_cur_fa.batch * 65536u;
+                tx_bufs[n_tx_bufs].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                tx_bufs[n_tx_bufs].address = 0;
+                n_tx_bufs++;
             }
 #else
             resp.status = -1;

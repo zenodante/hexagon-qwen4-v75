@@ -83,8 +83,8 @@ typedef struct {
     int qtype;
     const uint8_t *W;
     int M, K, B;
-    const ds41_block_q8_k_t *xqs[4];
-    float *ys[4];
+    const ds41_block_q8_k_t *xqs[8];
+    float *ys[8];
 } mat_job_t;
 
 typedef struct {
