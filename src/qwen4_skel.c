@@ -6068,7 +6068,7 @@ static void q6_t32_update_top(int tid, int b, int32_t row0, HVX_Vector v_acc, fl
 #define DEFINE_Q6_T32_SLICE(NB) \
 __attribute__((noinline)) \
 static void q6_t32_slice_b##NB(int tid, int t0, int t1, int b0) { \
-    const int ng = 32; /* K = 2048 -> 32 groups of 64 */ \
+    const int ng = g_t32.K >> 6; \
     const size_t tile_bytes = (size_t)ng * (size_t)Q6_T32_GRP_BYTES; \
     const HVX_Vector mask0f = Q6_V_vsplat_R(0x0f0f0f0f); \
     const HVX_Vector mask03 = Q6_V_vsplat_R(0x03030303); \
@@ -6193,9 +6193,11 @@ static int run_q6_tile32_dma(const q4_cmd_gemv_t *cmd, uint32_t *out_flush_bytes
     const uint32_t gs = cmd->group_size & 0xffu;
     const uint32_t k_req = (cmd->group_size >> 8) & 0xffu;
     const uint32_t Ktop = (k_req >= 1u && k_req <= Q4_LM_TOPK) ? k_req : Q4_LM_TOPK;
+    const uint32_t K  = cmd->in_dim;
     const uint32_t B  = cmd->batch ? cmd->batch : 1u;
     const uint32_t nm = cmd->n_mats;
-    if (gs != 64u || cmd->in_dim != Q4_D || B < 1u || B > Q6_T32_MAX_B || nm < 1u || nm > 2u) return 0;
+    if (gs != 64u || K < 256u || K > 8192u || (K & 255u) != 0u ||
+        B < 1u || B > Q6_T32_MAX_B || nm < 1u || nm > 4u) return 0;
     for (uint32_t m = 0; m < nm; m++) {
         if (!cmd->mats[m].w_va || cmd->mats[m].out_dim == 0u || (cmd->mats[m].out_dim & 31u) != 0u) return 0;
     }
@@ -6204,12 +6206,14 @@ static int run_q6_tile32_dma(const q4_cmd_gemv_t *cmd, uint32_t *out_flush_bytes
     if (!scratch) return 0;
     vtcm_preload_drain();
 
-    const uint32_t tile_bytes = 32u * Q6_T32_GRP_BYTES; /* K=2048 -> 53,248 B/tile */
+    const uint32_t tile_bytes = (K >> 6) * Q6_T32_GRP_BYTES; /* K=2048->53 KiB, K=5120->130 KiB */
     uint32_t max_slab_tiles = (uint32_t)((scratch_size / 2u) / tile_bytes);
     max_slab_tiles &= ~(uint32_t)(N_HVX_THREADS - 1u);
-    uint32_t slab_tiles = 16u; /* 16 tiles = 512 rows = 832 KiB per ping-pong slab (1.66 MiB total) */
+    uint32_t slab_tiles = (832u * 1024u) / tile_bytes; /* ~832 KiB target slab */
+    slab_tiles = (slab_tiles + (uint32_t)(N_HVX_THREADS - 1u)) & ~(uint32_t)(N_HVX_THREADS - 1u);
     if (slab_tiles > max_slab_tiles) slab_tiles = max_slab_tiles;
-    if (slab_tiles < (uint32_t)N_HVX_THREADS) return 0;
+    if (slab_tiles < (uint32_t)N_HVX_THREADS) slab_tiles = (uint32_t)N_HVX_THREADS;
+    if (slab_tiles > max_slab_tiles) return 0;
     const uint32_t slab_stride = (slab_tiles * tile_bytes + 127u) & ~127u;
 
     for (uint32_t b = 0; b < B; b++) {
@@ -6228,7 +6232,7 @@ static int run_q6_tile32_dma(const q4_cmd_gemv_t *cmd, uint32_t *out_flush_bytes
 
     g_q6t.topk = (int)Ktop;
     g_q6t.B    = (int)B;
-    g_t32.K           = Q4_D;
+    g_t32.K           = (int)K;
     g_t32.B           = (int)B;
     g_t32.no_dma      = 0;
     g_t32.also_linear = 0;
