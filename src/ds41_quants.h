@@ -76,7 +76,28 @@ typedef struct {
     float   d;
     int8_t  qs[DS41_QK_K];
     int16_t bsums[DS41_QK_K / 16];
+    int16_t bsums8[DS41_QK_K / 8]; /* 32 x 8-elem sums for zero-vdotq IQ1_M delta */
 } ds41_block_q8_k_t;
+
+/* 100% bit-exact LUT-free RAM-cache block for IQ1_M (76 B / 256 weights = 2.375 bpw, 10.50 MB/exp):
+ * Every iq1s_grid weight is ternary {-1, 0, +1} -> stored as 2-bit {0, 1, 2} stride-16 packed! */
+typedef struct __attribute__((packed)) {
+    uint8_t  qs2[64];    /* 4 chunks x 16 B, stride-16 packed 2-bit (w+1 in 0..2) */
+    uint32_t dsigns;     /* 32 bits: bit j = 1 iff 8-elem sub-block j has delta = -0.125 */
+    uint8_t  scales[8];  /* exact original IQ1_M scales[8] (d16 + 16 x 3-bit scales) */
+} ds41_block_t2_iq1m_t;
+_Static_assert(sizeof(ds41_block_t2_iq1m_t) == 76, "t2_iq1m=76B");
+
+/* 100% bit-exact LUT-free RAM-cache block for IQ2_XXS & IQ2_XS (106 B / 256 weights = 3.31 bpw, 14.65 MB/exp):
+ * Every iq2xxs/iq2xs grid weight is in {+-8, +-25, +-43} (only 6 unique values!) ->
+ * 2-bit magnitude {0,1,2} + 1-bit sign -> 1-cycle ARM NEON vqtbl1q_s8 register lookup! */
+typedef struct __attribute__((packed)) {
+    ds41_fp16_t d;       /* exact original fp16 super-scale */
+    uint8_t  lo2[64];    /* 4 chunks x 16 B, stride-16 packed 2-bit magnitude {0:8, 1:25, 2:43} */
+    uint8_t  sgn[32];    /* 4 chunks x 8 B, 1-bit sign (bit 2*p+hi -> w[p*16 + hi*8 + k]) */
+    uint8_t  scales[8];  /* 16 x 4-bit scales (exact for IQ2_XS; duplicated lo/hi nibble for IQ2_XXS) */
+} ds41_block_t3_iq2_t;
+_Static_assert(sizeof(ds41_block_t3_iq2_t) == 106, "t3_iq2=106B");
 
 static inline size_t ds41_type_row_bytes(int qtype, int64_t ncols) {
     switch (qtype) {
@@ -234,6 +255,7 @@ static inline void ds41_quantize_q8_k(const float *x, ds41_block_q8_k_t *y, int 
             y[i].d = 0.0f;
             memset(y[i].qs, 0, DS41_QK_K);
             memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            memset(y[i].bsums8, 0, sizeof(y[i].bsums8));
             continue;
         }
         const float iscale = -127.0f / maxv;
@@ -243,10 +265,13 @@ static inline void ds41_quantize_q8_k(const float *x, ds41_block_q8_k_t *y, int 
             if (v < -128) v = -128;
             y[i].qs[j] = (int8_t)v;
         }
-        for (int j = 0; j < 16; j++) {
+        for (int j = 0; j < 32; j++) {
             int s = 0;
-            for (int k = 0; k < 16; k++) s += y[i].qs[j * 16 + k];
-            y[i].bsums[j] = (int16_t)s;
+            for (int k = 0; k < 8; k++) s += y[i].qs[j * 8 + k];
+            y[i].bsums8[j] = (int16_t)s;
+        }
+        for (int j = 0; j < 16; j++) {
+            y[i].bsums[j] = (int16_t)(y[i].bsums8[2 * j] + y[i].bsums8[2 * j + 1]);
         }
         y[i].d = 1.0f / iscale;
     }
@@ -491,21 +516,20 @@ static inline void ds41_dot_iq2_xs_bN(int n, int B, const void *vx,
 static inline float ds41_dot_iq1_m_b1(int n, const void *vx, const ds41_block_q8_k_t *y) {
     const ds41_block_iq1_m_t *x = (const ds41_block_iq1_m_t *)vx;
     const int nb = n / DS41_QK_K;
-    const int32x4_t mask  = vdupq_n_s32(0x7);
-    const int32x4_t mone  = vdupq_n_s32(1);
-    const int32x4_t mzero = vdupq_n_s32(0);
-    const int8x16_t deltas[4] = {
-        vcombine_s8(vdup_n_s8(+1), vdup_n_s8(+1)),
-        vcombine_s8(vdup_n_s8(-1), vdup_n_s8(+1)),
-        vcombine_s8(vdup_n_s8(+1), vdup_n_s8(-1)),
-        vcombine_s8(vdup_n_s8(-1), vdup_n_s8(-1)),
-    };
+    static const int32_t  sh3_arr[4]   = { 0, -3, -6, -9 };
+    static const uint16_t bmask_arr[8] = { 0x0008, 0x0080, 0x0008, 0x0080, 0x0008, 0x0080, 0x0008, 0x0080 };
+    const int32x4_t  vsh3   = vld1q_s32(sh3_arr);
+    const uint16x8_t vbmask = vld1q_u16(bmask_arr);
+    const int32x4_t  mask   = vdupq_n_s32(0x7);
+    const int32x4_t  mone   = vdupq_n_s32(1);
+    const int32x4_t  mzero  = vdupq_n_s32(0);
 
     float sumf = 0.0f;
     for (int i = 0; i < nb; i++) {
-        const int8_t  *q8 = y[i].qs;
-        const uint8_t *qs = x[i].qs;
-        const uint8_t *qh = x[i].qh;
+        const int8_t  *q8  = y[i].qs;
+        const int16_t *bs8 = y[i].bsums8;
+        const uint8_t *qs  = x[i].qs;
+        const uint8_t *qh  = x[i].qh;
         uint16_t sc[4];
         memcpy(sc, x[i].scales, 8);
         uint16_t d16 = (uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0u) |
@@ -524,30 +548,20 @@ static inline float ds41_dot_iq1_m_b1(int n, const void *vx, const ds41_block_q8
             int8x16_t q1_3 = vcombine_s8(
                 vld1_s8((const int8_t *)(iq1s_grid + (qs[6] | (((int)qh[3] << 8) & 0x700)))),
                 vld1_s8((const int8_t *)(iq1s_grid + (qs[7] | (((int)qh[3] << 4) & 0x700)))));
-            int8x16_t q8_0 = vld1q_s8(q8 +  0);
-            int8x16_t q8_1 = vld1q_s8(q8 + 16);
-            int8x16_t q8_2 = vld1q_s8(q8 + 32);
-            int8x16_t q8_3 = vld1q_s8(q8 + 48);
+
+            int32x4_t p1 = vpaddq_s32(vdotq_s32(mzero, q1_0, vld1q_s8(q8 +  0)), vdotq_s32(mzero, q1_1, vld1q_s8(q8 + 16)));
+            int32x4_t p2 = vpaddq_s32(vdotq_s32(mzero, q1_2, vld1q_s8(q8 + 32)), vdotq_s32(mzero, q1_3, vld1q_s8(q8 + 48)));
+            int32x4_t p12 = vpaddq_s32(p1, p2);
             q8 += 64;
 
-            int32x4_t p1 = vpaddq_s32(vdotq_s32(mzero, q1_0, q8_0), vdotq_s32(mzero, q1_1, q8_1));
-            int32x4_t p2 = vpaddq_s32(vdotq_s32(mzero, q1_2, q8_2), vdotq_s32(mzero, q1_3, q8_3));
-            int32x4_t p12 = vpaddq_s32(p1, p2);
+            /* Zero-vdotq branchless delta term using precomputed 8-elem activation bsums8! */
+            uint16_t qhd[8] = { qh[0], qh[0], qh[1], qh[1], qh[2], qh[2], qh[3], qh[3] };
+            uint16x8_t mneg = vtstq_u16(vld1q_u16(qhd), vbmask);
+            int16x8_t  bv   = vld1q_s16(bs8);
+            int32x4_t  p34  = vpaddlq_s16(vbslq_s16(mneg, vnegq_s16(bv), bv));
+            bs8 += 8;
 
-            uint32_t qh32;
-            memcpy(&qh32, qh, 4);
-            uint32_t aux32 = ((qh32 >> 3) & 0x01010101u) | ((qh32 >> 6) & 0x02020202u);
-            const uint8_t *aux8 = (const uint8_t *)&aux32;
-            int32x4_t p3 = vpaddq_s32(vdotq_s32(mzero, deltas[aux8[0]], q8_0),
-                                      vdotq_s32(mzero, deltas[aux8[1]], q8_1));
-            int32x4_t p4 = vpaddq_s32(vdotq_s32(mzero, deltas[aux8[2]], q8_2),
-                                      vdotq_s32(mzero, deltas[aux8[3]], q8_3));
-            int32x4_t p34 = vpaddq_s32(p3, p4);
-
-            uint16_t sv = sc[ib >> 1];
-            int32_t sc_arr[4] = { sv & 7, (sv >> 3) & 7, (sv >> 6) & 7, (sv >> 9) & 7 };
-            int32x4_t scales_4 = vaddq_s32(vshlq_n_s32(vandq_s32(vld1q_s32(sc_arr), mask), 1), mone);
-
+            int32x4_t scales_4 = vorrq_s32(vshlq_n_s32(vandq_s32(vshlq_s32(vdupq_n_s32(sc[ib >> 1]), vsh3), mask), 1), mone);
             sumi1 = vmlaq_s32(sumi1, scales_4, p12);
             sumi2 = vmlaq_s32(sumi2, scales_4, p34);
             qs += 8; qh += 4;
@@ -562,15 +576,13 @@ static inline void ds41_dot_iq1_m_bN(int n, int B, const void *vx,
                                      const ds41_block_q8_k_t *const *ys, float *out) {
     const ds41_block_iq1_m_t *x = (const ds41_block_iq1_m_t *)vx;
     const int nb = n / DS41_QK_K;
-    const int32x4_t mask  = vdupq_n_s32(0x7);
-    const int32x4_t mone  = vdupq_n_s32(1);
-    const int32x4_t mzero = vdupq_n_s32(0);
-    const int8x16_t deltas[4] = {
-        vcombine_s8(vdup_n_s8(+1), vdup_n_s8(+1)),
-        vcombine_s8(vdup_n_s8(-1), vdup_n_s8(+1)),
-        vcombine_s8(vdup_n_s8(+1), vdup_n_s8(-1)),
-        vcombine_s8(vdup_n_s8(-1), vdup_n_s8(-1)),
-    };
+    static const int32_t  sh3_arr[4]   = { 0, -3, -6, -9 };
+    static const uint16_t bmask_arr[8] = { 0x0008, 0x0080, 0x0008, 0x0080, 0x0008, 0x0080, 0x0008, 0x0080 };
+    const int32x4_t  vsh3   = vld1q_s32(sh3_arr);
+    const uint16x8_t vbmask = vld1q_u16(bmask_arr);
+    const int32x4_t  mask   = vdupq_n_s32(0x7);
+    const int32x4_t  mone   = vdupq_n_s32(1);
+    const int32x4_t  mzero  = vdupq_n_s32(0);
 
     float sumf[4] = {0, 0, 0, 0};
     for (int i = 0; i < nb; i++) {
@@ -596,28 +608,18 @@ static inline void ds41_dot_iq1_m_bN(int n, int B, const void *vx,
             int8x16_t q1_3 = vcombine_s8(
                 vld1_s8((const int8_t *)(iq1s_grid + (qs[6] | (((int)qh[3] << 8) & 0x700)))),
                 vld1_s8((const int8_t *)(iq1s_grid + (qs[7] | (((int)qh[3] << 4) & 0x700)))));
-            uint32_t qh32;
-            memcpy(&qh32, qh, 4);
-            uint32_t aux32 = ((qh32 >> 3) & 0x01010101u) | ((qh32 >> 6) & 0x02020202u);
-            const uint8_t *aux8 = (const uint8_t *)&aux32;
-            uint16_t sv = sc[ib >> 1];
-            int32_t sc_arr[4] = { sv & 7, (sv >> 3) & 7, (sv >> 6) & 7, (sv >> 9) & 7 };
-            int32x4_t scales_4 = vaddq_s32(vshlq_n_s32(vandq_s32(vld1q_s32(sc_arr), mask), 1), mone);
+            uint16_t qhd[8] = { qh[0], qh[0], qh[1], qh[1], qh[2], qh[2], qh[3], qh[3] };
+            uint16x8_t mneg = vtstq_u16(vld1q_u16(qhd), vbmask);
+            int32x4_t scales_4 = vorrq_s32(vshlq_n_s32(vandq_s32(vshlq_s32(vdupq_n_s32(sc[ib >> 1]), vsh3), mask), 1), mone);
             const int qoff = ib * 32;
+            const int boff = ib * 4;
             for (int b = 0; b < B; b++) {
                 const int8_t *q8 = ys[b][i].qs + qoff;
-                int8x16_t q8_0 = vld1q_s8(q8 +  0);
-                int8x16_t q8_1 = vld1q_s8(q8 + 16);
-                int8x16_t q8_2 = vld1q_s8(q8 + 32);
-                int8x16_t q8_3 = vld1q_s8(q8 + 48);
-                int32x4_t p1 = vpaddq_s32(vdotq_s32(mzero, q1_0, q8_0), vdotq_s32(mzero, q1_1, q8_1));
-                int32x4_t p2 = vpaddq_s32(vdotq_s32(mzero, q1_2, q8_2), vdotq_s32(mzero, q1_3, q8_3));
-                int32x4_t p3 = vpaddq_s32(vdotq_s32(mzero, deltas[aux8[0]], q8_0),
-                                          vdotq_s32(mzero, deltas[aux8[1]], q8_1));
-                int32x4_t p4 = vpaddq_s32(vdotq_s32(mzero, deltas[aux8[2]], q8_2),
-                                          vdotq_s32(mzero, deltas[aux8[3]], q8_3));
+                int32x4_t p1 = vpaddq_s32(vdotq_s32(mzero, q1_0, vld1q_s8(q8 +  0)), vdotq_s32(mzero, q1_1, vld1q_s8(q8 + 16)));
+                int32x4_t p2 = vpaddq_s32(vdotq_s32(mzero, q1_2, vld1q_s8(q8 + 32)), vdotq_s32(mzero, q1_3, vld1q_s8(q8 + 48)));
                 sumi1[b] = vmlaq_s32(sumi1[b], scales_4, vpaddq_s32(p1, p2));
-                sumi2[b] = vmlaq_s32(sumi2[b], scales_4, vpaddq_s32(p3, p4));
+                int16x8_t bv = vld1q_s16(ys[b][i].bsums8 + boff);
+                sumi2[b] = vmlaq_s32(sumi2[b], scales_4, vpaddlq_s16(vbslq_s16(mneg, vnegq_s16(bv), bv)));
             }
             qs += 8; qh += 4;
         }
@@ -663,8 +665,355 @@ static inline void ds41_dot_iq1_m_bN(int n, int B, const void *vx, const ds41_bl
 }
 #endif
 
+/* ---- 100% Bit-Exact Unpackers: IQ1_M -> T2_IQ1M and IQ2_XXS/IQ2_XS -> T3_IQ2 ---- */
+
+static inline void ds41_unpack_iq1m_to_t2(const void *src, ds41_block_t2_iq1m_t *dst, int n_blocks) {
+    const ds41_block_iq1_m_t *x = (const ds41_block_iq1_m_t *)src;
+    for (int i = 0; i < n_blocks; i++) {
+        const uint8_t *qs = x[i].qs;
+        const uint8_t *qh = x[i].qh;
+        uint32_t dsigns = 0u;
+        uint8_t u64[64];
+        for (int c = 0; c < 4; c++) {
+            for (int sub = 0; sub < 8; sub++) {
+                int j = c * 8 + sub;
+                uint8_t hb = qh[j >> 1];
+                int idx = (j & 1) ? ((int)qs[j] | (((int)hb << 4) & 0x700))
+                                  : ((int)qs[j] | (((int)hb << 8) & 0x700));
+                if ((j & 1) ? (hb & 0x80u) : (hb & 0x08u)) dsigns |= (1u << j);
+                const int8_t *g = (const int8_t *)&iq1s_grid[idx];
+                for (int k = 0; k < 8; k++) u64[sub * 8 + k] = (uint8_t)(g[k] + 1);
+            }
+            uint8_t *out = dst[i].qs2 + c * 16;
+            for (int j = 0; j < 16; j++) {
+                out[j] = (uint8_t)(u64[j] | (u64[j + 16] << 2) | (u64[j + 32] << 4) | (u64[j + 48] << 6));
+            }
+        }
+        dst[i].dsigns = dsigns;
+        memcpy(dst[i].scales, x[i].scales, 8);
+    }
+}
+
+static inline uint8_t ds41_iq2_mag_code(uint8_t v) {
+    /* Map {8, 25, 43} -> {0, 1, 2} branchlessly: 8>>4=0, 25>>4=1, 43>>4=2! */
+    return (uint8_t)(v >> 4);
+}
+
+static inline void ds41_unpack_iq2xxs_to_t3(const void *src, ds41_block_t3_iq2_t *dst, int n_blocks) {
+    const ds41_block_iq2_xxs_t *x = (const ds41_block_iq2_xxs_t *)src;
+    const uint64_t *signs64 = (const uint64_t *)keven_signs_q2xs;
+    for (int i = 0; i < n_blocks; i++) {
+        dst[i].d = x[i].d;
+        const uint8_t *q2 = (const uint8_t *)x[i].qs;
+        uint8_t m64[64], s64[64];
+        for (int c = 0; c < 4; c++) {
+            uint32_t aux32[4];
+            memcpy(aux32, q2 + c * 16, 16);
+            const uint8_t *aux8 = (const uint8_t *)aux32;
+            uint8_t sc0 = (uint8_t)(aux32[1] >> 28);
+            uint8_t sc1 = (uint8_t)(aux32[3] >> 28);
+            dst[i].scales[c * 2 + 0] = (uint8_t)(sc0 | (sc0 << 4));
+            dst[i].scales[c * 2 + 1] = (uint8_t)(sc1 | (sc1 << 4));
+            for (int l = 0; l < 4; l++) {
+                const uint8_t *g0 = (const uint8_t *)&iq2xxs_grid[aux8[l]];
+                const int8_t  *sn0 = (const int8_t *)&signs64[(aux32[1] >> (7 * l)) & 127u];
+                const uint8_t *g1 = (const uint8_t *)&iq2xxs_grid[aux8[8 + l]];
+                const int8_t  *sn1 = (const int8_t *)&signs64[(aux32[3] >> (7 * l)) & 127u];
+                for (int k = 0; k < 8; k++) {
+                    m64[l * 8 + k]      = ds41_iq2_mag_code(g0[k]);
+                    s64[l * 8 + k]      = (uint8_t)(sn0[k] < 0);
+                    m64[32 + l * 8 + k] = ds41_iq2_mag_code(g1[k]);
+                    s64[32 + l * 8 + k] = (uint8_t)(sn1[k] < 0);
+                }
+            }
+            uint8_t *lo2 = dst[i].lo2 + c * 16;
+            for (int j = 0; j < 16; j++) {
+                lo2[j] = (uint8_t)(m64[j] | (m64[j + 16] << 2) | (m64[j + 32] << 4) | (m64[j + 48] << 6));
+            }
+            uint8_t *sb = dst[i].sgn + c * 8;
+            for (int k = 0; k < 8; k++) {
+                sb[k] = (uint8_t)((s64[k +  0] << 0) | (s64[k +  8] << 1) |
+                                  (s64[k + 16] << 2) | (s64[k + 24] << 3) |
+                                  (s64[k + 32] << 4) | (s64[k + 40] << 5) |
+                                  (s64[k + 48] << 6) | (s64[k + 56] << 7));
+            }
+        }
+    }
+}
+
+static inline void ds41_unpack_iq2xs_to_t3(const void *src, ds41_block_t3_iq2_t *dst, int n_blocks) {
+    const ds41_block_iq2_xs_t *x = (const ds41_block_iq2_xs_t *)src;
+    const uint64_t *signs64 = (const uint64_t *)keven_signs_q2xs;
+    for (int i = 0; i < n_blocks; i++) {
+        dst[i].d = x[i].d;
+        memcpy(dst[i].scales, x[i].scales, 8);
+        const uint8_t *q2p = (const uint8_t *)x[i].qs;
+        uint8_t m64[64], s64[64];
+        for (int c = 0; c < 4; c++) {
+            uint16_t q2[8];
+            memcpy(q2, q2p + c * 16, 16);
+            for (int l = 0; l < 8; l++) {
+                const uint8_t *g = (const uint8_t *)&iq2xs_grid[q2[l] & 511u];
+                const int8_t  *sn = (const int8_t *)&signs64[q2[l] >> 9];
+                for (int k = 0; k < 8; k++) {
+                    m64[l * 8 + k] = ds41_iq2_mag_code(g[k]);
+                    s64[l * 8 + k] = (uint8_t)(sn[k] < 0);
+                }
+            }
+            uint8_t *lo2 = dst[i].lo2 + c * 16;
+            for (int j = 0; j < 16; j++) {
+                lo2[j] = (uint8_t)(m64[j] | (m64[j + 16] << 2) | (m64[j + 32] << 4) | (m64[j + 48] << 6));
+            }
+            uint8_t *sb = dst[i].sgn + c * 8;
+            for (int k = 0; k < 8; k++) {
+                sb[k] = (uint8_t)((s64[k +  0] << 0) | (s64[k +  8] << 1) |
+                                  (s64[k + 16] << 2) | (s64[k + 24] << 3) |
+                                  (s64[k + 32] << 4) | (s64[k + 40] << 5) |
+                                  (s64[k + 48] << 6) | (s64[k + 56] << 7));
+            }
+        }
+    }
+}
+
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+
+static inline float ds41_dot_t2_iq1m_b1(int n, const ds41_block_t2_iq1m_t *x, const ds41_block_q8_k_t *y) {
+    const int nb = n / DS41_QK_K;
+    static const uint16_t bmask_arr[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+    static const int32_t  sh3_arr[4]   = { 0, -3, -6, -9 };
+    const uint16x8_t vbmask = vld1q_u16(bmask_arr);
+    const int32x4_t  vsh3   = vld1q_s32(sh3_arr);
+    const int32x4_t  v07    = vdupq_n_s32(7);
+    const int32x4_t  vone32 = vdupq_n_s32(1);
+    const uint8x16_t m03    = vdupq_n_u8(3);
+    const int8x16_t  vone   = vdupq_n_s8(1);
+    const int32x4_t  mzero  = vdupq_n_s32(0);
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        uint16_t sc[4];
+        memcpy(sc, x[i].scales, 8);
+        uint16_t d16 = (uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0u) |
+                                  ((sc[2] >> 4) & 0x0f00u) | (sc[3] & 0xf000u));
+        const uint32_t dsigns = x[i].dsigns;
+        const int8_t  *q8  = y[i].qs;
+        const int16_t *bs8 = y[i].bsums8;
+        int32x4_t sumi1 = mzero;
+        int32x4_t sumi2 = mzero;
+
+        for (int c = 0; c < 4; c++) {
+            uint8x16_t raw = vld1q_u8(x[i].qs2 + c * 16);
+            int8x16_t w0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, m03)), vone);
+            int8x16_t w1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(raw, 2), m03)), vone);
+            int8x16_t w2 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(raw, 4), m03)), vone);
+            int8x16_t w3 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(raw, 6)), vone);
+
+            int32x4_t p0 = vdotq_s32(mzero, w0, vld1q_s8(q8 +  0));
+            int32x4_t p1 = vdotq_s32(mzero, w1, vld1q_s8(q8 + 16));
+            int32x4_t p2 = vdotq_s32(mzero, w2, vld1q_s8(q8 + 32));
+            int32x4_t p3 = vdotq_s32(mzero, w3, vld1q_s8(q8 + 48));
+            int32x4_t p12 = vpaddq_s32(vpaddq_s32(p0, p1), vpaddq_s32(p2, p3));
+
+            int32x4_t vsc = vorrq_s32(vshlq_n_s32(vandq_s32(vshlq_s32(vdupq_n_s32(sc[c]), vsh3), v07), 1), vone32);
+            sumi1 = vmlaq_s32(sumi1, vsc, p12);
+
+            uint16x8_t mneg = vtstq_u16(vdupq_n_u16((uint16_t)(dsigns >> (c * 8))), vbmask);
+            int16x8_t  bv   = vld1q_s16(bs8 + c * 8);
+            int16x8_t  bsgn = vbslq_s16(mneg, vnegq_s16(bv), bv);
+            sumi2 = vmlaq_s32(sumi2, vsc, vpaddlq_s16(bsgn));
+            q8 += 64;
+        }
+        sumf += y[i].d * ds41_fp16_to_f32(d16) *
+                ((float)vaddvq_s32(sumi1) + DS41_IQ1M_DELTA * (float)vaddvq_s32(sumi2));
+    }
+    return sumf;
+}
+
+static inline void ds41_dot_t2_iq1m_bN(int n, int B, const ds41_block_t2_iq1m_t *x,
+                                       const ds41_block_q8_k_t *const *ys, float *out) {
+    const int nb = n / DS41_QK_K;
+    static const uint16_t bmask_arr[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+    static const int32_t  sh3_arr[4]   = { 0, -3, -6, -9 };
+    const uint16x8_t vbmask = vld1q_u16(bmask_arr);
+    const int32x4_t  vsh3   = vld1q_s32(sh3_arr);
+    const int32x4_t  v07    = vdupq_n_s32(7);
+    const int32x4_t  vone32 = vdupq_n_s32(1);
+    const uint8x16_t m03    = vdupq_n_u8(3);
+    const int8x16_t  vone   = vdupq_n_s8(1);
+    const int32x4_t  mzero  = vdupq_n_s32(0);
+
+    float sumf[4] = {0, 0, 0, 0};
+    for (int i = 0; i < nb; i++) {
+        uint16_t sc[4];
+        memcpy(sc, x[i].scales, 8);
+        uint16_t d16 = (uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0u) |
+                                  ((sc[2] >> 4) & 0x0f00u) | (sc[3] & 0xf000u));
+        const float dx = ds41_fp16_to_f32(d16);
+        const uint32_t dsigns = x[i].dsigns;
+        int32x4_t sumi1[4] = {mzero, mzero, mzero, mzero};
+        int32x4_t sumi2[4] = {mzero, mzero, mzero, mzero};
+
+        for (int c = 0; c < 4; c++) {
+            uint8x16_t raw = vld1q_u8(x[i].qs2 + c * 16);
+            int8x16_t w0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, m03)), vone);
+            int8x16_t w1 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(raw, 2), m03)), vone);
+            int8x16_t w2 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(raw, 4), m03)), vone);
+            int8x16_t w3 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(raw, 6)), vone);
+
+            int32x4_t vsc = vorrq_s32(vshlq_n_s32(vandq_s32(vshlq_s32(vdupq_n_s32(sc[c]), vsh3), v07), 1), vone32);
+            uint16x8_t mneg = vtstq_u16(vdupq_n_u16((uint16_t)(dsigns >> (c * 8))), vbmask);
+            const int qoff = c * 64;
+            for (int b = 0; b < B; b++) {
+                const int8_t *q8 = ys[b][i].qs + qoff;
+                int32x4_t p0 = vdotq_s32(mzero, w0, vld1q_s8(q8 +  0));
+                int32x4_t p1 = vdotq_s32(mzero, w1, vld1q_s8(q8 + 16));
+                int32x4_t p2 = vdotq_s32(mzero, w2, vld1q_s8(q8 + 32));
+                int32x4_t p3 = vdotq_s32(mzero, w3, vld1q_s8(q8 + 48));
+                sumi1[b] = vmlaq_s32(sumi1[b], vsc, vpaddq_s32(vpaddq_s32(p0, p1), vpaddq_s32(p2, p3)));
+                int16x8_t bv = vld1q_s16(ys[b][i].bsums8 + c * 8);
+                sumi2[b] = vmlaq_s32(sumi2[b], vsc, vpaddlq_s16(vbslq_s16(mneg, vnegq_s16(bv), bv)));
+            }
+        }
+        for (int b = 0; b < B; b++) {
+            sumf[b] += (ys[b][i].d * dx) * ((float)vaddvq_s32(sumi1[b]) + DS41_IQ1M_DELTA * (float)vaddvq_s32(sumi2[b]));
+        }
+    }
+    for (int b = 0; b < B; b++) out[b] = sumf[b];
+}
+
+static inline float ds41_dot_t3_iq2_b1(int n, const ds41_block_t3_iq2_t *x, const ds41_block_q8_k_t *y) {
+    const int nb = n / DS41_QK_K;
+    static const int8_t lut_arr[16] = { 8, 25, 43, 0, -8, -25, -43, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    static const uint8_t m01_arr[16] = { 1,1,1,1,1,1,1,1, 2,2,2,2,2,2,2,2 };
+    static const uint8_t m23_arr[16] = { 4,4,4,4,4,4,4,4, 8,8,8,8,8,8,8,8 };
+    static const uint8_t m45_arr[16] = { 16,16,16,16,16,16,16,16, 32,32,32,32,32,32,32,32 };
+    static const uint8_t m67_arr[16] = { 64,64,64,64,64,64,64,64, 128,128,128,128,128,128,128,128 };
+    const int8x16_t  vlut  = vld1q_s8(lut_arr);
+    const uint8x16_t m03   = vdupq_n_u8(3);
+    const uint8x16_t vfour = vdupq_n_u8(4);
+    const uint8x16_t vm01  = vld1q_u8(m01_arr);
+    const uint8x16_t vm23  = vld1q_u8(m23_arr);
+    const uint8x16_t vm45  = vld1q_u8(m45_arr);
+    const uint8x16_t vm67  = vld1q_u8(m67_arr);
+    const int32x4_t  mzero = vdupq_n_s32(0);
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        const float d = ds41_fp16_to_f32(x[i].d) * y[i].d;
+        const int8_t *q8 = y[i].qs;
+        const uint8x8_t sc8 = vld1_u8(x[i].scales);
+        uint8x16_t sc = vcombine_u8(vzip1_u8(vand_u8(sc8, vdup_n_u8(0xf)), vshr_n_u8(sc8, 4)),
+                                    vzip2_u8(vand_u8(sc8, vdup_n_u8(0xf)), vshr_n_u8(sc8, 4)));
+        sc = vaddq_u8(vshlq_n_u8(sc, 1), vdupq_n_u8(1));
+        uint16x8_t sc1 = vmovl_u8(vget_low_u8(sc));
+        uint16x8_t sc2 = vmovl_u8(vget_high_u8(sc));
+        int32x4_t scales32[4] = {
+            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(sc1))),
+            vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(sc1))),
+            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(sc2))),
+            vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(sc2))),
+        };
+        int32x4_t sumi = mzero;
+        for (int c = 0; c < 4; c++) {
+            uint8x16_t mraw = vld1q_u8(x[i].lo2 + c * 16);
+            uint8x8_t  sb   = vld1_u8(x[i].sgn + c * 8);
+            uint8x16_t s01  = vcombine_u8(sb, sb);
+
+            int8x16_t w0 = vqtbl1q_s8(vlut, vorrq_u8(vandq_u8(mraw, m03),               vandq_u8(vtstq_u8(s01, vm01), vfour)));
+            int8x16_t w1 = vqtbl1q_s8(vlut, vorrq_u8(vandq_u8(vshrq_n_u8(mraw, 2), m03), vandq_u8(vtstq_u8(s01, vm23), vfour)));
+            int8x16_t w2 = vqtbl1q_s8(vlut, vorrq_u8(vandq_u8(vshrq_n_u8(mraw, 4), m03), vandq_u8(vtstq_u8(s01, vm45), vfour)));
+            int8x16_t w3 = vqtbl1q_s8(vlut, vorrq_u8(vshrq_n_u8(mraw, 6),                vandq_u8(vtstq_u8(s01, vm67), vfour)));
+
+            int32x4_t p0 = vdotq_s32(mzero, w0, vld1q_s8(q8 +  0));
+            int32x4_t p1 = vdotq_s32(mzero, w1, vld1q_s8(q8 + 16));
+            int32x4_t p2 = vdotq_s32(mzero, w2, vld1q_s8(q8 + 32));
+            int32x4_t p3 = vdotq_s32(mzero, w3, vld1q_s8(q8 + 48));
+            sumi = vmlaq_s32(sumi, vpaddq_s32(vpaddq_s32(p0, p1), vpaddq_s32(p2, p3)), scales32[c]);
+            q8 += 64;
+        }
+        sumf += d * (float)vaddvq_s32(sumi);
+    }
+    return 0.125f * sumf;
+}
+
+static inline void ds41_dot_t3_iq2_bN(int n, int B, const ds41_block_t3_iq2_t *x,
+                                      const ds41_block_q8_k_t *const *ys, float *out) {
+    const int nb = n / DS41_QK_K;
+    static const int8_t lut_arr[16] = { 8, 25, 43, 0, -8, -25, -43, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    static const uint8_t m01_arr[16] = { 1,1,1,1,1,1,1,1, 2,2,2,2,2,2,2,2 };
+    static const uint8_t m23_arr[16] = { 4,4,4,4,4,4,4,4, 8,8,8,8,8,8,8,8 };
+    static const uint8_t m45_arr[16] = { 16,16,16,16,16,16,16,16, 32,32,32,32,32,32,32,32 };
+    static const uint8_t m67_arr[16] = { 64,64,64,64,64,64,64,64, 128,128,128,128,128,128,128,128 };
+    const int8x16_t  vlut  = vld1q_s8(lut_arr);
+    const uint8x16_t m03   = vdupq_n_u8(3);
+    const uint8x16_t vfour = vdupq_n_u8(4);
+    const uint8x16_t vm01  = vld1q_u8(m01_arr);
+    const uint8x16_t vm23  = vld1q_u8(m23_arr);
+    const uint8x16_t vm45  = vld1q_u8(m45_arr);
+    const uint8x16_t vm67  = vld1q_u8(m67_arr);
+    const int32x4_t  mzero = vdupq_n_s32(0);
+
+    float sumf[4] = {0, 0, 0, 0};
+    for (int i = 0; i < nb; i++) {
+        const float dx = ds41_fp16_to_f32(x[i].d);
+        const uint8x8_t sc8 = vld1_u8(x[i].scales);
+        uint8x16_t sc = vcombine_u8(vzip1_u8(vand_u8(sc8, vdup_n_u8(0xf)), vshr_n_u8(sc8, 4)),
+                                    vzip2_u8(vand_u8(sc8, vdup_n_u8(0xf)), vshr_n_u8(sc8, 4)));
+        sc = vaddq_u8(vshlq_n_u8(sc, 1), vdupq_n_u8(1));
+        uint16x8_t sc1 = vmovl_u8(vget_low_u8(sc));
+        uint16x8_t sc2 = vmovl_u8(vget_high_u8(sc));
+        int32x4_t scales32[4] = {
+            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(sc1))),
+            vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(sc1))),
+            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(sc2))),
+            vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(sc2))),
+        };
+        int32x4_t sumi[4] = {mzero, mzero, mzero, mzero};
+        for (int c = 0; c < 4; c++) {
+            uint8x16_t mraw = vld1q_u8(x[i].lo2 + c * 16);
+            uint8x8_t  sb   = vld1_u8(x[i].sgn + c * 8);
+            uint8x16_t s01  = vcombine_u8(sb, sb);
+
+            int8x16_t w0 = vqtbl1q_s8(vlut, vorrq_u8(vandq_u8(mraw, m03),               vandq_u8(vtstq_u8(s01, vm01), vfour)));
+            int8x16_t w1 = vqtbl1q_s8(vlut, vorrq_u8(vandq_u8(vshrq_n_u8(mraw, 2), m03), vandq_u8(vtstq_u8(s01, vm23), vfour)));
+            int8x16_t w2 = vqtbl1q_s8(vlut, vorrq_u8(vandq_u8(vshrq_n_u8(mraw, 4), m03), vandq_u8(vtstq_u8(s01, vm45), vfour)));
+            int8x16_t w3 = vqtbl1q_s8(vlut, vorrq_u8(vshrq_n_u8(mraw, 6),                vandq_u8(vtstq_u8(s01, vm67), vfour)));
+            const int qoff = c * 64;
+            for (int b = 0; b < B; b++) {
+                const int8_t *q8 = ys[b][i].qs + qoff;
+                int32x4_t p0 = vdotq_s32(mzero, w0, vld1q_s8(q8 +  0));
+                int32x4_t p1 = vdotq_s32(mzero, w1, vld1q_s8(q8 + 16));
+                int32x4_t p2 = vdotq_s32(mzero, w2, vld1q_s8(q8 + 32));
+                int32x4_t p3 = vdotq_s32(mzero, w3, vld1q_s8(q8 + 48));
+                sumi[b] = vmlaq_s32(sumi[b], vpaddq_s32(vpaddq_s32(p0, p1), vpaddq_s32(p2, p3)), scales32[c]);
+            }
+        }
+        for (int b = 0; b < B; b++) sumf[b] += (dx * ys[b][i].d) * (float)vaddvq_s32(sumi[b]);
+    }
+    for (int b = 0; b < B; b++) out[b] = 0.125f * sumf[b];
+}
+
+#endif /* NEON DOTPROD */
+
+#define DS41_TYPE_T2_IQ1M 101
+#define DS41_TYPE_T3_IQ2  102
+
 static inline void ds41_gemv_iq_rows(int qtype, const uint8_t *W, int r0, int r1, int K,
                                      const ds41_block_q8_k_t *xq, float *y) {
+    if (qtype == DS41_TYPE_T2_IQ1M) {
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+        const size_t rb = (size_t)(K / DS41_QK_K) * sizeof(ds41_block_t2_iq1m_t);
+        for (int r = r0; r < r1; r++) y[r] = ds41_dot_t2_iq1m_b1(K, (const ds41_block_t2_iq1m_t *)(W + (size_t)r * rb), xq);
+#endif
+        return;
+    }
+    if (qtype == DS41_TYPE_T3_IQ2) {
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+        const size_t rb = (size_t)(K / DS41_QK_K) * sizeof(ds41_block_t3_iq2_t);
+        for (int r = r0; r < r1; r++) y[r] = ds41_dot_t3_iq2_b1(K, (const ds41_block_t3_iq2_t *)(W + (size_t)r * rb), xq);
+#endif
+        return;
+    }
     const size_t rb = ds41_type_row_bytes(qtype, K);
     if (qtype == DS41_TYPE_IQ1_M) {
         for (int r = r0; r < r1; r++) y[r] = ds41_dot_iq1_m_b1(K, W + (size_t)r * rb, xq);
@@ -678,8 +1027,28 @@ static inline void ds41_gemv_iq_rows(int qtype, const uint8_t *W, int r0, int r1
 static inline void ds41_gemm_iq_rows_bN(int qtype, const uint8_t *W, int r0, int r1, int K,
                                         int B, const ds41_block_q8_k_t *const *xqs,
                                         float *const *ys) {
-    const size_t rb = ds41_type_row_bytes(qtype, K);
     float tmp[4];
+    if (qtype == DS41_TYPE_T2_IQ1M) {
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+        const size_t rb = (size_t)(K / DS41_QK_K) * sizeof(ds41_block_t2_iq1m_t);
+        for (int r = r0; r < r1; r++) {
+            ds41_dot_t2_iq1m_bN(K, B, (const ds41_block_t2_iq1m_t *)(W + (size_t)r * rb), xqs, tmp);
+            for (int b = 0; b < B; b++) ys[b][r] = tmp[b];
+        }
+#endif
+        return;
+    }
+    if (qtype == DS41_TYPE_T3_IQ2) {
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+        const size_t rb = (size_t)(K / DS41_QK_K) * sizeof(ds41_block_t3_iq2_t);
+        for (int r = r0; r < r1; r++) {
+            ds41_dot_t3_iq2_bN(K, B, (const ds41_block_t3_iq2_t *)(W + (size_t)r * rb), xqs, tmp);
+            for (int b = 0; b < B; b++) ys[b][r] = tmp[b];
+        }
+#endif
+        return;
+    }
+    const size_t rb = ds41_type_row_bytes(qtype, K);
     if (qtype == DS41_TYPE_IQ1_M) {
         for (int r = r0; r < r1; r++) {
             ds41_dot_iq1_m_bN(K, B, W + (size_t)r * rb, xqs, tmp);

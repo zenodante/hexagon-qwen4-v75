@@ -41,7 +41,8 @@ enum q4_npu_op {
     Q4_OP_HC_TILE32_DMA    = 26, /* Fused mHC (B=1..4) using 32-row lane-parallel VTCM DMA down/up + inject + collapse */
     Q4_OP_PRELOAD_VTCM     = 27, /* Async non-blocking DMA preload of a contiguous tile32 matrix into VTCM scratch */
     Q4_OP_Q6_TILE32_DMA    = 28, /* Exact 6-bit g64 32-row lane-parallel VTCM DMA + Top-K (lm_head & 65K shortlist) */
-    Q4_OP_STOP              = 99
+    Q4_OP_DS41_IQ_GEMV     = 29, /* Native unmodified GGUF IQ1_M/IQ2_XXS/IQ2_XS GEMV/GEMM (B=1..4) via VTCM VGATHER + VRMPY */
+    Q4_OP_STOP             = 99
 };
 
 #define Q4_GEMM_L_MAX_B    64

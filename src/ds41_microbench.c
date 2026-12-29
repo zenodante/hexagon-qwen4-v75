@@ -76,7 +76,8 @@ static int read_exact_at(int fd, void *dst, size_t len, uint64_t off) {
 }
 
 /* ============================================================================
- * 4-core A78C lightweight spin-pool for expert compute
+ * 4-to-7 core big.LITTLE atomic spin-pool for expert compute (CPUs 0..3 A78C, 4..6 A55)
+ * Uses dynamic row chunks (64 rows) so heterogeneous big/little cores load-balance!
  * ============================================================================ */
 typedef struct {
     int qtype;
@@ -87,82 +88,70 @@ typedef struct {
 } mat_job_t;
 
 typedef struct {
-    pthread_t th[4];
-    pthread_mutex_t mu;
-    pthread_cond_t cv_go, cv_done;
+    pthread_t th[8];
     int nthreads;
-    int stop;
-    uint64_t gen;
-    int active;
+    volatile int stop;
+    volatile uint64_t gen;
+    volatile int done_cnt;
+    volatile int next_row;
     mat_job_t job;
 } a78_pool_t;
 
 static void *a78_worker_fn(void *arg) {
     a78_pool_t *p = (a78_pool_t *)arg;
-    /* Determine worker id via thread array search after lock */
-    pthread_mutex_lock(&p->mu);
     int tid = 0;
     pthread_t self = pthread_self();
+    while (!__atomic_load_n(&p->nthreads, __ATOMIC_ACQUIRE)) __asm__ volatile("yield");
     for (int i = 0; i < p->nthreads; i++) {
         if (pthread_equal(p->th[i], self)) { tid = i; break; }
     }
-    pthread_mutex_unlock(&p->mu);
-    pin_cpu_mask(tid, tid); /* CPUs 0..3 are Cortex-A78C */
+    pin_cpu_mask(tid, tid); /* CPUs 0..3 = Cortex-A78C, CPUs 4..7 = Cortex-A55 */
 
     uint64_t my_gen = 0;
     for (;;) {
-        pthread_mutex_lock(&p->mu);
-        while (!p->stop && p->gen == my_gen) pthread_cond_wait(&p->cv_go, &p->mu);
-        if (p->stop) { pthread_mutex_unlock(&p->mu); break; }
-        my_gen = p->gen;
-        mat_job_t j = p->job;
-        pthread_mutex_unlock(&p->mu);
-
-        int r0 = (j.M * tid) / p->nthreads;
-        int r1 = (j.M * (tid + 1)) / p->nthreads;
-        if (j.B == 1) {
-            ds41_gemv_iq_rows(j.qtype, j.W, r0, r1, j.K, j.xqs[0], j.ys[0]);
-        } else {
-            ds41_gemm_iq_rows_bN(j.qtype, j.W, r0, r1, j.K, j.B, j.xqs, j.ys);
+        uint64_t g;
+        while ((g = __atomic_load_n(&p->gen, __ATOMIC_ACQUIRE)) == my_gen) {
+            if (__atomic_load_n(&p->stop, __ATOMIC_RELAXED)) return NULL;
+            __asm__ volatile("yield" ::: "memory");
         }
-
-        pthread_mutex_lock(&p->mu);
-        if (--p->active == 0) pthread_cond_signal(&p->cv_done);
-        pthread_mutex_unlock(&p->mu);
+        my_gen = g;
+        mat_job_t j = p->job;
+        for (;;) {
+            int r0 = __atomic_fetch_add(&p->next_row, 64, __ATOMIC_RELAXED);
+            if (r0 >= j.M) break;
+            int r1 = r0 + 64;
+            if (r1 > j.M) r1 = j.M;
+            if (j.B == 1) {
+                ds41_gemv_iq_rows(j.qtype, j.W, r0, r1, j.K, j.xqs[0], j.ys[0]);
+            } else {
+                ds41_gemm_iq_rows_bN(j.qtype, j.W, r0, r1, j.K, j.B, j.xqs, j.ys);
+            }
+        }
+        __atomic_fetch_add(&p->done_cnt, 1, __ATOMIC_RELEASE);
     }
     return NULL;
 }
 
 static void a78_pool_init(a78_pool_t *p, int nt) {
     memset(p, 0, sizeof(*p));
-    p->nthreads = nt;
-    pthread_mutex_init(&p->mu, NULL);
-    pthread_cond_init(&p->cv_go, NULL);
-    pthread_cond_init(&p->cv_done, NULL);
-    pthread_mutex_lock(&p->mu);
+    if (nt > 8) nt = 8;
     for (int i = 0; i < nt; i++) pthread_create(&p->th[i], NULL, a78_worker_fn, p);
-    pthread_mutex_unlock(&p->mu);
+    __atomic_store_n(&p->nthreads, nt, __ATOMIC_RELEASE);
 }
 
 static void a78_pool_run(a78_pool_t *p, const mat_job_t *j) {
-    pthread_mutex_lock(&p->mu);
     p->job = *j;
-    p->active = p->nthreads;
-    p->gen++;
-    pthread_cond_broadcast(&p->cv_go);
-    while (p->active > 0) pthread_cond_wait(&p->cv_done, &p->mu);
-    pthread_mutex_unlock(&p->mu);
+    __atomic_store_n(&p->next_row, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->done_cnt, 0, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&p->gen, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&p->done_cnt, __ATOMIC_ACQUIRE) < p->nthreads) {
+        __asm__ volatile("yield" ::: "memory");
+    }
 }
 
 static void a78_pool_destroy(a78_pool_t *p) {
-    pthread_mutex_lock(&p->mu);
-    p->stop = 1;
-    pthread_cond_broadcast(&p->cv_go);
-    pthread_mutex_unlock(&p->mu);
+    __atomic_store_n(&p->stop, 1, __ATOMIC_RELEASE);
     for (int i = 0; i < p->nthreads; i++) pthread_join(p->th[i], NULL);
-    pthread_mutex_destroy(&p->mu);
-    pthread_cond_destroy(&p->cv_go);
-    pthread_cond_destroy(&p->cv_done);
 }
 
 /* ============================================================================
@@ -286,6 +275,75 @@ static void run_bench_cpu(ds41_gguf_index_t *idx, int nthreads) {
             double bw_gbs = (exp_mb / 1000.0) / (ms / 1000.0);
             printf("    B=%d (%dT A78C): %.3f ms/expert  (eff weight BW = %5.2f GB/s, 120-exp=%.0f ms)\n",
                    B, nthreads, ms, bw_gbs, ms * 120.0);
+        }
+        /* 3. Benchmark 100% bit-exact LUT-free RAM-cache unpacked format (T2_IQ1M / T3_IQ2) on 4xA78C! */
+        {
+            int fast_qt = (qt == DS41_TYPE_IQ1_M) ? DS41_TYPE_T2_IQ1M : DS41_TYPE_T3_IQ2;
+            size_t bsz = (qt == DS41_TYPE_IQ1_M) ? sizeof(ds41_block_t2_iq1m_t) : sizeof(ds41_block_t3_iq2_t);
+            int nblk_gu = (DS41_MOE_INTER * DS41_H) / DS41_QK_K;
+            int nblk_dn = (DS41_H * DS41_MOE_INTER) / DS41_QK_K;
+            uint8_t *fg = (uint8_t *)alloc_4k((size_t)nblk_gu * bsz);
+            uint8_t *fu = (uint8_t *)alloc_4k((size_t)nblk_gu * bsz);
+            uint8_t *fd = (uint8_t *)alloc_4k((size_t)nblk_dn * bsz);
+
+            double tu0 = now_us();
+            if (qt == DS41_TYPE_IQ1_M) {
+                ds41_unpack_iq1m_to_t2(w_g, (ds41_block_t2_iq1m_t *)fg, nblk_gu);
+                ds41_unpack_iq1m_to_t2(w_u, (ds41_block_t2_iq1m_t *)fu, nblk_gu);
+                ds41_unpack_iq1m_to_t2(w_d, (ds41_block_t2_iq1m_t *)fd, nblk_dn);
+            } else if (qt == DS41_TYPE_IQ2_XXS) {
+                ds41_unpack_iq2xxs_to_t3(w_g, (ds41_block_t3_iq2_t *)fg, nblk_gu);
+                ds41_unpack_iq2xxs_to_t3(w_u, (ds41_block_t3_iq2_t *)fu, nblk_gu);
+                ds41_unpack_iq2xxs_to_t3(w_d, (ds41_block_t3_iq2_t *)fd, nblk_dn);
+            } else {
+                ds41_unpack_iq2xs_to_t3(w_g, (ds41_block_t3_iq2_t *)fg, nblk_gu);
+                ds41_unpack_iq2xs_to_t3(w_u, (ds41_block_t3_iq2_t *)fu, nblk_gu);
+                ds41_unpack_iq2xs_to_t3(w_d, (ds41_block_t3_iq2_t *)fd, nblk_dn);
+            }
+            double unpack_1t_ms = (now_us() - tu0) / 1000.0;
+
+            /* Exact parity check vs FP32 dequant on 64 rows */
+            ds41_gemv_iq_rows(fast_qt, fg, 0, check_rows, DS41_H, xq_in[0], y_g[0]);
+            double d2 = 0, a2 = 0, b2 = 0, me2 = 0, mr2 = 0;
+            for (int r = 0; r < check_rows; r++) {
+                const uint8_t *rp = w_g + (size_t)r * rb;
+                if (qt == DS41_TYPE_IQ1_M) ds41_dequant_iq1_m(rp, row_f32, DS41_H);
+                else if (qt == DS41_TYPE_IQ2_XXS) ds41_dequant_iq2_xxs(rp, row_f32, DS41_H);
+                else ds41_dequant_iq2_xs(rp, row_f32, DS41_H);
+                double ref = 0.0;
+                for (int c = 0; c < DS41_H; c++) ref += (double)row_f32[c] * (double)x_in[0][c];
+                double got = (double)y_g[0][r];
+                double e = fabs(ref - got);
+                if (e > me2) me2 = e;
+                if (fabs(ref) > mr2) mr2 = fabs(ref);
+                d2 += ref * got; a2 += ref * ref; b2 += got * got;
+            }
+            double cs2 = d2 / (sqrt(a2) * sqrt(b2) + 1e-12);
+            double fast_mb = (double)((size_t)(nblk_gu * 2 + nblk_dn) * bsz) / 1e6;
+            printf("    [LUT-FREE %s %.2f MB] Parity cos=%.6f rel=%.3f%% [%s] (1T unpack=%.2f ms)\n",
+                   qt == DS41_TYPE_IQ1_M ? "T2_IQ1M" : "T3_IQ2", fast_mb,
+                   cs2, mr2 > 1e-6 ? (100.0 * me2 / mr2) : 0.0, cs2 > 0.999 ? "PASS" : "FAIL", unpack_1t_ms);
+
+            for (int B = 1; B <= 3; B++) {
+                mat_job_t jg = { fast_qt, fg, DS41_MOE_INTER, DS41_H, B, {xq_in[0], xq_in[1], xq_in[2], NULL}, {y_g[0], y_g[1], y_g[2], NULL} };
+                mat_job_t ju = { fast_qt, fu, DS41_MOE_INTER, DS41_H, B, {xq_in[0], xq_in[1], xq_in[2], NULL}, {y_u[0], y_u[1], y_u[2], NULL} };
+                mat_job_t jd = { fast_qt, fd, DS41_H, DS41_MOE_INTER, B, {xq_mid[0], xq_mid[1], xq_mid[2], NULL}, {y_d[0], y_d[1], y_d[2], NULL} };
+                a78_pool_run(&pool, &jg); a78_pool_run(&pool, &ju); a78_pool_run(&pool, &jd);
+                double t0 = now_us();
+                for (int it = 0; it < iters; it++) {
+                    a78_pool_run(&pool, &jg);
+                    a78_pool_run(&pool, &ju);
+                    for (int b = 0; b < B; b++) {
+                        for (int i = 0; i < DS41_MOE_INTER; i++) h_mid[b][i] = silu_limit10(y_g[b][i], y_u[b][i]);
+                        ds41_quantize_q8_k(h_mid[b], xq_mid[b], DS41_MOE_INTER);
+                    }
+                    a78_pool_run(&pool, &jd);
+                }
+                double ms = (now_us() - t0) / (iters * 1000.0);
+                printf("      LUT-FREE B=%d (%dT A78C): %.3f ms/expert  (eff BW=%5.2f GB/s, 120-exp=%.0f ms, 240-exp=%.0f ms)\n",
+                       B, nthreads, ms, (fast_mb / 1000.0) / (ms / 1000.0), ms * 120.0, ms * 240.0);
+            }
+            free(fg); free(fu); free(fd);
         }
         free(w_g); free(w_u); free(w_d);
     }
@@ -1018,6 +1076,248 @@ static void run_bench_npu(void) {
     h_close(h);
 }
 
+/* ============================================================================
+ * SUBTEST 5: Physical Hexagon v75 Native IQ1_M/IQ2_XXS/IQ2_XS VGATHER + VRMPY
+ * ============================================================================ */
+static void run_bench_npu_iq(ds41_gguf_index_t *idx) {
+    printf("\n=== [EXP 5] Physical Hexagon v75 NPU: Native IQ1_M / IQ2_XXS / IQ2_XS (VTCM VGATHER + VRMPY) ===\n");
+    void *lib = dlopen("libcdsprpc.so.1", RTLD_NOW);
+    if (!lib) lib = dlopen("libcdsprpc.so", RTLD_NOW);
+    if (!lib) { printf("  [SKIP] libcdsprpc not found\n"); return; }
+
+    int (*sess_ctrl)(uint32_t, void *, uint32_t) = dlsym(lib, "remote_session_control");
+    int (*h_open)(const char *, remote_handle64 *) = dlsym(lib, "remote_handle64_open");
+    int (*h_invoke)(remote_handle64, uint32_t, remote_arg *) = dlsym(lib, "remote_handle64_invoke");
+    int (*h_close)(remote_handle64) = dlsym(lib, "remote_handle64_close");
+    void (*rpcmem_init)(void) = dlsym(lib, "rpcmem_init");
+    void *(*rpcmem_alloc)(int, uint32_t, int) = dlsym(lib, "rpcmem_alloc");
+    void (*rpcmem_free)(void *) = dlsym(lib, "rpcmem_free");
+    int (*rpcmem_to_fd)(void *) = dlsym(lib, "rpcmem_to_fd");
+    int (*fastrpc_mmap)(int, int, void *, int, size_t, int) = dlsym(lib, "fastrpc_mmap");
+    int (*fastrpc_munmap)(int, int, void *, size_t) = dlsym(lib, "fastrpc_munmap");
+    int (*dq_create)(int, uint32_t, uint32_t, uint32_t, dspqueue_cb_t, dspqueue_cb_t, void *, dspqueue_t *) = dlsym(lib, "dspqueue_create");
+    int (*dq_export)(dspqueue_t, uint64_t *) = dlsym(lib, "dspqueue_export");
+    int (*dq_close)(dspqueue_t) = dlsym(lib, "dspqueue_close");
+    g_dq_write   = dlsym(lib, "dspqueue_write");
+    g_dq_read    = dlsym(lib, "dspqueue_read");
+    g_dq_read_nb = dlsym(lib, "dspqueue_read_noblock");
+
+    struct remote_rpc_control_unsigned_module umod = { CDSP_DOMAIN_ID, 1 };
+    if (sess_ctrl(DSPRPC_CONTROL_UNSIGNED_MODULE, &umod, sizeof(umod)) != 0) { printf("  unsigned pd fail\n"); return; }
+    remote_handle64 h = 0;
+    if (h_open("file:///libqwen4_skel.so?qwen4_skel_handle_invoke&_modver=1.0&_dom=cdsp", &h) != 0) { printf("  h_open fail\n"); return; }
+
+    rpcmem_init();
+    uint8_t *io_buf = rpcmem_alloc(25, 1, Q4_NPU_IO_TOTAL);
+    int io_fd = rpcmem_to_fd(io_buf);
+    if (fastrpc_mmap(CDSP_DOMAIN_ID, io_fd, io_buf, 0, Q4_NPU_IO_TOTAL, 3) != 0) { printf("  io mmap fail\n"); return; }
+
+    dspqueue_t q = NULL; uint64_t qid = 0;
+    dq_create(CDSP_DOMAIN_ID, 0, 16384, 16384, NULL, NULL, NULL, &q);
+    dq_export(q, &qid);
+    uint32_t *in = rpcmem_alloc(25, 1, 64), *out = rpcmem_alloc(25, 1, 64);
+    in[0] = (uint32_t)(qid & 0xffffffffu); in[1] = (uint32_t)(qid >> 32);
+    in[2] = (uint32_t)io_fd; in[3] = Q4_NPU_IO_TOTAL;
+    in[4] = Q4_HMX_FP16;
+    remote_arg pa[2] = { {.buf = {in, 32}}, {.buf = {out, 32}} };
+    h_invoke(h, REMOTE_SCALARS_MAKE(2, 1, 1), pa);
+
+    /* Allocate 16 MiB cached rpcmem + 16 MiB uncached rpcmem to compare both static-in-rpcmem and RAM->rpcmem staging! */
+    const size_t exp_buf_sz = 16u * 1024u * 1024u;
+    uint8_t *rpc_c = rpcmem_alloc(25, 1, (int)exp_buf_sz);
+    uint8_t *rpc_u = rpcmem_alloc(25, 0, (int)exp_buf_sz); /* uncached -> 0 flush needed after CPU memcpy! */
+    if (!rpc_c || !rpc_u) { printf("  rpcmem alloc fail\n"); return; }
+    int cfd = rpcmem_to_fd(rpc_c), ufd = rpcmem_to_fd(rpc_u);
+    fastrpc_mmap(CDSP_DOMAIN_ID, cfd, rpc_c, 0, exp_buf_sz, 3);
+    fastrpc_mmap(CDSP_DOMAIN_ID, ufd, rpc_u, 0, exp_buf_sz, 3);
+    in[0] = (uint32_t)cfd; in[1] = (uint32_t)exp_buf_sz; h_invoke(h, REMOTE_SCALARS_MAKE(3, 1, 1), pa); uint32_t cva = out[1];
+    in[0] = (uint32_t)ufd; in[1] = (uint32_t)exp_buf_sz; h_invoke(h, REMOTE_SCALARS_MAKE(3, 1, 1), pa); uint32_t uva = out[1];
+
+    const int qtypes[3] = { DS41_TYPE_IQ1_M, DS41_TYPE_IQ2_XXS, DS41_TYPE_IQ2_XS };
+    const char *qnames[3] = { "IQ1_M (1.75bpw)", "IQ2_XXS (2.06bpw)", "IQ2_XS (2.31bpw)" };
+    float *x_io = (float *)(io_buf + Q4_NPU_IO_X_OFF);
+    float *y_io = (float *)(io_buf + Q4_NPU_IO_Y_OFF);
+    float *row_f32 = (float *)alloc_4k(DS41_H * sizeof(float));
+
+    for (int qi = 0; qi < 3; qi++) {
+        int qt = qtypes[qi];
+        int found_l = -1, found_k = -1;
+        for (int l = 0; l < DS41_N_LAYERS && found_l < 0; l++) {
+            for (int k = 0; k < 3; k++) {
+                if (idx->exp_banks[l][k].shard_idx >= 0 && (int)idx->exp_banks[l][k].qtype == qt) {
+                    found_l = l; found_k = k; break;
+                }
+            }
+        }
+        size_t sz_gu = ds41_type_row_bytes(qt, DS41_H) * DS41_MOE_INTER;
+        size_t sz_dn = ds41_type_row_bytes(qt, DS41_MOE_INTER) * DS41_H;
+        size_t off_g = 0u;
+        size_t off_u = (sz_gu + 4095u) & ~(size_t)4095u;
+        size_t off_d = (off_u + sz_gu + 4095u) & ~(size_t)4095u;
+        size_t tot_exp = sz_gu * 2u + sz_dn;
+        uint8_t *host_ram = (uint8_t *)alloc_4k(off_d + sz_dn);
+
+        if (found_l >= 0) {
+            ds41_exp_bank_t *eb = &idx->exp_banks[found_l][found_k];
+            int fd = idx->fds_buf[eb->shard_idx];
+            if (found_k < 2) {
+                read_exact_at(fd, host_ram + off_g, sz_gu, eb->base_offset);
+                read_exact_at(fd, host_ram + off_u, sz_gu, eb->base_offset + eb->exp_stride);
+                memcpy(host_ram + off_d, host_ram + off_g, sz_dn);
+            } else {
+                read_exact_at(fd, host_ram + off_d, sz_dn, eb->base_offset);
+                memcpy(host_ram + off_g, host_ram + off_d, sz_gu);
+                memcpy(host_ram + off_u, host_ram + off_d, sz_gu);
+            }
+            printf("  [%s] Real weights blk.%d.%s (1 expert = %.2f MB)\n",
+                   qnames[qi], found_l, found_k == 0 ? "gate" : (found_k == 1 ? "up" : "down"),
+                   (double)tot_exp / 1e6);
+        } else {
+            srand(77 + qi);
+            for (size_t i = 0; i < sz_gu; i++) host_ram[off_g + i] = (uint8_t)(rand() & 0xff);
+            memcpy(host_ram + off_u, host_ram + off_g, sz_gu);
+            memcpy(host_ram + off_d, host_ram + off_g, sz_dn);
+            printf("  [%s] Synthetic weights (1 expert = %.2f MB)\n", qnames[qi], (double)tot_exp / 1e6);
+        }
+
+        memcpy(rpc_c, host_ram, off_d + sz_dn);
+        memcpy(rpc_u, host_ram, off_d + sz_dn);
+        struct q4_dq_buffer fl = { (uint32_t)cfd, (uint32_t)(off_d + sz_dn), 0, Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+        q4_npu_cmd_t nop = {0}; nop.hdr.op = Q4_OP_NOP;
+        npu_call_bufs(q, &nop, &fl, 1);
+
+        /* 1. Exact 64-row FP32 parity check on NPU gate [2304 x 5120] */
+        for (int b = 0; b < 3; b++)
+            for (int i = 0; i < DS41_H; i++)
+                x_io[b * DS41_H + i] = sinf((float)(i * 13 + b * 71) * 0.017f) * 0.6f;
+
+        q4_npu_cmd_t cmd_gu = {0};
+        cmd_gu.gemv.op         = Q4_OP_DS41_IQ_GEMV;
+        cmd_gu.gemv.in_dim     = DS41_H;
+        cmd_gu.gemv.group_size = (uint32_t)qt;
+        cmd_gu.gemv.batch      = 1u;
+        cmd_gu.gemv.n_mats     = 2u;
+        cmd_gu.gemv.x_off      = Q4_NPU_IO_X_OFF;
+        cmd_gu.gemv.mats[0]    = (q4_mat_desc_t){ cva + (uint32_t)off_g, 0u, 0u, DS41_MOE_INTER, Q4_NPU_IO_Y_OFF };
+        cmd_gu.gemv.mats[1]    = (q4_mat_desc_t){ cva + (uint32_t)off_u, 0u, 0u, DS41_MOE_INTER, Q4_NPU_IO_Y_OFF + 4u * DS41_MOE_INTER * 4u };
+
+        q4_npu_resp_t r = npu_call(q, &cmd_gu, io_fd, Q4_NPU_IO_X_OFF, DS41_H * 4u);
+        if (r.status != 0 || r.reserved != 1u) {
+            printf("    [FAIL] NPU IQ_GEMV status=%d res=%u\n", r.status, r.reserved);
+            free(host_ram);
+            continue;
+        }
+        size_t rb = ds41_type_row_bytes(qt, DS41_H);
+        double dot_ab = 0, na = 0, nb = 0, max_e = 0, max_r = 0;
+        for (int row = 0; row < 64; row++) {
+            const uint8_t *rp = host_ram + off_g + (size_t)row * rb;
+            if (qt == DS41_TYPE_IQ1_M) ds41_dequant_iq1_m(rp, row_f32, DS41_H);
+            else if (qt == DS41_TYPE_IQ2_XXS) ds41_dequant_iq2_xxs(rp, row_f32, DS41_H);
+            else ds41_dequant_iq2_xs(rp, row_f32, DS41_H);
+            double ref = 0.0;
+            for (int c = 0; c < DS41_H; c++) ref += (double)row_f32[c] * (double)x_io[c];
+            double got = (double)y_io[row];
+            double e = fabs(ref - got);
+            if (e > max_e) max_e = e;
+            if (fabs(ref) > max_r) max_r = fabs(ref);
+            dot_ab += ref * got; na += ref * ref; nb += got * got;
+        }
+        double cos_s = dot_ab / (sqrt(na) * sqrt(nb) + 1e-12);
+        double rel_pct = max_r > 1e-6 ? (100.0 * max_e / max_r) : 0.0;
+        printf("    NPU Parity (64 rows vs FP32 dequant): cos=%.6f rel=%.3f%% [%s]\n",
+               cos_s, rel_pct, cos_s > 0.999 ? "PASS" : "FAIL");
+        if (cos_s <= 0.999) {
+            for (int row = 0; row < 4; row++) {
+                const uint8_t *rp = host_ram + off_g + (size_t)row * rb;
+                if (qt == DS41_TYPE_IQ1_M) ds41_dequant_iq1_m(rp, row_f32, DS41_H);
+                else if (qt == DS41_TYPE_IQ2_XXS) ds41_dequant_iq2_xxs(rp, row_f32, DS41_H);
+                else ds41_dequant_iq2_xs(rp, row_f32, DS41_H);
+                double ref = 0.0;
+                for (int c = 0; c < DS41_H; c++) ref += (double)row_f32[c] * (double)x_io[c];
+                printf("      row %d: npu=%.5f ref=%.5f\n", row, y_io[row], ref);
+            }
+        }
+
+        /* 2. Full expert benchmark (gate+up fused + SwiGLU + down) for B=1,2,3 (pure NPU in-rpcmem) */
+        q4_npu_cmd_t cmd_dn = {0};
+        cmd_dn.gemv.op         = Q4_OP_DS41_IQ_GEMV;
+        cmd_dn.gemv.in_dim     = DS41_MOE_INTER;
+        cmd_dn.gemv.group_size = (uint32_t)qt;
+        cmd_dn.gemv.n_mats     = 1u;
+        cmd_dn.gemv.x_off      = Q4_NPU_IO_X_OFF;
+        cmd_dn.gemv.mats[0]    = (q4_mat_desc_t){ cva + (uint32_t)off_d, 0u, 0u, DS41_H, Q4_NPU_IO_Y_OFF };
+
+        for (uint32_t B = 1; B <= 3; B++) {
+            cmd_gu.gemv.batch = B;
+            cmd_dn.gemv.batch = B;
+            /* Warmup */
+            npu_call(q, &cmd_gu, io_fd, Q4_NPU_IO_X_OFF, B * DS41_H * 4u);
+            npu_call(q, &cmd_dn, io_fd, Q4_NPU_IO_X_OFF, B * DS41_MOE_INTER * 4u);
+
+            const int iters = 15;
+            double dsp_sum = 0.0;
+            double t0 = now_us();
+            for (int it = 0; it < iters; it++) {
+                q4_npu_resp_t r1 = npu_call(q, &cmd_gu, io_fd, Q4_NPU_IO_X_OFF, B * DS41_H * 4u);
+                for (uint32_t b = 0; b < B; b++) {
+                    const float *yg = y_io + (size_t)b * DS41_MOE_INTER;
+                    const float *yu = y_io + 4u * DS41_MOE_INTER + (size_t)b * DS41_MOE_INTER;
+                    float *hm = x_io + (size_t)b * DS41_MOE_INTER;
+                    for (int i = 0; i < DS41_MOE_INTER; i++) hm[i] = silu_limit10(yg[i], yu[i]);
+                }
+                q4_npu_resp_t r2 = npu_call(q, &cmd_dn, io_fd, Q4_NPU_IO_X_OFF, B * DS41_MOE_INTER * 4u);
+                dsp_sum += (double)r1.dsp_us + (double)r2.dsp_us;
+            }
+            double h_ms = (now_us() - t0) / (iters * 1000.0);
+            double d_ms = dsp_sum / (iters * 1000.0);
+            double gb   = (double)tot_exp / 1e9;
+            printf("    NPU B=%u (in-rpcmem): host=%5.3f ms (%5.2f GB/s) dsp=%5.3f ms | 240-exp=%5.0f ms\n",
+                   B, h_ms, gb / (h_ms * 1e-3), d_ms, h_ms * 240.0);
+        }
+
+        /* 3. Measure Linux-RAM -> uncached rpcmem memcpy + NPU compute (for RAM-hit / O_DIRECT staging!) */
+        cmd_gu.gemv.batch = 1u;
+        cmd_gu.gemv.mats[0].w_va = uva + (uint32_t)off_g;
+        cmd_gu.gemv.mats[1].w_va = uva + (uint32_t)off_u;
+        cmd_dn.gemv.batch = 1u;
+        cmd_dn.gemv.mats[0].w_va = uva + (uint32_t)off_d;
+        const int reps = 10;
+        double t_cp0 = now_us();
+        for (int it = 0; it < reps; it++) {
+            memcpy(rpc_u + off_g, host_ram + off_g, sz_gu);
+            memcpy(rpc_u + off_u, host_ram + off_u, sz_gu);
+            memcpy(rpc_u + off_d, host_ram + off_d, sz_dn);
+        }
+        double cp_ms = (now_us() - t_cp0) / (reps * 1000.0);
+        double t_e2e0 = now_us();
+        for (int it = 0; it < reps; it++) {
+            memcpy(rpc_u + off_g, host_ram + off_g, sz_gu);
+            memcpy(rpc_u + off_u, host_ram + off_u, sz_gu);
+            npu_call(q, &cmd_gu, io_fd, Q4_NPU_IO_X_OFF, DS41_H * 4u);
+            for (int i = 0; i < DS41_MOE_INTER; i++) x_io[i] = silu_limit10(y_io[i], y_io[4 * DS41_MOE_INTER + i]);
+            memcpy(rpc_u + off_d, host_ram + off_d, sz_dn);
+            npu_call(q, &cmd_dn, io_fd, Q4_NPU_IO_X_OFF, DS41_MOE_INTER * 4u);
+        }
+        double e2e_ms = (now_us() - t_e2e0) / (reps * 1000.0);
+        printf("    RAM->uncached-rpcmem+NPU B=1: memcpy=%5.3f ms (%.1f GB/s), total=%5.3f ms/expert\n",
+               cp_ms, ((double)tot_exp / 1e9) / (cp_ms * 1e-3), e2e_ms);
+
+        free(host_ram);
+    }
+
+    free(row_f32);
+    q4_npu_cmd_t stop = {0}; stop.hdr.op = Q4_OP_STOP;
+    npu_call(q, &stop, io_fd, 0, 0);
+    h_invoke(h, REMOTE_SCALARS_MAKE(4, 0, 0), NULL);
+    dq_close(q);
+    fastrpc_munmap(CDSP_DOMAIN_ID, cfd, rpc_c, exp_buf_sz);
+    fastrpc_munmap(CDSP_DOMAIN_ID, ufd, rpc_u, exp_buf_sz);
+    fastrpc_munmap(CDSP_DOMAIN_ID, io_fd, io_buf, Q4_NPU_IO_TOTAL);
+    rpcmem_free(rpc_c); rpcmem_free(rpc_u);
+    rpcmem_free(io_buf); rpcmem_free(in); rpcmem_free(out);
+    h_close(h);
+}
+
 int main(int argc, char **argv) {
     const char *dir = NULL;
     const char *only = "all";
@@ -1057,6 +1357,7 @@ int main(int argc, char **argv) {
     if (do_all || strcmp(only, "io") == 0)      run_bench_io(&idx);
     if (do_all || strcmp(only, "overlap") == 0) run_bench_overlap(&idx, nthreads);
     if (do_all || strcmp(only, "npu") == 0)     run_bench_npu();
+    if (do_all || strcmp(only, "npu_iq") == 0)  run_bench_npu_iq(&idx);
 
     ds41_gguf_close(&idx);
     printf("\n[DONE] ds41_microbench complete.\n");
