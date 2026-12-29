@@ -1,0 +1,19 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] Loaded: 32/40 layers on Hexagon v75 (3.60 GiB IOVA in 16 chunks), 8L on CPU RAM (0.68 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache: 18 slots/layer x 40L = 720 slots (7.25 GiB, 1 Anchor + 17 LRU/layer)
+[INIT] Ready in 1.96 s (top_k=6, engram=ON)
+
+[PROMPT] 18 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Explain why FlashAttention reduces HBM traffic in 3 bullet points."
+[PROMPT_IDS] 0 128803 65106 3939 32958 108558 18749 45936 47 11843 295 223 21 37561 4365 16 128804 128822
+[OUTPUT] - **Fuses the attention computation into one kernel instead of materializing intermediates.** Standard attention writes the full \(QK^T\) score matrix (size \(N \times N\)) to HBM, reads it back for softmax, writes the softmax result, reads it again for the \(V\) multiply,
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (18 tok): 18931.3 ms (0.95 tok/s) | Cache hit=40.0% | SSD=22.36 GB
+  Decode  (64 tok): 1318.4 ms/tok -> 0.76 tok/s | Cache hit=53.9% (8286/15360) | SSD=0.95 GB/tok
+  Breakdown (ms/tok): dense=126.4  attn=564.2  mhc=42.6  engram=7.3  moe_hit=236.0  moe_miss+io=288.0  head=12.3

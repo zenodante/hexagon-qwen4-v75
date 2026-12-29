@@ -231,6 +231,8 @@ static int find_tensor(const ds41_gguf_index_t *idx, const char *name) {
 }
 
 static int is_q4_t32_proj(const char *name) {
+    if (strstr(name, "indexer.")) return 0;
+    if (strstr(name, "attn_compressor_")) return 0;
     if (strstr(name, ".attn_kv.weight")) return 1;
     if (strstr(name, ".attn_q_a.weight")) return 1;
     if (strstr(name, ".attn_q_b.weight")) return 1;

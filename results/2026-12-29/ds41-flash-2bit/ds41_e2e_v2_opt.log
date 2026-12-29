@@ -1,0 +1,22 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L33 -> placing L33..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 33/40 layers on Hexagon v75 (3.68 GiB IOVA in 17 chunks), 7L on CPU RAM (0.59 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache: 19 slots/layer x 40L = 760 slots (7.65 GiB, 1 Anchor + 18 LRU/layer)
+[INIT] Ready in 9.01 s (top_k=6, engram=ON)
+
+[PROMPT] 18 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Explain why FlashAttention reduces HBM traffic in 3 bullet points."
+[PROMPT_IDS] 0 128803 65106 3939 32958 108558 18749 45936 47 11843 295 223 21 37561 4365 16 128804 128822
+[OUTPUT] - **Tiling keeps attention blocks in on-chip SRAM:** FlashAttention splits Q, K, and V into tiles sized to fit in fast on-chip memory, so each tile is loaded once and reused across many attention computations instead of repeatedly streaming full matrices from HBM.
+
+- **Online softmax avoids materializing the
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (18 tok): 16296.4 ms (1.10 tok/s) | Cache hit=40.2% | SSD=22.27 GB
+  Decode  (64 tok, 63 steps): 704.9 ms/tok -> 1.42 tok/s | Cache hit=55.8% (8434/15120) | SSD=0.91 GB/tok
+  Breakdown (ms/tok): dense=85.9  attn=17.9  mhc=10.2  engram=4.4  router=7.0  moe_hit=213.2  moe_miss+io=351.5  head=12.5

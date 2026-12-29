@@ -1,0 +1,44 @@
+=== [TEST 1] V3 Exact k=6, Engram ON, 8T A55 IO, n=128 ===
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L33 -> placing L33..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 33/40 layers on Hexagon v75 (3.68 GiB IOVA in 17 chunks), 7L on CPU RAM (0.59 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 25 slots/layer x 40L = 1000 slots (8.05 GiB, 1 Anchor + 24 LRU/layer)
+[INIT] Ready in 8.75 s (top_k=6, engram=ON)
+
+[PROMPT] 18 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Explain why FlashAttention reduces HBM traffic in 3 bullet points."
+[PROMPT_IDS] 0 128803 65106 3939 32958 108558 18749 45936 47 11843 295 223 21 37561 4365 16 128804 128822
+[OUTPUT] - **Tiling keeps intermediates on-chip:** FlashAttention splits Q, K, and V into blocks that fit in SRAM/registers, computes attention block-by-block, and never materializes the full \(N \times N\) attention matrix in HBM. This eliminates the large write-then-read traffic of the score matrix (and its softmax normalization) that standard attention incurs.
+
+- **Online softmax avoids multiple passes:** By maintaining running max and running sum statistics per row as blocks are processed, softmax is fused into the same pass as the QK^T and PV products. Standard attention needs separate kernels/passes
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (18 tok): 16135.2 ms (1.12 tok/s) | Cache hit=42.5% | SSD=21.37 GB
+  Decode  (128 tok, 127 steps): 735.9 ms/tok -> 1.36 tok/s | Cache hit=59.0% (17992/30480) | SSD=0.84 GB/tok
+  Breakdown (ms/tok): dense=91.5  attn=29.5  mhc=10.2  engram=4.8  router=6.9  moe_hit=224.5  miss_comp=154.9  io_wait=197.6  head=13.6
+=== [TEST 2] V3 Exact k=6, Engram ON, 4T A55 IO, n=64 ===
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L33 -> placing L33..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 33/40 layers on Hexagon v75 (3.68 GiB IOVA in 17 chunks), 7L on CPU RAM (0.59 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 25 slots/layer x 40L = 1000 slots (8.05 GiB, 1 Anchor + 24 LRU/layer)
+[INIT] Ready in 10.39 s (top_k=6, engram=ON)
+
+[PROMPT] 18 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Explain why FlashAttention reduces HBM traffic in 3 bullet points."
+[PROMPT_IDS] 0 128803 65106 3939 32958 108558 18749 45936 47 11843 295 223 21 37561 4365 16 128804 128822
+[OUTPUT] - **Fuses attention into one kernel instead of materializing intermediates.** Standard attention writes the full \(QK^T\) score matrix (size \(N^2\)) to HBM, reads it back for softmax, writes the softmax result, reads it again for the \(V\) multiply, and writes the
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (18 tok): 17147.8 ms (1.05 tok/s) | Cache hit=42.2% | SSD=21.51 GB
+  Decode  (64 tok, 63 steps): 687.2 ms/tok -> 1.46 tok/s | Cache hit=60.9% (9207/15120) | SSD=0.81 GB/tok
+  Breakdown (ms/tok): dense=85.4  attn=17.9  mhc=10.2  engram=4.5  router=7.1  moe_hit=232.0  miss_comp=147.6  io_wait=167.9  head=12.4

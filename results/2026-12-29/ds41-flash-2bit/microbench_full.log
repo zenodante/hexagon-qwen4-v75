@@ -1,0 +1,109 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 2-bit Microbenchmark Suite
+===========================================================================
+GGUF Index (/home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS): 5 shards, 1042 tensors, 40/40 routed-expert layers, Engram=OPEN (97.4 ms)
+
+=== [EXP 1] 4xA78C ARMv8.2 DOTPROD: IQ1_M / IQ2_XXS / IQ2_XS Verification & Speed ===
+  [IQ1_M (1.75bpw)] Real weights from blk.0.gate (1 expert = 7.74 MB)
+    Parity (64 rows vs FP32 dequant): cos=0.999995 rel=0.408% [PASS]
+    B=1 (4T A78C): 1.920 ms/expert  (eff weight BW =  4.03 GB/s, 120-exp=230 ms)
+    B=2 (4T A78C): 3.393 ms/expert  (eff weight BW =  2.28 GB/s, 120-exp=407 ms)
+    B=3 (4T A78C): 3.687 ms/expert  (eff weight BW =  2.10 GB/s, 120-exp=442 ms)
+    [LUT-FREE T2_IQ1M 10.51 MB] Parity cos=0.999995 rel=0.408% [PASS] (1T unpack=132.61 ms)
+      LUT-FREE B=1 (4T A78C): 1.417 ms/expert  (eff BW= 7.41 GB/s, 120-exp=170 ms, 240-exp=340 ms)
+      LUT-FREE B=2 (4T A78C): 2.322 ms/expert  (eff BW= 4.53 GB/s, 120-exp=279 ms, 240-exp=557 ms)
+      LUT-FREE B=3 (4T A78C): 3.324 ms/expert  (eff BW= 3.16 GB/s, 120-exp=399 ms, 240-exp=798 ms)
+  [IQ2_XXS (2.06bpw)] Real weights from blk.6.down (1 expert = 9.12 MB)
+    Parity (64 rows vs FP32 dequant): cos=0.999995 rel=0.301% [PASS]
+    B=1 (4T A78C): 1.466 ms/expert  (eff weight BW =  6.22 GB/s, 120-exp=176 ms)
+    B=2 (4T A78C): 2.253 ms/expert  (eff weight BW =  4.05 GB/s, 120-exp=270 ms)
+    B=3 (4T A78C): 2.919 ms/expert  (eff weight BW =  3.13 GB/s, 120-exp=350 ms)
+    [LUT-FREE T3_IQ2 14.65 MB] Parity cos=0.999995 rel=0.301% [PASS] (1T unpack=53.98 ms)
+      LUT-FREE B=1 (4T A78C): 1.650 ms/expert  (eff BW= 8.88 GB/s, 120-exp=198 ms, 240-exp=396 ms)
+      LUT-FREE B=2 (4T A78C): 2.328 ms/expert  (eff BW= 6.29 GB/s, 120-exp=279 ms, 240-exp=559 ms)
+      LUT-FREE B=3 (4T A78C): 2.975 ms/expert  (eff BW= 4.93 GB/s, 120-exp=357 ms, 240-exp=714 ms)
+  [IQ2_XS (2.31bpw)] Real weights from blk.8.down (1 expert = 10.23 MB)
+    Parity (64 rows vs FP32 dequant): cos=0.999996 rel=0.339% [PASS]
+    B=1 (4T A78C): 1.449 ms/expert  (eff weight BW =  7.06 GB/s, 120-exp=174 ms)
+    B=2 (4T A78C): 2.261 ms/expert  (eff weight BW =  4.52 GB/s, 120-exp=271 ms)
+    B=3 (4T A78C): 2.955 ms/expert  (eff weight BW =  3.46 GB/s, 120-exp=355 ms)
+    [LUT-FREE T3_IQ2 14.65 MB] Parity cos=0.999996 rel=0.339% [PASS] (1T unpack=65.43 ms)
+      LUT-FREE B=1 (4T A78C): 1.654 ms/expert  (eff BW= 8.86 GB/s, 120-exp=198 ms, 240-exp=397 ms)
+      LUT-FREE B=2 (4T A78C): 2.334 ms/expert  (eff BW= 6.28 GB/s, 120-exp=280 ms, 240-exp=560 ms)
+      LUT-FREE B=3 (4T A78C): 2.948 ms/expert  (eff BW= 4.97 GB/s, 120-exp=354 ms, 240-exp=707 ms)
+
+=== [EXP 2] NVMe O_DIRECT: Real 8.62 MB 3-Slice Experts (pread vs raw io_uring) ===
+  Workload: 120 experts (360 slices, 1.036 GB aligned O_DIRECT, max slice 3.26 MiB)
+  [pread  O_DIRECT random 1T A55] 1155.5 ms -> 0.896 GB/s
+  [pread  O_DIRECT random 2T A55]  590.9 ms -> 1.753 GB/s
+  [pread  O_DIRECT random 4T A55]  373.5 ms -> 2.773 GB/s
+  [io_uring O_DIRECT random QD= 1] 1029.1 ms -> 1.006 GB/s (err=0)
+  [io_uring O_DIRECT random QD= 2]  487.2 ms -> 2.126 GB/s (err=0)
+  [io_uring O_DIRECT random QD= 4]  442.1 ms -> 2.343 GB/s (err=0)
+  [io_uring O_DIRECT random QD= 8]  458.1 ms -> 2.261 GB/s (err=0)
+  [io_uring O_DIRECT random QD=12]  453.3 ms -> 2.285 GB/s (err=0)
+  [io_uring O_DIRECT random QD=16]  454.4 ms -> 2.279 GB/s (err=0)
+  [io_uring O_DIRECT seq    QD= 4]  437.9 ms -> 2.365 GB/s (err=0)
+  [io_uring O_DIRECT seq    QD= 8]  430.5 ms -> 2.406 GB/s (err=0)
+  [io_uring O_DIRECT seq    QD=16]  432.0 ms -> 2.398 GB/s (err=0)
+  [Engram IQ4_NL 48x4KiB io_uring QD=16] avg 5.46 ms/token (across 50 reps, 110.6 GB table)
+
+=== [EXP 3] Real Concurrent NVMe io_uring (A55) + 4xA78C Piece-wise MoE (40L Equivalent) ===
+  [k=6, hit=33% (cold/topic-switch)] 40L MoE =  915.3 ms/tok (SSD 1.38 GB/tok, eff 1.51 GB/s)
+  [k=6, hit=50% (warm steady)      ] 40L MoE =  709.7 ms/tok (SSD 1.03 GB/tok, eff 1.46 GB/s)
+  [k=6, hit=67% (high-hit / Coder) ] 40L MoE =  469.8 ms/tok (SSD 0.69 GB/tok, eff 1.47 GB/s)
+  [k=5, hit=60% (LUMI drop-1)      ] 40L MoE =  457.4 ms/tok (SSD 0.69 GB/tok, eff 1.51 GB/s)
+  [k=4, hit=50% (Eq.4 fast)        ] 40L MoE =  490.8 ms/tok (SSD 0.69 GB/tok, eff 1.41 GB/s)
+
+=== [EXP 4] Physical Hexagon v75 NPU: DS4.1 Dense Q4_TILE32_DMA & Q6_TILE32_DMA lm_head (K=5120) ===
+  [NPU INIT] threads=4 vtcm=8.0MB pwr=0x0 dq=0x0
+  [Q6_TILE32_DMA K=5120 3-chunk Parity] PASS (top0=114719:50400.0 vs 114719:50400.0, max_rel=0.0000%)
+  --- DS4.1 Full Layer Q4_TILE32_DMA (B=1) ---
+    attn_kv  (512x5120)    :  1.47 MB | host= 0.05 ms dsp= 0.04 ms (29.10 GB/s)
+    attn_q_a (1280x5120)   :  3.69 MB | host= 0.09 ms dsp= 0.08 ms (40.05 GB/s)
+    attn_q_b (32768x1280)  : 23.59 MB | host= 0.51 ms dsp= 0.49 ms (46.34 GB/s)
+    attn_o_a (8x1024x4096) : 18.87 MB | host= 0.53 ms dsp= 0.45 ms (35.94 GB/s)
+    attn_o_b (5120x8192)   : 23.59 MB | host= 0.51 ms dsp= 0.50 ms (46.01 GB/s)
+    shexp_gu (4608x5120)   : 13.27 MB | host= 0.29 ms dsp= 0.28 ms (45.18 GB/s)
+    shexp_dn (5120x2304)   :  6.64 MB | host= 0.15 ms dsp= 0.14 ms (43.47 GB/s)
+  => 1 Layer (91.13 MB): host=2.14 ms, dsp=1.99 ms (42.66 GB/s) | 40L NPU-equiv=85.4 ms (28L NPU=59.8 ms)
+  --- DS4.1 Full Layer Q4_TILE32_DMA (B=2) ---
+  => 1 Layer (91.13 MB): host=2.30 ms, dsp=2.12 ms (39.56 GB/s) | 40L NPU-equiv=92.2 ms (28L NPU=64.5 ms)
+  --- DS4.1 Full Layer Q4_TILE32_DMA (B=3) ---
+    attn_kv  (512x5120)    :  1.47 MB | host= 0.08 ms dsp= 0.06 ms (19.09 GB/s)
+    attn_q_a (1280x5120)   :  3.69 MB | host= 0.12 ms dsp= 0.11 ms (30.30 GB/s)
+    attn_q_b (32768x1280)  : 23.59 MB | host= 0.54 ms dsp= 0.50 ms (43.73 GB/s)
+    attn_o_a (8x1024x4096) : 18.87 MB | host= 0.70 ms dsp= 0.60 ms (27.08 GB/s)
+    attn_o_b (5120x8192)   : 23.59 MB | host= 0.56 ms dsp= 0.54 ms (42.50 GB/s)
+    shexp_gu (4608x5120)   : 13.27 MB | host= 0.33 ms dsp= 0.31 ms (40.41 GB/s)
+    shexp_dn (5120x2304)   :  6.64 MB | host= 0.17 ms dsp= 0.16 ms (38.53 GB/s)
+  => 1 Layer (91.13 MB): host=2.49 ms, dsp=2.27 ms (36.58 GB/s) | 40L NPU-equiv=99.7 ms (28L NPU=69.8 ms)
+  --- DS4.1 Full Q6_TILE32_DMA lm_head (129280 x 5120 = 537.80 MB, 3 chunks) ---
+    lm_head K= 2 B=1: host=11.41 ms (47.15 GB/s)  dsp=11.39 ms (47.20 GB/s)
+    lm_head K= 2 B=2: host=11.42 ms (47.10 GB/s)  dsp=11.40 ms (47.16 GB/s)
+    lm_head K= 2 B=3: host=11.46 ms (46.92 GB/s)  dsp=11.45 ms (46.99 GB/s)
+    lm_head K=48 B=1: host=11.44 ms (46.99 GB/s)  dsp=11.43 ms (47.04 GB/s)
+    lm_head K=48 B=2: host=11.47 ms (46.91 GB/s)  dsp=11.45 ms (46.96 GB/s)
+    lm_head K=48 B=3: host=11.55 ms (46.56 GB/s)  dsp=11.54 ms (46.62 GB/s)
+
+=== [EXP 5] Physical Hexagon v75 NPU: Native IQ1_M / IQ2_XXS / IQ2_XS (VTCM VGATHER + VRMPY) ===
+  [IQ1_M (1.75bpw)] Real weights blk.0.gate (1 expert = 7.74 MB)
+    NPU Parity (64 rows vs FP32 dequant): cos=0.999995 rel=0.408% [PASS]
+    NPU B=1 (in-rpcmem): host=4.104 ms ( 1.89 GB/s) dsp=3.968 ms | 240-exp=  985 ms
+    NPU B=2 (in-rpcmem): host=4.424 ms ( 1.75 GB/s) dsp=4.173 ms | 240-exp= 1062 ms
+    NPU B=3 (in-rpcmem): host=4.854 ms ( 1.59 GB/s) dsp=4.503 ms | 240-exp= 1165 ms
+    RAM->uncached-rpcmem+NPU B=1: memcpy=1.706 ms (4.5 GB/s), total=5.820 ms/expert
+  [IQ2_XXS (2.06bpw)] Real weights blk.6.down (1 expert = 9.12 MB)
+    NPU Parity (64 rows vs FP32 dequant): cos=0.999995 rel=0.301% [PASS]
+    NPU B=1 (in-rpcmem): host=4.484 ms ( 2.03 GB/s) dsp=4.341 ms | 240-exp= 1076 ms
+    NPU B=2 (in-rpcmem): host=4.690 ms ( 1.95 GB/s) dsp=4.430 ms | 240-exp= 1126 ms
+    NPU B=3 (in-rpcmem): host=5.073 ms ( 1.80 GB/s) dsp=4.720 ms | 240-exp= 1217 ms
+    RAM->uncached-rpcmem+NPU B=1: memcpy=2.001 ms (4.6 GB/s), total=6.567 ms/expert
+  [IQ2_XS (2.31bpw)] Real weights blk.8.down (1 expert = 10.23 MB)
+    NPU Parity (64 rows vs FP32 dequant): cos=0.999996 rel=0.339% [PASS]
+    NPU B=1 (in-rpcmem): host=4.154 ms ( 2.46 GB/s) dsp=4.017 ms | 240-exp=  997 ms
+    NPU B=2 (in-rpcmem): host=4.448 ms ( 2.30 GB/s) dsp=4.191 ms | 240-exp= 1068 ms
+    NPU B=3 (in-rpcmem): host=4.690 ms ( 2.18 GB/s) dsp=4.331 ms | 240-exp= 1126 ms
+    RAM->uncached-rpcmem+NPU B=1: memcpy=2.234 ms (4.6 GB/s), total=6.470 ms/expert
+
+[DONE] ds41_microbench complete.

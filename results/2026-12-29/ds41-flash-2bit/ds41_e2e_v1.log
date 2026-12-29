@@ -1,0 +1,19 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] Loaded: 32/40 layers on Hexagon v75 (3.60 GiB IOVA in 16 chunks), 8L on CPU RAM (0.68 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache: 18 slots/layer x 40L = 720 slots (7.25 GiB, 1 Anchor + 17 LRU/layer)
+[INIT] Ready in 3.86 s (top_k=6, engram=ON)
+
+[PROMPT] 18 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Explain why FlashAttention reduces HBM traffic in 3 bullet points."
+[PROMPT_IDS] 0 128803 65106 3939 32958 108558 18749 45936 47 11843 295 223 21 37561 4365 16 128804 128822
+[OUTPUT] 
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (18 tok): 14625.2 ms (1.23 tok/s) | Cache hit=85.0% | SSD=5.05 GB
+  Decode  (48 tok): 1066.6 ms/tok -> 0.94 tok/s | Cache hit=98.9% (11388/11520) | SSD=0.02 GB/tok
+  Breakdown (ms/tok): dense=119.2  attn=471.9  mhc=42.6  engram=9.4  moe_hit=393.2  moe_miss+io=7.5  head=12.4
