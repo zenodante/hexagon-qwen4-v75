@@ -33,6 +33,11 @@ echo "=== 2. Linux aarch64 Bare-Metal ds41_microbench (ARMv8.2-A + FP16 + DOTPRO
 aarch64-linux-gnu-gcc -O3 -DQ4_EXPERIMENTAL_HMX -march=armv8.2-a+fp16+dotprod \
   -Wall -Wextra -Wno-unused-function -Wno-unused-parameter \
   /src/src/ds41_microbench.c -lm -ldl -lpthread -o /out/ds41_microbench
+
+echo "=== 3. Linux aarch64 Bare-Metal ds41_pack_dense (GGUF -> Q4/Q6 Tile32 dense trunk packer) ==="
+aarch64-linux-gnu-gcc -O3 -march=armv8.2-a+fp16+dotprod \
+  -Wall -Wextra -Wno-unused-function -Wno-unused-parameter \
+  /src/src/ds41_pack_dense.c -lm -lpthread -o /out/ds41_pack_dense
 '
 
 ls -lh "$OUT_DIR"

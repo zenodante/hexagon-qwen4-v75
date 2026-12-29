@@ -240,6 +240,66 @@ static inline void ds41_dequant_iq4_nl(const void *src, float *dst, int n) {
     }
 }
 
+static inline void ds41_dequant_q8_0(const void *src, float *dst, int n) {
+    const ds41_block_q8_0_t *x = (const ds41_block_q8_0_t *)src;
+    const int nb = n / 32;
+    for (int i = 0; i < nb; i++) {
+        const float d = ds41_fp16_to_f32(x[i].d);
+        for (int j = 0; j < 32; j++) {
+            dst[i * 32 + j] = d * (float)x[i].qs[j];
+        }
+    }
+}
+
+static inline void ds41_get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t *m) {
+    if (j < 4) {
+        *d = q[j] & 63u;
+        *m = q[j + 4] & 63u;
+    } else {
+        *d = (q[j + 4] & 0xfu) | ((q[j - 4] >> 6) << 4);
+        *m = (q[j + 4] >> 4)   | ((q[j]     >> 6) << 4);
+    }
+}
+
+static inline void ds41_dequant_q5_k(const void *src, float *dst, int n) {
+    const ds41_block_q5_k_t *x = (const ds41_block_q5_k_t *)src;
+    const int nb = n / DS41_QK_K;
+    for (int i = 0; i < nb; i++) {
+        const float d    = ds41_fp16_to_f32(x[i].d);
+        const float dmin = ds41_fp16_to_f32(x[i].dmin);
+        const uint8_t *ql = x[i].qs;
+        const uint8_t *qh = x[i].qh;
+        float *y = dst + i * DS41_QK_K;
+        int is = 0;
+        uint8_t u1 = 1u, u2 = 2u;
+        for (int j = 0; j < DS41_QK_K; j += 64) {
+            uint8_t sc, m;
+            ds41_get_scale_min_k4(is + 0, x[i].scales, &sc, &m);
+            const float d1 = d * (float)sc, m1 = dmin * (float)m;
+            ds41_get_scale_min_k4(is + 1, x[i].scales, &sc, &m);
+            const float d2 = d * (float)sc, m2 = dmin * (float)m;
+            for (int l = 0; l < 32; l++) {
+                y[l]      = d1 * (float)((ql[l] & 0xfu) + ((qh[l] & u1) ? 16u : 0u)) - m1;
+                y[l + 32] = d2 * (float)((ql[l] >> 4)   + ((qh[l] & u2) ? 16u : 0u)) - m2;
+            }
+            y += 64; ql += 32; is += 2; u1 <<= 2; u2 <<= 2;
+        }
+    }
+}
+
+static inline void ds41_dequant_row(int qtype, const void *src, float *dst, int n) {
+    if (qtype == DS41_TYPE_F32)      memcpy(dst, src, (size_t)n * 4u);
+    else if (qtype == DS41_TYPE_BF16) {
+        const uint16_t *p = (const uint16_t *)src;
+        for (int i = 0; i < n; i++) { uint32_t u = (uint32_t)p[i] << 16; memcpy(&dst[i], &u, 4); }
+    } else if (qtype == DS41_TYPE_Q8_0)    ds41_dequant_q8_0(src, dst, n);
+    else if (qtype == DS41_TYPE_Q5_K)      ds41_dequant_q5_k(src, dst, n);
+    else if (qtype == DS41_TYPE_IQ4_NL)    ds41_dequant_iq4_nl(src, dst, n);
+    else if (qtype == DS41_TYPE_IQ1_M)     ds41_dequant_iq1_m(src, dst, n);
+    else if (qtype == DS41_TYPE_IQ2_XXS)   ds41_dequant_iq2_xxs(src, dst, n);
+    else if (qtype == DS41_TYPE_IQ2_XS)    ds41_dequant_iq2_xs(src, dst, n);
+}
+
 /* ---- Q8_K activation quantization (for IQ1_M / IQ2_XXS / IQ2_XS dot products) ---- */
 
 static inline void ds41_quantize_q8_k(const float *x, ds41_block_q8_k_t *y, int n) {
