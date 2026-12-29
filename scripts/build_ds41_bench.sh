@@ -38,6 +38,11 @@ echo "=== 3. Linux aarch64 Bare-Metal ds41_pack_dense (GGUF -> Q4/Q6 Tile32 dens
 aarch64-linux-gnu-gcc -O3 -march=armv8.2-a+fp16+dotprod \
   -Wall -Wextra -Wno-unused-function -Wno-unused-parameter \
   /src/src/ds41_pack_dense.c -lm -lpthread -o /out/ds41_pack_dense
+
+echo "=== 4. Linux aarch64 Bare-Metal ds41_ventuno (End-to-End DeepSeek-V4.1-Flash-1214 Engine) ==="
+aarch64-linux-gnu-gcc -O3 -DQ4_EXPERIMENTAL_HMX -march=armv8.2-a+fp16+dotprod \
+  -Wall -Wextra -Wno-unused-function -Wno-unused-parameter \
+  /src/src/ds41_ventuno.c -lm -ldl -lpthread -o /out/ds41_ventuno
 '
 
 ls -lh "$OUT_DIR"
