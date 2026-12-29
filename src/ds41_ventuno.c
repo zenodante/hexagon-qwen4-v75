@@ -504,6 +504,7 @@ typedef struct {
     pthread_t th[3]; /* 3 background workers on CPUs 0,1,2; calling thread runs tid=3 on CPU 3! */
     int nthreads;    /* total = 4 */
     volatile int stop;
+    volatile int idle_sleep;
     volatile uint64_t gen;
     volatile int done_cnt;
     volatile int next_item;
@@ -1037,7 +1038,8 @@ static void *a78_worker_fn(void *arg) {
         uint64_t g;
         while ((g = __atomic_load_n(&p->gen, __ATOMIC_ACQUIRE)) == my_gen) {
             if (__atomic_load_n(&p->stop, __ATOMIC_RELAXED)) return NULL;
-            __asm__ volatile("yield" ::: "memory");
+            if (__atomic_load_n(&p->idle_sleep, __ATOMIC_RELAXED)) usleep(1000);
+            else __asm__ volatile("yield" ::: "memory");
         }
         my_gen = g;
         a78_exec_job(p, tid);
@@ -1134,6 +1136,7 @@ typedef struct {
     pthread_t th[4];
     int active;
     volatile int stop;
+    volatile int idle_sleep;
     volatile uint64_t gen;
     volatile int copy_done;
     volatile int next_gu;
@@ -1163,7 +1166,8 @@ static void *a55_moe_worker_fn(void *arg) {
         uint64_t g;
         while ((g = __atomic_load_n(&p->gen, __ATOMIC_ACQUIRE)) == my_gen) {
             if (__atomic_load_n(&p->stop, __ATOMIC_RELAXED)) return NULL;
-            __asm__ volatile("yield" ::: "memory");
+            if (__atomic_load_n(&p->idle_sleep, __ATOMIC_RELAXED)) usleep(1000);
+            else __asm__ volatile("yield" ::: "memory");
         }
         my_gen = g;
         a55_moe_job_t j = p->job;
@@ -5437,6 +5441,7 @@ static int spec_propose(const int32_t *hist, int cur_pos, int min_n, int max_dra
 }
 
 #include "ds41_prefill_macro.h"
+#include "ds41_serve.h"
 
 int main(int argc, char **argv) {
     const char *gguf_dir = NULL;
@@ -5480,6 +5485,9 @@ int main(int argc, char **argv) {
     float decode_dyn_k = 0.0f; /* V11: >0 enables dynamic k in {2,3,4,6} after prefill */
     const char *eval_nll_path = NULL;
     int nll_prefix_toks = 64;
+    int serve_port = 0;
+    const char *serve_bind = "127.0.0.1";
+    const char *mode_preset = NULL;
     size_t cache_mb = 8750; /* 26 slots/layer = 1040 slots in 8.38 GiB RAM (~900 MiB headroom) */
 
     for (int i = 1; i < argc; i++) {
@@ -5508,6 +5516,23 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--no-pipe-hmx-mqa") == 0) pipe_hmx_mqa = 0;
         else if (strcmp(argv[i], "--eval-nll") == 0 && i + 1 < argc) eval_nll_path = argv[++i];
         else if (strcmp(argv[i], "--nll-prefix-toks") == 0 && i + 1 < argc) nll_prefix_toks = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--serve") == 0 && i + 1 < argc) serve_port = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) serve_bind = argv[++i];
+        else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
+            mode_preset = argv[++i];
+            ds41_mode_cfg_t mc;
+            if (ds41_parse_mode_preset(mode_preset, &mc) != 0) {
+                fprintf(stderr, "[ERR] Unknown --mode '%s' (expected standard, fast, fast-k4, turbo-k3, v8d-baseline)\n", mode_preset);
+                return 1;
+            }
+            top_k        = 6;
+            decode_top_k = mc.decode_top_k;
+            decode_dyn_k = mc.decode_dyn_k;
+            a55_min_k    = mc.a55_min_k;
+            cache_policy = mc.cache_policy;
+            pipe_hmx_mqa = mc.pipe_hmx_mqa;
+            lookahead    = mc.lookahead;
+        }
         else if (strcmp(argv[i], "--cache-mb") == 0 && i + 1 < argc) cache_mb = (size_t)strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--io-threads") == 0 && i + 1 < argc) io_threads = atoi(argv[++i]);
         else if (strcmp(argv[i], "--io-uring") == 0) use_uring_moe = 1;
@@ -5738,6 +5763,48 @@ int main(int argc, char **argv) {
            E->decode_dyn_k, E->cache.policy == 1 ? "lrfu" : "alru",
            E->a55_min_k, E->a55_max_exp, E->fast_iq_kernel, E->lookahead_gate,
            E->use_engram ? "ON" : "OFF", E->use_hmx_dec_mqa);
+
+    /* Embedded HTTP/1.1 + OpenAI-Compatible SSE Server & Web Chat UI (--serve <port>) */
+    if (serve_port > 0) {
+        ds41_mode_cfg_t init_mode;
+        memset(&init_mode, 0, sizeof(init_mode));
+        init_mode.decode_top_k = (decode_top_k > 0) ? decode_top_k : E->top_k;
+        init_mode.decode_dyn_k = E->decode_dyn_k;
+        init_mode.a55_min_k    = E->a55_min_k;
+        init_mode.cache_policy = E->cache.policy;
+        init_mode.pipe_hmx_mqa = E->pipe_hmx_mqa;
+        init_mode.lookahead    = E->lookahead;
+        if (mode_preset && mode_preset[0]) {
+            ds41_mode_cfg_t tmp_mc;
+            if (ds41_parse_mode_preset(mode_preset, &tmp_mc) == 0)
+                snprintf(init_mode.name, sizeof(init_mode.name), "%s", tmp_mc.name);
+            else
+                snprintf(init_mode.name, sizeof(init_mode.name), "%s", mode_preset);
+        } else if (init_mode.decode_dyn_k > 0.65f && init_mode.decode_dyn_k < 0.75f) {
+            snprintf(init_mode.name, sizeof(init_mode.name), "fast");
+        } else if (init_mode.decode_top_k == 6 && init_mode.decode_dyn_k == 0.0f &&
+                   init_mode.cache_policy == 1 && init_mode.pipe_hmx_mqa == 1) {
+            snprintf(init_mode.name, sizeof(init_mode.name), "standard");
+        } else if (init_mode.decode_top_k == 4 && init_mode.decode_dyn_k == 0.0f) {
+            snprintf(init_mode.name, sizeof(init_mode.name), "fast-k4");
+        } else if (init_mode.decode_top_k == 3 && init_mode.decode_dyn_k == 0.0f) {
+            snprintf(init_mode.name, sizeof(init_mode.name), "turbo-k3");
+        } else {
+            snprintf(init_mode.name, sizeof(init_mode.name), "custom");
+        }
+        int srv_rc = ds41_run_http_server(E, serve_port, serve_bind, max_ctx, prefill_macro, prefill_batch, &init_mode);
+        a78_pool_destroy(&E->pool);
+        a55_moe_pool_destroy(&E->a55_moe);
+        if (!E->use_uring_moe) a55_io_pool_destroy(&E->io_pool);
+        ds41_uring_destroy(&E->ring_pref);
+        ds41_uring_destroy(&E->ring_moe);
+        ds41_uring_destroy(&E->ring);
+        npu_destroy(&E->npu);
+        ds41_meta_free(&E->meta);
+        ds41_gguf_close(&E->gguf);
+        free(E);
+        return srv_rc;
+    }
 
     /* Optional V11 Held-Out Full-Vocab (129,280-way) Exact NLL Evaluation Path */
     if (eval_nll_path) {
