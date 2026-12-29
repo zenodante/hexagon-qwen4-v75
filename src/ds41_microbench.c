@@ -85,6 +85,11 @@ typedef struct {
     int M, K, B;
     const ds41_block_q8_k_t *xqs[8];
     float *ys[8];
+    int kind; /* 0=standard GEMV/GEMM, 1=fused GU separate+SiLU+Q8K, 2=GU paired, 3=GU interleaved */
+    int qtype2;
+    const uint8_t *W2;
+    ds41_block_q8_k_t *xq_mid;
+    int blk_done[16];
 } mat_job_t;
 
 typedef struct {
@@ -116,15 +121,39 @@ static void *a78_worker_fn(void *arg) {
         }
         my_gen = g;
         mat_job_t j = p->job;
-        for (;;) {
-            int r0 = __atomic_fetch_add(&p->next_row, 64, __ATOMIC_RELAXED);
-            if (r0 >= j.M) break;
-            int r1 = r0 + 64;
-            if (r1 > j.M) r1 = j.M;
-            if (j.B == 1) {
-                ds41_gemv_iq_rows(j.qtype, j.W, r0, r1, j.K, j.xqs[0], j.ys[0]);
-            } else {
-                ds41_gemm_iq_rows_bN(j.qtype, j.W, r0, r1, j.K, j.B, j.xqs, j.ys);
+        if (j.kind == 0) {
+            for (;;) {
+                int r0 = __atomic_fetch_add(&p->next_row, 64, __ATOMIC_RELAXED);
+                if (r0 >= j.M) break;
+                int r1 = r0 + 64;
+                if (r1 > j.M) r1 = j.M;
+                if (j.B == 1) {
+                    ds41_gemv_iq_rows(j.qtype, j.W, r0, r1, j.K, j.xqs[0], j.ys[0]);
+                } else {
+                    ds41_gemm_iq_rows_bN(j.qtype, j.W, r0, r1, j.K, j.B, j.xqs, j.ys);
+                }
+            }
+        } else {
+            const int nchunks = j.M / 64;
+            float hbuf[DS41_QK_K];
+            for (;;) {
+                int ch = __atomic_fetch_add(&p->next_row, 1, __ATOMIC_RELAXED);
+                if (ch >= nchunks) break;
+                int r0 = ch * 64;
+                if (j.kind == 1) {
+                    ds41_gemv_iq_rows(j.qtype,  j.W,  r0, r0 + 64, j.K, j.xqs[0], j.ys[0]);
+                    ds41_gemv_iq_rows(j.qtype2, j.W2, r0, r0 + 64, j.K, j.xqs[0], j.ys[1]);
+                } else if (j.kind == 2) {
+                    ds41_gemv_iq_gu_paired_rows(j.qtype, j.W, j.W2, r0, r0 + 64, j.K, j.xqs[0], j.ys[0], j.ys[1]);
+                } else if (j.kind == 3) {
+                    ds41_gemv_iq_gu_interleaved_rows(j.qtype, j.W, r0, r0 + 64, j.K, j.xqs[0], j.ys[0], j.ys[1]);
+                }
+                int b = ch >> 2;
+                if (__atomic_fetch_add(&p->job.blk_done[b], 1, __ATOMIC_ACQ_REL) == 3) {
+                    int br0 = b * DS41_QK_K;
+                    for (int i = 0; i < DS41_QK_K; i++) hbuf[i] = silu_limit10(j.ys[0][br0 + i], j.ys[1][br0 + i]);
+                    ds41_quantize_q8_k(hbuf, &j.xq_mid[b], DS41_QK_K);
+                }
             }
         }
         __atomic_fetch_add(&p->done_cnt, 1, __ATOMIC_RELEASE);
@@ -250,9 +279,9 @@ static void run_bench_cpu(ds41_gguf_index_t *idx, int nthreads) {
         const int iters = 15;
         for (int B = 1; B <= 3; B++) {
             /* Warmup */
-            mat_job_t jg = { qt, w_g, DS41_MOE_INTER, DS41_H, B, {xq_in[0], xq_in[1], xq_in[2], NULL}, {y_g[0], y_g[1], y_g[2], NULL} };
-            mat_job_t ju = { qt, w_u, DS41_MOE_INTER, DS41_H, B, {xq_in[0], xq_in[1], xq_in[2], NULL}, {y_u[0], y_u[1], y_u[2], NULL} };
-            mat_job_t jd = { qt, w_d, DS41_H, DS41_MOE_INTER, B, {xq_mid[0], xq_mid[1], xq_mid[2], NULL}, {y_d[0], y_d[1], y_d[2], NULL} };
+            mat_job_t jg = { qt, w_g, DS41_MOE_INTER, DS41_H, B, {xq_in[0], xq_in[1], xq_in[2], NULL}, {y_g[0], y_g[1], y_g[2], NULL}, 0, 0, NULL, NULL, {0} };
+            mat_job_t ju = { qt, w_u, DS41_MOE_INTER, DS41_H, B, {xq_in[0], xq_in[1], xq_in[2], NULL}, {y_u[0], y_u[1], y_u[2], NULL}, 0, 0, NULL, NULL, {0} };
+            mat_job_t jd = { qt, w_d, DS41_H, DS41_MOE_INTER, B, {xq_mid[0], xq_mid[1], xq_mid[2], NULL}, {y_d[0], y_d[1], y_d[2], NULL}, 0, 0, NULL, NULL, {0} };
             a78_pool_run(&pool, &jg);
             a78_pool_run(&pool, &ju);
             for (int b = 0; b < B; b++) {
@@ -325,9 +354,9 @@ static void run_bench_cpu(ds41_gguf_index_t *idx, int nthreads) {
                    cs2, mr2 > 1e-6 ? (100.0 * me2 / mr2) : 0.0, cs2 > 0.999 ? "PASS" : "FAIL", unpack_1t_ms);
 
             for (int B = 1; B <= 3; B++) {
-                mat_job_t jg = { fast_qt, fg, DS41_MOE_INTER, DS41_H, B, {xq_in[0], xq_in[1], xq_in[2], NULL}, {y_g[0], y_g[1], y_g[2], NULL} };
-                mat_job_t ju = { fast_qt, fu, DS41_MOE_INTER, DS41_H, B, {xq_in[0], xq_in[1], xq_in[2], NULL}, {y_u[0], y_u[1], y_u[2], NULL} };
-                mat_job_t jd = { fast_qt, fd, DS41_H, DS41_MOE_INTER, B, {xq_mid[0], xq_mid[1], xq_mid[2], NULL}, {y_d[0], y_d[1], y_d[2], NULL} };
+                mat_job_t jg = { fast_qt, fg, DS41_MOE_INTER, DS41_H, B, {xq_in[0], xq_in[1], xq_in[2], NULL}, {y_g[0], y_g[1], y_g[2], NULL}, 0, 0, NULL, NULL, {0} };
+                mat_job_t ju = { fast_qt, fu, DS41_MOE_INTER, DS41_H, B, {xq_in[0], xq_in[1], xq_in[2], NULL}, {y_u[0], y_u[1], y_u[2], NULL}, 0, 0, NULL, NULL, {0} };
+                mat_job_t jd = { fast_qt, fd, DS41_H, DS41_MOE_INTER, B, {xq_mid[0], xq_mid[1], xq_mid[2], NULL}, {y_d[0], y_d[1], y_d[2], NULL}, 0, 0, NULL, NULL, {0} };
                 a78_pool_run(&pool, &jg); a78_pool_run(&pool, &ju); a78_pool_run(&pool, &jd);
                 double t0 = now_us();
                 for (int it = 0; it < iters; it++) {
@@ -695,13 +724,13 @@ static void run_bench_overlap(ds41_gguf_index_t *idx, int nthreads) {
 
             /* 1. Immediately compute RAM-hit experts on 4xA78C while NVMe reads cold experts! */
             for (int h = 0; h < n_hit; h++) {
-                mat_job_t jg = { ram_qt[h][0], ram_buf[h][0] + all_s[h*3+0].lead_pad, DS41_MOE_INTER, DS41_H, 1, {xq}, {yg} };
-                mat_job_t ju = { ram_qt[h][1], ram_buf[h][1] + all_s[h*3+1].lead_pad, DS41_MOE_INTER, DS41_H, 1, {xq}, {yu} };
+                mat_job_t jg = { .qtype = ram_qt[h][0], .W = ram_buf[h][0] + all_s[h*3+0].lead_pad, .M = DS41_MOE_INTER, .K = DS41_H, .B = 1, .xqs = {xq}, .ys = {yg} };
+                mat_job_t ju = { .qtype = ram_qt[h][1], .W = ram_buf[h][1] + all_s[h*3+1].lead_pad, .M = DS41_MOE_INTER, .K = DS41_H, .B = 1, .xqs = {xq}, .ys = {yu} };
                 a78_pool_run(&pool, &jg);
                 a78_pool_run(&pool, &ju);
                 for (int i = 0; i < DS41_MOE_INTER; i++) hm[i] = silu_limit10(yg[i], yu[i]);
                 ds41_quantize_q8_k(hm, hq, DS41_MOE_INTER);
-                mat_job_t jd = { ram_qt[h][2], ram_buf[h][2] + all_s[h*3+2].lead_pad, DS41_H, DS41_MOE_INTER, 1, {hq}, {yd} };
+                mat_job_t jd = { .qtype = ram_qt[h][2], .W = ram_buf[h][2] + all_s[h*3+2].lead_pad, .M = DS41_H, .K = DS41_MOE_INTER, .B = 1, .xqs = {hq}, .ys = {yd} };
                 a78_pool_run(&pool, &jd);
             }
 
@@ -710,13 +739,13 @@ static void run_bench_overlap(ds41_gguf_index_t *idx, int nthreads) {
                 pthread_mutex_lock(&feeder.mu);
                 while (!(cold[m].ready_mask & 1)) pthread_cond_wait(&feeder.cv, &feeder.mu);
                 pthread_mutex_unlock(&feeder.mu);
-                mat_job_t jg = { cold[m].slices[0].qtype, cold[m].buf[0] + cold[m].slices[0].lead_pad, DS41_MOE_INTER, DS41_H, 1, {xq}, {yg} };
+                mat_job_t jg = { .qtype = cold[m].slices[0].qtype, .W = cold[m].buf[0] + cold[m].slices[0].lead_pad, .M = DS41_MOE_INTER, .K = DS41_H, .B = 1, .xqs = {xq}, .ys = {yg} };
                 a78_pool_run(&pool, &jg);
 
                 pthread_mutex_lock(&feeder.mu);
                 while (!(cold[m].ready_mask & 2)) pthread_cond_wait(&feeder.cv, &feeder.mu);
                 pthread_mutex_unlock(&feeder.mu);
-                mat_job_t ju = { cold[m].slices[1].qtype, cold[m].buf[1] + cold[m].slices[1].lead_pad, DS41_MOE_INTER, DS41_H, 1, {xq}, {yu} };
+                mat_job_t ju = { .qtype = cold[m].slices[1].qtype, .W = cold[m].buf[1] + cold[m].slices[1].lead_pad, .M = DS41_MOE_INTER, .K = DS41_H, .B = 1, .xqs = {xq}, .ys = {yu} };
                 a78_pool_run(&pool, &ju);
                 for (int i = 0; i < DS41_MOE_INTER; i++) hm[i] = silu_limit10(yg[i], yu[i]);
                 ds41_quantize_q8_k(hm, hq, DS41_MOE_INTER);
@@ -724,7 +753,7 @@ static void run_bench_overlap(ds41_gguf_index_t *idx, int nthreads) {
                 pthread_mutex_lock(&feeder.mu);
                 while (!(cold[m].ready_mask & 4)) pthread_cond_wait(&feeder.cv, &feeder.mu);
                 pthread_mutex_unlock(&feeder.mu);
-                mat_job_t jd = { cold[m].slices[2].qtype, cold[m].buf[2] + cold[m].slices[2].lead_pad, DS41_H, DS41_MOE_INTER, 1, {hq}, {yd} };
+                mat_job_t jd = { .qtype = cold[m].slices[2].qtype, .W = cold[m].buf[2] + cold[m].slices[2].lead_pad, .M = DS41_H, .K = DS41_MOE_INTER, .B = 1, .xqs = {hq}, .ys = {yd} };
                 a78_pool_run(&pool, &jd);
             }
 
@@ -1318,6 +1347,205 @@ static void run_bench_npu_iq(ds41_gguf_index_t *idx) {
     h_close(h);
 }
 
+/* ============================================================================
+ * SUBTEST 5 (V10-B): Real 40-Layer Quantization Mix & Stage Breakdown Microbench
+ *   Measures gate, up, SiLU, Q8_K, down, sync separately + tests:
+ *     (1) Separate raw 2-row vs (2) Fused GU separate (current engine) vs
+ *     (3) Fused GU paired (gate[r], up[r]) vs (4) Interleaved GU layout (0 extra RAM) vs
+ *     (5) LUT-Free T2_IQ1M_2r / T3_IQ2_2r (full & IQ1_M-only hybrid) + repack cost & parity!
+ * ============================================================================ */
+static void run_bench_mix(ds41_gguf_index_t *idx, int nthreads) {
+    printf("\n=== [V10-B] Real 40-Layer Mix Expert Breakdown (%dT A78C) ===\n", nthreads);
+    a78_pool_t pool;
+    a78_pool_init(&pool, nthreads);
+
+    float *x_in   = (float *)alloc_4k(DS41_H * sizeof(float));
+    float *y_g    = (float *)alloc_4k(DS41_MOE_INTER * sizeof(float));
+    float *y_u    = (float *)alloc_4k(DS41_MOE_INTER * sizeof(float));
+    float *h_mid  = (float *)alloc_4k(DS41_MOE_INTER * sizeof(float));
+    float *y_d    = (float *)alloc_4k(DS41_H * sizeof(float));
+    float *y_ref  = (float *)alloc_4k(DS41_H * sizeof(float));
+    ds41_block_q8_k_t *xq_in  = (ds41_block_q8_k_t *)alloc_4k((DS41_H / DS41_QK_K) * sizeof(ds41_block_q8_k_t));
+    ds41_block_q8_k_t *xq_mid = (ds41_block_q8_k_t *)alloc_4k((DS41_MOE_INTER / DS41_QK_K) * sizeof(ds41_block_q8_k_t));
+    for (int i = 0; i < DS41_H; i++) x_in[i] = sinf((float)(i * 17 + 3) * 0.013f) * 0.5f;
+    ds41_quantize_q8_k(x_in, xq_in, DS41_H);
+
+    /* Measure pure sync barrier overhead (0-work job) */
+    mat_job_t jnop = { .qtype = DS41_TYPE_IQ1_M, .M = 0, .K = DS41_H, .B = 1, .xqs = {xq_in}, .ys = {y_g}, .kind = 0 };
+    double ts0 = now_us();
+    for (int it = 0; it < 2000; it++) a78_pool_run(&pool, &jnop);
+    double sync_us = (now_us() - ts0) / 2000.0;
+    printf("  Pool barrier sync overhead (%dT): %.2f us/launch\n", nthreads, sync_us);
+
+    /* Identify unique (qt_g, qt_u, qt_d) combinations across all 40 layers */
+    typedef struct { int qg, qu, qd, count, sample_l; } combo_t;
+    combo_t combos[16];
+    int n_combos = 0;
+    for (int l = 0; l < DS41_N_LAYERS; l++) {
+        int qg = (int)idx->exp_banks[l][0].qtype;
+        int qu = (int)idx->exp_banks[l][1].qtype;
+        int qd = (int)idx->exp_banks[l][2].qtype;
+        int f = -1;
+        for (int c = 0; c < n_combos; c++)
+            if (combos[c].qg == qg && combos[c].qu == qu && combos[c].qd == qd) { f = c; break; }
+        if (f >= 0) combos[f].count++;
+        else combos[n_combos++] = (combo_t){ qg, qu, qd, 1, l };
+    }
+
+    double w_sep_g = 0, w_sep_u = 0, w_sep_silu = 0, w_sep_q8k = 0, w_sep_d = 0;
+    double w_fused_cur = 0, w_gu_pair = 0, w_gu_inter = 0, w_lut_all = 0, w_lut_iq1m = 0;
+    double w_inter_repack = 0, w_lut_repack = 0, w_raw_mb = 0, w_lut_mb = 0, w_iq1m_mb = 0;
+
+    for (int c = 0; c < n_combos; c++) {
+        int l = combos[c].sample_l;
+        int qg = combos[c].qg, qu = combos[c].qu, qd = combos[c].qd;
+        size_t rb_g = ds41_type_row_bytes(qg, DS41_H), sz_g = rb_g * DS41_MOE_INTER;
+        size_t rb_u = ds41_type_row_bytes(qu, DS41_H), sz_u = rb_u * DS41_MOE_INTER;
+        size_t rb_d = ds41_type_row_bytes(qd, DS41_MOE_INTER), sz_d = rb_d * DS41_H;
+        uint8_t *wg = (uint8_t *)alloc_4k(sz_g);
+        uint8_t *wu = (uint8_t *)alloc_4k(sz_u);
+        uint8_t *wd = (uint8_t *)alloc_4k(sz_d);
+        read_exact_at(idx->fds_buf[idx->exp_banks[l][0].shard_idx], wg, sz_g, idx->exp_banks[l][0].base_offset);
+        read_exact_at(idx->fds_buf[idx->exp_banks[l][1].shard_idx], wu, sz_u, idx->exp_banks[l][1].base_offset);
+        read_exact_at(idx->fds_buf[idx->exp_banks[l][2].shard_idx], wd, sz_d, idx->exp_banks[l][2].base_offset);
+
+        /* Interleaved GU raw layout (0 extra bytes!) */
+        uint8_t *wgu_inter = (uint8_t *)alloc_4k(sz_g + sz_u);
+        double tri0 = now_us();
+        for (int r = 0; r < DS41_MOE_INTER; r++) {
+            memcpy(wgu_inter + (size_t)r * (rb_g + rb_u),        wg + (size_t)r * rb_g, rb_g);
+            memcpy(wgu_inter + (size_t)r * (rb_g + rb_u) + rb_g, wu + (size_t)r * rb_u, rb_u);
+        }
+        double inter_repack_ms = (now_us() - tri0) / 1000.0;
+
+        /* Unpacked LUT-free T2_IQ1M / T3_IQ2 */
+        int fqg = (qg == DS41_TYPE_IQ1_M) ? DS41_TYPE_T2_IQ1M : DS41_TYPE_T3_IQ2;
+        int fqd = (qd == DS41_TYPE_IQ1_M) ? DS41_TYPE_T2_IQ1M : DS41_TYPE_T3_IQ2;
+        size_t bsz_g = (qg == DS41_TYPE_IQ1_M) ? sizeof(ds41_block_t2_iq1m_t) : sizeof(ds41_block_t3_iq2_t);
+        size_t bsz_d = (qd == DS41_TYPE_IQ1_M) ? sizeof(ds41_block_t2_iq1m_t) : sizeof(ds41_block_t3_iq2_t);
+        int nblk_gu = (DS41_MOE_INTER * DS41_H) / DS41_QK_K;
+        int nblk_dn = (DS41_H * DS41_MOE_INTER) / DS41_QK_K;
+        uint8_t *fg = (uint8_t *)alloc_4k((size_t)nblk_gu * bsz_g);
+        uint8_t *fu = (uint8_t *)alloc_4k((size_t)nblk_gu * bsz_g);
+        uint8_t *fd = (uint8_t *)alloc_4k((size_t)nblk_dn * bsz_d);
+        double tru0 = now_us();
+        if (qg == DS41_TYPE_IQ1_M) {
+            ds41_unpack_iq1m_to_t2(wg, (ds41_block_t2_iq1m_t *)fg, nblk_gu);
+            ds41_unpack_iq1m_to_t2(wu, (ds41_block_t2_iq1m_t *)fu, nblk_gu);
+        } else if (qg == DS41_TYPE_IQ2_XXS) {
+            ds41_unpack_iq2xxs_to_t3(wg, (ds41_block_t3_iq2_t *)fg, nblk_gu);
+            ds41_unpack_iq2xxs_to_t3(wu, (ds41_block_t3_iq2_t *)fu, nblk_gu);
+        } else {
+            ds41_unpack_iq2xs_to_t3(wg, (ds41_block_t3_iq2_t *)fg, nblk_gu);
+            ds41_unpack_iq2xs_to_t3(wu, (ds41_block_t3_iq2_t *)fu, nblk_gu);
+        }
+        if (qd == DS41_TYPE_IQ1_M) ds41_unpack_iq1m_to_t2(wd, (ds41_block_t2_iq1m_t *)fd, nblk_dn);
+        else if (qd == DS41_TYPE_IQ2_XXS) ds41_unpack_iq2xxs_to_t3(wd, (ds41_block_t3_iq2_t *)fd, nblk_dn);
+        else ds41_unpack_iq2xs_to_t3(wd, (ds41_block_t3_iq2_t *)fd, nblk_dn);
+        double lut_repack_ms = (now_us() - tru0) / 1000.0;
+
+        const int iters = 20;
+        mat_job_t jg  = { .qtype = qg,  .W = wg, .M = DS41_MOE_INTER, .K = DS41_H, .B = 1, .xqs = {xq_in},  .ys = {y_g}, .kind = 0 };
+        mat_job_t ju  = { .qtype = qu,  .W = wu, .M = DS41_MOE_INTER, .K = DS41_H, .B = 1, .xqs = {xq_in},  .ys = {y_u}, .kind = 0 };
+        mat_job_t jd  = { .qtype = qd,  .W = wd, .M = DS41_H, .K = DS41_MOE_INTER, .B = 1, .xqs = {xq_mid}, .ys = {y_d}, .kind = 0 };
+        mat_job_t jf1 = { .qtype = qg,  .W = wg, .M = DS41_MOE_INTER, .K = DS41_H, .B = 1, .xqs = {xq_in},  .ys = {y_g, y_u}, .kind = 1, .qtype2 = qu,  .W2 = wu, .xq_mid = xq_mid };
+        mat_job_t jf2 = { .qtype = qg,  .W = wg, .M = DS41_MOE_INTER, .K = DS41_H, .B = 1, .xqs = {xq_in},  .ys = {y_g, y_u}, .kind = 2, .qtype2 = qu,  .W2 = wu, .xq_mid = xq_mid };
+        mat_job_t jf3 = { .qtype = qg,  .W = wgu_inter, .M = DS41_MOE_INTER, .K = DS41_H, .B = 1, .xqs = {xq_in}, .ys = {y_g, y_u}, .kind = 3, .qtype2 = qu, .xq_mid = xq_mid };
+        mat_job_t jfl = { .qtype = fqg, .W = fg, .M = DS41_MOE_INTER, .K = DS41_H, .B = 1, .xqs = {xq_in},  .ys = {y_g, y_u}, .kind = 1, .qtype2 = fqg, .W2 = fu, .xq_mid = xq_mid };
+        mat_job_t jfd = { .qtype = fqd, .W = fd, .M = DS41_H, .K = DS41_MOE_INTER, .B = 1, .xqs = {xq_mid}, .ys = {y_d}, .kind = 0 };
+
+        /* Warmup + reference output */
+        a78_pool_run(&pool, &jf1); a78_pool_run(&pool, &jd);
+        memcpy(y_ref, y_d, DS41_H * sizeof(float));
+
+        /* Parity check for interleaved & LUT-free */
+        a78_pool_run(&pool, &jf3); a78_pool_run(&pool, &jd);
+        float max_e_int = 0.0f;
+        for (int i = 0; i < DS41_H; i++) { float e = fabsf(y_d[i] - y_ref[i]); if (e > max_e_int) max_e_int = e; }
+        a78_pool_run(&pool, &jfl); a78_pool_run(&pool, &jfd);
+        float max_e_lut = 0.0f;
+        for (int i = 0; i < DS41_H; i++) { float e = fabsf(y_d[i] - y_ref[i]); if (e > max_e_lut) max_e_lut = e; }
+
+        /* 1. Separate stage timings */
+        double tg = 0, tu = 0, ts = 0, tq = 0, td = 0;
+        for (int it = 0; it < iters; it++) {
+            double t0 = now_us(); a78_pool_run(&pool, &jg); double t1 = now_us();
+            a78_pool_run(&pool, &ju); double t2 = now_us();
+            for (int i = 0; i < DS41_MOE_INTER; i++) h_mid[i] = silu_limit10(y_g[i], y_u[i]);
+            double t3 = now_us();
+            ds41_quantize_q8_k(h_mid, xq_mid, DS41_MOE_INTER);
+            double t4 = now_us();
+            a78_pool_run(&pool, &jd); double t5 = now_us();
+            tg += t1 - t0; tu += t2 - t1; ts += t3 - t2; tq += t4 - t3; td += t5 - t4;
+        }
+        tg /= iters * 1000.0; tu /= iters * 1000.0; ts /= iters * 1000.0; tq /= iters * 1000.0; td /= iters * 1000.0;
+
+        /* 2. Fused current (CJOB_IQ_GU_SILU + down) */
+        double t0 = now_us();
+        for (int it = 0; it < iters; it++) { a78_pool_run(&pool, &jf1); a78_pool_run(&pool, &jd); }
+        double ms_cur = (now_us() - t0) / (iters * 1000.0);
+
+        /* 3. Fused GU paired (gate[r], up[r]) */
+        t0 = now_us();
+        for (int it = 0; it < iters; it++) { a78_pool_run(&pool, &jf2); a78_pool_run(&pool, &jd); }
+        double ms_pair = (now_us() - t0) / (iters * 1000.0);
+
+        /* 4. Fused GU interleaved RAM layout */
+        t0 = now_us();
+        for (int it = 0; it < iters; it++) { a78_pool_run(&pool, &jf3); a78_pool_run(&pool, &jd); }
+        double ms_inter = (now_us() - t0) / (iters * 1000.0);
+
+        /* 5. LUT-Free T2/T3 2-row */
+        t0 = now_us();
+        for (int it = 0; it < iters; it++) { a78_pool_run(&pool, &jfl); a78_pool_run(&pool, &jfd); }
+        double ms_lut = (now_us() - t0) / (iters * 1000.0);
+
+        /* 6. IQ1_M-only LUT-Free hybrid */
+        mat_job_t jhy_gu = (qg == DS41_TYPE_IQ1_M) ? jfl : jf1;
+        mat_job_t jhy_dn = (qd == DS41_TYPE_IQ1_M) ? jfd : jd;
+        t0 = now_us();
+        for (int it = 0; it < iters; it++) { a78_pool_run(&pool, &jhy_gu); a78_pool_run(&pool, &jhy_dn); }
+        double ms_iq1m = (now_us() - t0) / (iters * 1000.0);
+
+        double raw_mb = (double)(sz_g + sz_u + sz_d) / 1e6;
+        double lut_mb = (double)((size_t)nblk_gu * 2 * bsz_g + (size_t)nblk_dn * bsz_d) / 1e6;
+        double iq1m_mb = (double)(((qg == DS41_TYPE_IQ1_M) ? (size_t)nblk_gu * 2 * bsz_g : (sz_g + sz_u)) +
+                                  ((qd == DS41_TYPE_IQ1_M) ? (size_t)nblk_dn * bsz_d : sz_d)) / 1e6;
+
+        printf("  Combo %2dL (q=%2d/%2d/%2d, %4.1f->%4.1fMB): sep=%.3f(g=%.3f u=%.3f si=%.3f q8=%.3f d=%.3f) | cur=%.3f pair=%.3f inter=%.3f lut2r=%.3f hyb=%.3f ms | err(int=%.1e lut=%.1e) | repk(int=%.2f lut=%.2f ms)\n",
+               combos[c].count, qg, qu, qd, raw_mb, lut_mb,
+               tg + tu + ts + tq + td, tg, tu, ts, tq, td,
+               ms_cur, ms_pair, ms_inter, ms_lut, ms_iq1m,
+               max_e_int, max_e_lut, inter_repack_ms, lut_repack_ms);
+
+        double wf = (double)combos[c].count / 40.0;
+        w_sep_g += wf * tg; w_sep_u += wf * tu; w_sep_silu += wf * ts; w_sep_q8k += wf * tq; w_sep_d += wf * td;
+        w_fused_cur += wf * ms_cur; w_gu_pair += wf * ms_pair; w_gu_inter += wf * ms_inter;
+        w_lut_all += wf * ms_lut; w_lut_iq1m += wf * ms_iq1m;
+        w_inter_repack += wf * inter_repack_ms; w_lut_repack += wf * lut_repack_ms;
+        w_raw_mb += wf * raw_mb; w_lut_mb += wf * lut_mb; w_iq1m_mb += wf * iq1m_mb;
+
+        free(wg); free(wu); free(wd); free(wgu_inter); free(fg); free(fu); free(fd);
+    }
+
+    printf("\n=== [V10-B WEIGHTED 40-LAYER SUMMARY (per expert / x240 k=6 / x160 k=4)] ===\n");
+    printf("  Separate stage avg   : %.3f ms/exp (gate=%.3f up=%.3f SiLU=%.3f Q8K=%.3f down=%.3f)\n",
+           w_sep_g + w_sep_u + w_sep_silu + w_sep_q8k + w_sep_d, w_sep_g, w_sep_u, w_sep_silu, w_sep_q8k, w_sep_d);
+    printf("  Current fused GU     : %.3f ms/exp  (240=%.1f ms, 160=%.1f ms) | %.2f MB/exp\n",
+           w_fused_cur, w_fused_cur * 240.0, w_fused_cur * 160.0, w_raw_mb);
+    printf("  GU paired (0 repack) : %.3f ms/exp  (%+.1f%%) | %.2f MB/exp\n",
+           w_gu_pair, 100.0 * (w_gu_pair - w_fused_cur) / w_fused_cur, w_raw_mb);
+    printf("  GU interleaved raw   : %.3f ms/exp  (%+.1f%%) | %.2f MB/exp (1T repack=%.2f ms)\n",
+           w_gu_inter, 100.0 * (w_gu_inter - w_fused_cur) / w_fused_cur, w_raw_mb, w_inter_repack);
+    printf("  LUT-Free T2/T3 2-row : %.3f ms/exp  (%+.1f%%, 240=%.1f ms) | %.2f MB/exp (+%.2f MB, 1T repack=%.2f ms)\n",
+           w_lut_all, 100.0 * (w_lut_all - w_fused_cur) / w_fused_cur, w_lut_all * 240.0, w_lut_mb, w_lut_mb - w_raw_mb, w_lut_repack);
+    printf("  Hybrid T2_IQ1M only  : %.3f ms/exp  (%+.1f%%, 240=%.1f ms) | %.2f MB/exp (+%.2f MB)\n",
+           w_lut_iq1m, 100.0 * (w_lut_iq1m - w_fused_cur) / w_fused_cur, w_lut_iq1m * 240.0, w_iq1m_mb, w_iq1m_mb - w_raw_mb);
+
+    free(x_in); free(y_g); free(y_u); free(h_mid); free(y_d); free(y_ref); free(xq_in); free(xq_mid);
+    a78_pool_destroy(&pool);
+}
+
 int main(int argc, char **argv) {
     const char *dir = NULL;
     const char *only = "all";
@@ -1358,6 +1586,7 @@ int main(int argc, char **argv) {
     if (do_all || strcmp(only, "overlap") == 0) run_bench_overlap(&idx, nthreads);
     if (do_all || strcmp(only, "npu") == 0)     run_bench_npu();
     if (do_all || strcmp(only, "npu_iq") == 0)  run_bench_npu_iq(&idx);
+    if (strcmp(only, "mix") == 0)              run_bench_mix(&idx, nthreads);
 
     ds41_gguf_close(&idx);
     printf("\n[DONE] ds41_microbench complete.\n");

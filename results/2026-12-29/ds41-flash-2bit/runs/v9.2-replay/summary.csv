@@ -1,0 +1,9 @@
+commit,case,mode,rep,n_out,decode_ms,tok_s,p95_ms,ssd_bytes,hit_rate,peak_rss,quality_status
+v9.2-replay,ctx_tail_B4,oracle-replay,1,96,52297.5,1.820,1413.7,78101590016,54.10,9511.9,replay
+v9.2-replay,fp32_B1,oracle-replay,1,96,53029.0,1.790,655.1,83198357504,57.70,9512.6,replay
+v9.2-replay,fp32_B4,oracle-replay,1,96,44593.0,2.130,529.9,77841100800,54.20,9514.2,replay
+v9.2-replay,hmx_B1,oracle-replay,1,96,49504.5,1.920,621.9,82879954944,57.90,9514.1,replay
+v9.2-replay,hmx_B2,oracle-replay,1,96,56078.5,1.690,1353.3,81201963008,56.10,9514.4,replay
+v9.2-replay,hmx_B3,oracle-replay,1,96,53646.5,1.770,1366.4,79826493440,54.30,9514.1,replay
+v9.2-replay,hmx_B4,oracle-replay,1,96,52478.0,1.810,1304.2,78267797504,53.90,9514.2,replay
+v9.2-replay,rollback,oracle-replay,1,,,,,,,,replay

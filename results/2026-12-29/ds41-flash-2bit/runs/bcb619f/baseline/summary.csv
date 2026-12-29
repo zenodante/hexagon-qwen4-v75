@@ -1,0 +1,13 @@
+commit,case,mode,rep,n_out,decode_ms,tok_s,p95_ms,ssd_bytes,hit_rate,peak_rss,quality_status
+bcb619f,en,baseline,1,32,14570.0,2.130,,25110000000,60.90,9405.1,ref
+bcb619f,en,baseline,2,32,14771.5,2.100,,25420000000,60.50,9407.9,ref
+bcb619f,en,baseline,3,32,14061.6,2.200,,25110000000,60.70,9408.0,ref
+bcb619f,summary4,baseline,1,96,40213.5,2.360,,49400000000,62.10,9514.1,ref
+bcb619f,summary4,baseline,2,96,39415.5,2.410,,50350000000,61.70,9514.1,ref
+bcb619f,summary4,baseline,3,96,40099.5,2.370,,50350000000,61.90,9514.2,ref
+bcb619f,summary6,baseline,1,96,49932.0,1.900,,82650000000,57.90,9513.8,ref
+bcb619f,summary6,baseline,2,96,49704.0,1.910,,82650000000,58.10,9514.1,ref
+bcb619f,summary6,baseline,3,96,50160.0,1.890,,83600000000,57.70,9514.1,ref
+bcb619f,synth,baseline,1,32,15208.6,2.040,,22630000000,64.70,9805.4,ref
+bcb619f,synth,baseline,2,32,14225.9,2.180,,22630000000,64.80,9805.5,ref
+bcb619f,synth,baseline,3,32,15062.9,2.060,,22630000000,64.60,9805.4,ref

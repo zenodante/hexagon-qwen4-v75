@@ -1,0 +1,20 @@
+Modern edge inference engines for sparse Mixture-of-Experts transformers must balance three constrained hardware resources simultaneously: LPDDR5 memory capacity, PCIe Gen4 storage bandwidth, and heterogeneous compute throughput across big cores, efficiency cores, and vector accelerators. When a 60-billion-parameter model is quantized to 2.1 bits per weight, active expert weights per layer occupy roughly 8.6 megabytes across gate, up, and down projections. Because only 26 of 384 experts per layer fit inside an 8.38 GiB resident RAM cache, cold misses must stream asynchronously via Linux io_uring O_DIRECT while cached hits execute concurrently on ARMv8.2 DOTPROD pipelines.
+
+在边缘设备上部署稀疏混合专家模型时，缓存淘汰策略直接决定了冷读取字节数。单纯的 LRU 队列容易被一次性冷专家冲刷，而结合指数衰减频次与近因加权的 Ghost-LRFU 策略无需额外专家内存即可保留高频热点，将每 token 的 NVMe 读取量降低约 10% 以上。
+
+Benchmark table: Cluster A ran 4 cores at 2400 MHz consuming 6.8 W and sustaining 28.4 GB/s; Cluster B ran 4 cores at 1800 MHz consuming 2.1 W and sustaining 11.2 GB/s; NVMe queue depth 16 achieved 2343 MB/s at 128 KiB aligned transfers with 37.2 C steady die temperature.
+
+```python
+def running_median(values):
+    ordered = []
+    result = []
+    for x in values:
+        idx = 0
+        while idx < len(ordered) and ordered[idx] < x:
+            idx += 1
+        ordered.insert(idx, x)
+        n = len(ordered)
+        mid = n // 2
+        result.append(ordered[mid] if n % 2 == 1 else 0.5 * (ordered[mid - 1] + ordered[mid]))
+    return result
+```

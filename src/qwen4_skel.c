@@ -6006,6 +6006,8 @@ static struct {
     float        tmin[N_HVX_THREADS][Q6_T32_MAX_B];
     int          tmi[N_HVX_THREADS][Q6_T32_MAX_B];
     int          tfill[N_HVX_THREADS][Q6_T32_MAX_B];
+    float       *full_logits;
+    uint32_t     vocab_stride;
 } g_q6t;
 
 __attribute__((noinline))
@@ -6156,6 +6158,9 @@ static void q6_t32_slice_b##NB(int tid, int t0, int t1, int b0) { \
         } \
         const int32_t r0 = row_base + ((tile_off + t) << 5); \
         for (int i = 0; i < (NB); i++) { \
+            if (__builtin_expect(g_q6t.full_logits != 0, 0)) { \
+                *(HVX_Vector *)(g_q6t.full_logits + (size_t)(b0 + i) * g_q6t.vocab_stride + (size_t)r0) = acc[i]; \
+            } \
             float mx = hvx_reduce_max_sf32(acc[i]); \
             if (__builtin_expect(mx > th[i], 0)) { \
                 q6_t32_update_top(tid, b0 + i, r0, acc[i], &th[i]); \
@@ -6204,14 +6209,25 @@ static inline float q6_t32_global_kth(int b, int K) {
 static int run_q6_tile32_dma(const q4_cmd_gemv_t *cmd, uint32_t *out_flush_bytes) {
     const uint32_t gs = cmd->group_size & 0xffu;
     const uint32_t k_req = (cmd->group_size >> 8) & 0xffu;
+    const uint32_t want_full = (cmd->group_size >> 16) & 1u;
     const uint32_t Ktop = (k_req >= 1u && k_req <= Q4_LM_TOPK) ? k_req : Q4_LM_TOPK;
     const uint32_t K  = cmd->in_dim;
     const uint32_t B  = cmd->batch ? cmd->batch : 1u;
     const uint32_t nm = cmd->n_mats;
     if (gs != 64u || K < 256u || K > 8192u || (K & 255u) != 0u ||
         B < 1u || B > Q6_T32_MAX_B || nm < 1u || nm > 4u) return 0;
+    uint32_t tot_vocab = 0u;
     for (uint32_t m = 0; m < nm; m++) {
         if (!cmd->mats[m].w_va || cmd->mats[m].out_dim == 0u || (cmd->mats[m].out_dim & 31u) != 0u) return 0;
+        uint32_t end_r = cmd->mats[m].s_va + cmd->mats[m].out_dim;
+        if (end_r > tot_vocab) tot_vocab = end_r;
+    }
+    if (want_full && B == 1u && (cmd->mats[0].y_off + 4096u + tot_vocab * 4u) <= Q4_NPU_IO_TOTAL) {
+        g_q6t.full_logits  = (float *)(g_io_base + cmd->mats[0].y_off + 4096u);
+        g_q6t.vocab_stride = tot_vocab;
+    } else {
+        g_q6t.full_logits  = 0;
+        g_q6t.vocab_stride = 0u;
     }
     size_t scratch_size = 0;
     uint8_t *scratch = vtcm_dma_scratch(&scratch_size);
@@ -6338,7 +6354,12 @@ static int run_q6_tile32_dma(const q4_cmd_gemv_t *cmd, uint32_t *out_flush_bytes
             dst[j + 1] = key;
         }
     }
-    *out_flush_bytes = (B * Q4_LM_TOPK * (uint32_t)sizeof(q4_top_ent_t) + 127u) & ~127u;
+    if (g_q6t.full_logits) {
+        *out_flush_bytes = 4096u + ((tot_vocab * 4u + 127u) & ~127u);
+        g_q6t.full_logits = 0;
+    } else {
+        *out_flush_bytes = (B * Q4_LM_TOPK * (uint32_t)sizeof(q4_top_ent_t) + 127u) & ~127u;
+    }
     return 1;
 }
 

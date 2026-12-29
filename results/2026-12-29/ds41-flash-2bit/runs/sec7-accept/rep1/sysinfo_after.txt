@@ -1,0 +1,42 @@
+=== SYSINFO after 2026-12-29T21:18:35+00:00 ===
+cpu0: cur=1420800 min=902400 max=2112000 gov=schedutil
+cpu1: cur=1497600 min=902400 max=2112000 gov=schedutil
+cpu2: cur=940800 min=940800 max=2361600 gov=ondemand
+cpu3: cur=940800 min=940800 max=2361600 gov=ondemand
+cpu4: cur=1382400 min=844800 max=1958400 gov=schedutil
+cpu5: cur=1382400 min=844800 max=1958400 gov=schedutil
+cpu6: cur=1459200 min=844800 max=1958400 gov=schedutil
+cpu7: cur=1459200 min=844800 max=1958400 gov=schedutil
+tz cpu-1-0-0-thermal: 38800
+tz cpu-1-0-1-thermal: 38400
+tz cpu-1-1-1-thermal: 38000
+tz cpu-1-2-1-thermal: 38400
+tz cpu-1-3-1-thermal: 38400
+tz nsp-0-0-1-thermal: 38000
+tz nsp-0-1-1-thermal: 38000
+tz cpu-1-1-0-thermal: 38000
+tz nsp-0-2-1-thermal: 38000
+tz ddrss-1-thermal: 38000
+tz cpuss-1-1-thermal: 38400
+tz cpu-0-0-0-thermal: 38000
+tz cpu-0-1-0-thermal: 37700
+tz cpu-1-2-0-thermal: 38800
+tz cpu-0-2-0-thermal: 37300
+tz cpu-0-3-0-thermal: 37700
+tz gpuss-0-thermal: 38000
+tz cpuss-0-0-thermal: 37700
+tz cpu-0-0-1-thermal: 37900
+tz cpu-1-3-0-thermal: 38800
+tz cpu-0-1-1-thermal: 39000
+tz cpu-0-2-1-thermal: 38300
+tz cpu-0-3-1-thermal: 38300
+tz gpuss-1-thermal: 38300
+tz cpuss-0-1-thermal: 38600
+tz nsp-0-0-0-thermal: 38000
+tz nsp-0-1-0-thermal: 38000
+tz nsp-0-2-0-thermal: 37700
+tz ddrss-0-thermal: 38400
+tz cpuss-1-0-thermal: 38000
+               total        used        free      shared  buff/cache   available
+Mem:           15284        1267       13820          71         509       14017
+Swap:              0           0           0
