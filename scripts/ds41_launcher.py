@@ -5,10 +5,10 @@ for Arduino VENTUNO Q (Qualcomm QCS8275 / Hexagon v75).
 
 Modeled directly after qwen4_launcher.py (`./qwen4-serve`).
 Zero-dependency Python 3 TUI & CLI launcher for `ds41_ventuno --serve`:
-  - Interactive menu to select Standard (k=6 lossless) or Fast (Dynamic k=0.70) mode
+  - Interactive menu to select Fast (Recommended), Standard (k=6 lossless), or Turbo (Fixed k=3)
   - OpenAI-compatible API (/v1/models, /v1/chat/completions, /v1/status, /v1/mode, /v1/stop, /v1/reset)
   - Built-in Web Chat UI at http://<host>:<port>/ with live mode switcher
-  - Non-interactive CLI launch (--preset standard|fast|fast-k4|turbo-k3|v8d-baseline) & --dry-run
+  - Non-interactive CLI launch (--preset fast|standard|turbo-k3) & --dry-run
 """
 
 from __future__ import annotations
@@ -76,22 +76,43 @@ class Preset:
     pipe_hmx_mqa: bool
     a55_min_k: int
     a55_smart: int = 0
+    a55_part_gu: int = 0
+    a55_part_gu_mode: int = 1
     dyn_k_min: int = 2
     layer_dyn_k: str = ""
     cold4_relax: float = 0.0
     cold4_layers: str = ""
     lookahead: int = 0
-    cache_mb: int = 8750
+    cache_mb: int = 8580
     prefill_macro: int = 2048
 
+
+FAST_PRESET = Preset(
+    key="fast",
+    mode_flag="fast",
+    title="Fast (Recommended)",
+    menu_name="Deterministic 3.0+ tok/s, best speed/quality",
+    summary="Layer-wise deterministic routing + A55 partial gate/up work-stealing + GGUF BPE + suffix macro-prefill + head busy-spin.",
+    detail_line="avg_k~3.40   ·   3.0+ tok/s   ·   0.33 GB/tok SSD   ·   Routing Deterministic",
+    decode_top_k=6,
+    decode_dyn_k=0.0,
+    cache_policy="lrfu",
+    pipe_hmx_mqa=True,
+    a55_min_k=3,
+    a55_smart=2,
+    a55_part_gu=9,
+    a55_part_gu_mode=2,
+    dyn_k_min=3,
+    layer_dyn_k="default=0.68,0-4=k3,5-9=0.66,15-19=k3,25-34=k3,35-39=k4",
+)
 
 STANDARD_PRESET = Preset(
     key="standard",
     mode_flag="standard",
     title="Standard (k=6 lossless)",
-    menu_name="Full 6-expert lossless routing",
-    summary="Full 6-expert lossless routing + Ghost-LRFU + Pipelined HMX MQA + V12 Prefill QFix. Best for maximum accuracy.",
-    detail_line="k=6 lossless   ·   ~2.0-2.2 tok/s   ·   0.61-0.69 GB/tok SSD   ·   Engram ON",
+    menu_name="Full 6-expert lossless routing, max accuracy",
+    summary="Full 6-expert lossless routing + Ghost-LRFU + Pipelined HMX MQA + GGUF BPE + suffix macro-prefill. Best for maximum accuracy.",
+    detail_line="k=6 lossless   ·   ~2.05-2.12 tok/s   ·   0.61-0.69 GB/tok SSD   ·   Engram ON",
     decode_top_k=6,
     decode_dyn_k=0.0,
     cache_policy="lrfu",
@@ -99,120 +120,30 @@ STANDARD_PRESET = Preset(
     a55_min_k=5,
 )
 
-FAST_PRESET = Preset(
-    key="fast",
-    mode_flag="fast",
-    title="Fast V13 (Deterministic)",
-    menu_name="V13 deterministic 3+ tok/s (Recommended)",
-    summary="V13 deterministic routing + SDK Hexagon NPU power lock + A55 partial gate/up work-stealing + GGUF BPE + suffix macro-prefill.",
-    detail_line="V13-Fast (avg_k~3.40)   ·   3.0+ tok/s   ·   0.33 GB/tok SSD   ·   Routing Deterministic",
-    decode_top_k=6,
+TURBO_PRESET = Preset(
+    key="turbo-k3",
+    mode_flag="turbo-k3",
+    title="Turbo (Fixed k=3)",
+    menu_name="Fixed 3-expert routing, peak decode speed",
+    summary="Fixed k=3 decode + A55 partial gate/up work-stealing + GGUF BPE + suffix macro-prefill for maximum speed.",
+    detail_line="fixed k=3   ·   ~3.2+ tok/s   ·   0.24 GB/tok SSD   ·   Speed priority",
+    decode_top_k=3,
     decode_dyn_k=0.0,
     cache_policy="lrfu",
     pipe_hmx_mqa=True,
     a55_min_k=3,
     a55_smart=2,
-    dyn_k_min=3,
-    layer_dyn_k="default=0.68,0-4=k3,5-9=0.66,15-19=k3,25-34=k3,35-39=k4",
+    a55_part_gu=9,
+    a55_part_gu_mode=2,
 )
 
 MENU_PRESETS: Tuple[Preset, ...] = (
-    STANDARD_PRESET,
     FAST_PRESET,
+    STANDARD_PRESET,
+    TURBO_PRESET,
 )
 
-CLI_PRESETS: Tuple[Preset, ...] = (
-    Preset(
-        key="fast-v12",
-        mode_flag="fast-v12",
-        title="Fast V12 (Rollback)",
-        menu_name="V12 Fast rollback (no A55 partial gate/up)",
-        summary="V12 layer-wise deterministic routing without A55 partial gate/up work-stealing (rollback reference).",
-        detail_line="V12-det rollback   ·   ~2.9 tok/s   ·   0.33 GB/tok SSD   ·   Routing Deterministic",
-        decode_top_k=6,
-        decode_dyn_k=0.0,
-        cache_policy="lrfu",
-        pipe_hmx_mqa=True,
-        a55_min_k=3,
-        a55_smart=2,
-        dyn_k_min=3,
-        layer_dyn_k="default=0.68,0-4=k3,5-9=0.66,15-19=k3,25-34=k3,35-39=k4",
-    ),
-    Preset(
-        key="fast-cold4",
-        mode_flag="fast-cold4",
-        title="Fast-Cold4 (3+ tok/s, Cache-Aware)",
-        menu_name="V12 cache-aware 3+ tok/s (Non-deterministic)",
-        summary="V12 layer-wise routing + cold-4th relax=0.08 on L5-14,20-24 (3.07 tok/s, holdout dNLL +1.28%; cache-state dependent).",
-        detail_line="V12-cold4 (avg_k~3.35)   ·   ~3.07 tok/s   ·   0.27 GB/tok SSD   ·   Cache-Aware",
-        decode_top_k=6,
-        decode_dyn_k=0.0,
-        cache_policy="lrfu",
-        pipe_hmx_mqa=True,
-        a55_min_k=3,
-        a55_smart=2,
-        dyn_k_min=3,
-        layer_dyn_k="default=0.68,0-4=k3,15-19=k3,25-34=k3,35-39=k4",
-        cold4_relax=0.08,
-        cold4_layers="5-14,20-24",
-    ),
-    Preset(
-        key="fast-v11",
-        mode_flag="fast-v11",
-        title="Fast V11 (Global dyn 0.70 Rollback)",
-        menu_name="V11 global dynamic routing (Rollback reference)",
-        summary="V11 global dynamic k=0.70 (k in {2,3,4,6}, avg_k~3.82, ~2.67-2.78 tok/s; rollback reference).",
-        detail_line="V11 dyn_k=0.70   ·   ~2.70 tok/s   ·   0.33-0.37 GB/tok SSD   ·   Rollback ref",
-        decode_top_k=6,
-        decode_dyn_k=0.70,
-        cache_policy="lrfu",
-        pipe_hmx_mqa=True,
-        a55_min_k=3,
-    ),
-    Preset(
-        key="fast-k4",
-        mode_flag="fast-k4",
-        title="Fast Fixed k=4",
-        menu_name="Fixed 4-expert decode",
-        summary="Fixed k=4 decode after k=6 prefill (~2.69 tok/s, 0.36 GB/tok SSD).",
-        detail_line="fixed k=4   ·   ~2.69 tok/s   ·   0.36 GB/tok SSD   ·   Engram ON",
-        decode_top_k=4,
-        decode_dyn_k=0.0,
-        cache_policy="lrfu",
-        pipe_hmx_mqa=True,
-        a55_min_k=3,
-        a55_smart=2,
-    ),
-    Preset(
-        key="turbo-k3",
-        mode_flag="turbo-k3",
-        title="Turbo Fixed k=3 (Speed Priority)",
-        menu_name="Fixed 3-expert peak speed",
-        summary="Fixed k=3 decode for peak speed (~3.18 tok/s, 0.24 GB/tok SSD; holdout dNLL +4.62%).",
-        detail_line="fixed k=3   ·   ~3.18 tok/s   ·   0.24 GB/tok SSD   ·   Speed priority",
-        decode_top_k=3,
-        decode_dyn_k=0.0,
-        cache_policy="lrfu",
-        pipe_hmx_mqa=True,
-        a55_min_k=3,
-        a55_smart=2,
-    ),
-    Preset(
-        key="v8d-baseline",
-        mode_flag="v8d-baseline",
-        title="V8d Baseline (Rollback Reference)",
-        menu_name="V8d frozen Anchor+LRU baseline",
-        summary="Exact V8d Anchor+LRU k=6 flags without Ghost-LRFU or pipelined HMX MQA (rollback / A-B testing).",
-        detail_line="k=6 Anchor+LRU   ·   ~1.84 tok/s   ·   0.78 GB/tok SSD   ·   V8d baseline",
-        decode_top_k=6,
-        decode_dyn_k=0.0,
-        cache_policy="alru",
-        pipe_hmx_mqa=False,
-        a55_min_k=5,
-    ),
-)
-
-PRESET_BY_KEY: Dict[str, Preset] = {p.key: p for p in (*MENU_PRESETS, *CLI_PRESETS)}
+PRESET_BY_KEY: Dict[str, Preset] = {p.key: p for p in MENU_PRESETS}
 MENU_KEYS: Dict[str, Preset] = {str(i): p for i, p in enumerate(MENU_PRESETS, 1)}
 CTX_OPTIONS: Tuple[int, ...] = (4096, 8192, 16384)
 DEFAULT_MODEL_NAME = "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS"
@@ -228,7 +159,7 @@ class LaunchConfig:
     port: int = 8765
     bind: str = "127.0.0.1"
     ctx: int = 4096
-    cache_mb: int = 8750
+    cache_mb: int = 8580
     engram: bool = True
 
 
@@ -388,6 +319,9 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
         "--pipe-hmx-mqa" if p.pipe_hmx_mqa else "--no-pipe-hmx-mqa",
         "--a55-min-k", str(p.a55_min_k),
         "--a55-smart", str(p.a55_smart),
+        "--a55-part-gu", str(p.a55_part_gu),
+        "--a55-part-gu-mode", str(p.a55_part_gu_mode),
+        "--npu-head-spin",
         "--dyn-k-min", str(p.dyn_k_min),
         "--lookahead", str(p.lookahead),
     ]
@@ -514,12 +448,12 @@ def run_interactive_menu(cfg: LaunchConfig) -> bool:
             render_tui(cfg, errs, notice, tty_mode)
             notice = ""
             if tty_mode:
-                print("\n  1-2 or Up/Down to select   ·   Enter to start", flush=True)
+                print("\n  1-3 or Up/Down to select   ·   Enter to start", flush=True)
                 key = read_key()
                 if len(key) == 1:
                     key = key.lower()
             else:
-                key = input("Select 1 (Standard) or 2 (Fast) [Enter for current, q to quit]: ").strip().lower()
+                key = input("Select 1 (Fast), 2 (Standard), or 3 (Turbo) [Enter for current, q to quit]: ").strip().lower()
                 key = key or "ENTER"
 
             if key in ("q", "ESC", "CTRL_C"):
@@ -664,18 +598,18 @@ def launch_server(cfg: LaunchConfig, dry_run: bool = False) -> int:
 
 def parse_args(argv: List[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="Serve DeepSeek-V4.1-Flash-1214 (2-bit) on Arduino VENTUNO Q with Standard / Fast mode menu.",
+        description="Serve DeepSeek-V4.1-Flash-1214 (2-bit) on Arduino VENTUNO Q with interactive mode menu.",
     )
-    ap.add_argument("--menu", action="store_true", help="Open interactive mode selector (Standard / Fast)")
+    ap.add_argument("--menu", action="store_true", help="Open interactive mode selector (Fast / Standard / Turbo)")
     ap.add_argument("--preset", choices=list(PRESET_BY_KEY.keys()),
-                    help="Launch directly in a mode: standard, fast, fast-cold4, fast-v11, fast-k4, turbo-k3, v8d-baseline")
-    ap.add_argument("--list", action="store_true", help="List menu modes and additional command-line presets")
+                    help="Launch directly in a mode: fast, standard, or turbo-k3")
+    ap.add_argument("--list", action="store_true", help="List available server modes")
     ap.add_argument("--dir", dest="model_dir", help="Model directory containing GGUF shards + ds41_dense_t32.bin")
     ap.add_argument("--bin-dir", dest="bin_dir", help="Directory containing ds41_ventuno and libqwen4_skel.so")
     ap.add_argument("--port", type=int, default=8765, help="HTTP/SSE server port (default: 8765)")
     ap.add_argument("--bind", default="127.0.0.1", help="Bind IP address (default: 127.0.0.1; use 0.0.0.0 for LAN)")
     ap.add_argument("--ctx", type=int, default=4096, help="Max KV context length (default: 4096)")
-    ap.add_argument("--cache-mb", type=int, default=8750, help="Expert RAM cache budget in MiB (default: 8750)")
+    ap.add_argument("--cache-mb", type=int, default=8580, help="Expert RAM cache budget in MiB (default: 8580)")
     ap.add_argument("--no-engram", action="store_true", help="Disable Engram lookup tables")
     ap.add_argument("--dry-run", action="store_true", help="Print resolved launch command without running")
     return ap.parse_args(argv)
@@ -685,17 +619,13 @@ def main(argv: List[str]) -> int:
     args = parse_args(argv)
 
     if args.list:
-        print("Menu modes (./ds41-serve --menu)")
+        print("Server modes (./ds41-serve --menu)")
         for key, preset in MENU_KEYS.items():
             print(f"  [{key}] {preset.title:<26} {preset.menu_name}   --preset {preset.key}")
             print(f"      {preset.summary}")
-        print("\nAdditional command-line presets")
-        for preset in CLI_PRESETS:
-            print(f"  --preset {preset.key:<16} {preset.title}")
-            print(f"      {preset.summary}")
         return 0
 
-    preset = PRESET_BY_KEY[args.preset] if args.preset else STANDARD_PRESET
+    preset = PRESET_BY_KEY[args.preset] if args.preset else FAST_PRESET
     cfg = LaunchConfig(
         preset=preset,
         bin_dir=detect_bin_dir(args.bin_dir),

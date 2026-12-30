@@ -12,16 +12,13 @@
 
 ### Quick Start on VENTUNO Q
 ```bash
-# Interactive English TUI mode menu (0 CJK: Standard k=6 / V13 Fast / Rollbacks)
+# Interactive English TUI mode menu (0 CJK: Fast / Standard / Turbo)
 ./ds41-serve --menu
 
-# Direct CLI presets (with full rollback options)
-./ds41-serve --preset standard      # Exact k=6 lossless (~2.05-2.12 tok/s)
-./ds41-serve --preset fast          # V13 Fast: A55 PartGU 9/9 m2 + GGUF BPE + Suffix Macro + head-spin (~3.05-3.08 tok/s)
-./ds41-serve --preset fast-v12      # V12 Strictly Deterministic Fast rollback (~2.93 tok/s)
-./ds41-serve --preset fast-cold4    # V12 Cache-Aware Fast (non-deterministic)
-./ds41-serve --preset fast-v11      # V11 global dyn 0.70 rollback reference
-./ds41-serve --preset v8d-baseline  # V8d frozen Anchor+LRU rollback reference
+# Direct CLI presets
+./ds41-serve --preset fast          # Fast (Recommended): deterministic routing + A55 PartGU 9/9 m2 + GGUF BPE + Suffix Macro (~3.05-3.08 tok/s)
+./ds41-serve --preset standard      # Standard (k=6 lossless): full 6-expert routing (~2.05-2.12 tok/s)
+./ds41-serve --preset turbo-k3      # Turbo (Fixed k=3): peak decode speed (~3.2+ tok/s)
 ```
 - **Embedded HTTP/SSE Server (`http://127.0.0.1:8765`, V13 verified in [runs/v13-server/server_test.log](runs/v13-server/server_test.log))**:
   - 100% English Web Chat UI (`GET /`, `CJK_chars=0`) & English TUI (`ds41_launcher.py`, `CJK_chars=0`).

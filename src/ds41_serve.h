@@ -141,13 +141,15 @@ static int ds41_parse_mode_preset(const char *name, ds41_mode_cfg_t *out) {
     }
     if (strcmp(name, "turbo-k3") == 0 || strcmp(name, "turbo_k3") == 0 || strcmp(name, "k3") == 0) {
         snprintf(out->name, sizeof(out->name), "turbo-k3");
-        out->decode_top_k = 3;
-        out->decode_dyn_k = 0.0f;
-        out->a55_min_k    = 3;
-        out->a55_smart    = 2;
-        out->cache_policy = 1;
-        out->pipe_hmx_mqa = 1;
-        out->lookahead    = 0;
+        out->decode_top_k     = 3;
+        out->decode_dyn_k     = 0.0f;
+        out->a55_min_k        = 3;
+        out->a55_smart        = 2;
+        out->a55_part_gu      = 9;
+        out->a55_part_gu_mode = 2;
+        out->cache_policy     = 1;
+        out->pipe_hmx_mqa     = 1;
+        out->lookahead        = 0;
         return 0;
     }
     if (strcmp(name, "v8d") == 0 || strcmp(name, "v8d-baseline") == 0 || strcmp(name, "baseline") == 0) {
@@ -907,13 +909,9 @@ static const char DS41_WEB_UI_HTML[] =
 "  <div class=\"brand\"><h1>VENTUNO Q · DeepSeek-V4.1-Flash (2-bit)</h1><span id=\"modeBadge\" class=\"badge\">loading...</span></div>\n"
 "  <div class=\"controls\">\n"
 "    <label>Mode <select id=\"modeSel\">\n"
+"      <option value=\"fast\">Fast (Recommended, 3.0+ tok/s)</option>\n"
 "      <option value=\"standard\">Standard (k=6 lossless)</option>\n"
-"      <option value=\"fast\">Fast V13 (Deterministic, 3+ tok/s)</option>\n"
-"      <option value=\"fast-v12\">Fast V12 (Rollback, no PartGU)</option>\n"
-"      <option value=\"fast-cold4\">Fast-Cold4 (Cache-aware)</option>\n"
-"      <option value=\"fast-v11\">Fast-V11 (Rollback dyn 0.70)</option>\n"
-"      <option value=\"fast-k4\">Fast-k4 (Fixed k=4)</option>\n"
-"      <option value=\"turbo-k3\">Turbo-k3 (Peak speed)</option>\n"
+"      <option value=\"turbo-k3\">Turbo (Fixed k=3, Peak Speed)</option>\n"
 "    </select></label>\n"
 "    <label><input type=\"checkbox\" id=\"thinkChk\"> Think</label>\n"
 "    <label>Max <input type=\"number\" id=\"maxTok\" value=\"512\" min=\"16\" max=\"3072\" style=\"width:68px\"></label>\n"
@@ -936,7 +934,7 @@ static const char DS41_WEB_UI_HTML[] =
 "async function refreshStatus(){\n"
 "  try{\n"
 "    const r=await fetch('/v1/status'),d=await r.json();\n"
-"    document.getElementById('modeBadge').textContent=d.mode+(d.cold4_relax>0?' (cache-aware)':(d.layer_dyn_k?(d.a55_part_gu>0?' (V13-det)':' (V12-det)'):(d.decode_dyn_k>0?(' (dyn '+d.decode_dyn_k.toFixed(2)+')'):(' (k='+d.decode_top_k+')'))));\n"
+"    document.getElementById('modeBadge').textContent=d.mode+(d.layer_dyn_k?' (det)':(' (k='+d.decode_top_k+')'));\n"
 "    if([...modeSel.options].some(o=>o.value===d.mode))modeSel.value=d.mode;\n"
 "    document.getElementById('stState').textContent=d.busy?'Generating...':'Ready (Engram '+(d.engram?'ON':'OFF')+')';\n"
 "    document.getElementById('stTps').textContent=d.last_tok_s>0?(d.last_tok_s.toFixed(2)+' tok/s'):'-';\n"
@@ -1473,11 +1471,9 @@ static void *ds41_client_thread(void *arg) {
         snprintf(js, sizeof(js),
             "{\"object\":\"list\",\"data\":["
             "{\"id\":\"deepseek-v4.1-flash\",\"object\":\"model\",\"owned_by\":\"ventuno-q\",\"active_mode\":\"%s\"},"
-            "{\"id\":\"deepseek-v4.1-flash-standard\",\"object\":\"model\",\"owned_by\":\"ventuno-q\",\"mode\":\"standard\"},"
             "{\"id\":\"deepseek-v4.1-flash-fast\",\"object\":\"model\",\"owned_by\":\"ventuno-q\",\"mode\":\"fast\"},"
-            "{\"id\":\"deepseek-v4.1-flash-fast-v12\",\"object\":\"model\",\"owned_by\":\"ventuno-q\",\"mode\":\"fast-v12\"},"
-            "{\"id\":\"deepseek-v4.1-flash-fast-cold4\",\"object\":\"model\",\"owned_by\":\"ventuno-q\",\"mode\":\"fast-cold4\",\"deterministic\":false},"
-            "{\"id\":\"deepseek-v4.1-flash-fast-v11\",\"object\":\"model\",\"owned_by\":\"ventuno-q\",\"mode\":\"fast-v11\"}"
+            "{\"id\":\"deepseek-v4.1-flash-standard\",\"object\":\"model\",\"owned_by\":\"ventuno-q\",\"mode\":\"standard\"},"
+            "{\"id\":\"deepseek-v4.1-flash-turbo-k3\",\"object\":\"model\",\"owned_by\":\"ventuno-q\",\"mode\":\"turbo-k3\"}"
             "]}", cur_mode);
         ds41_send_json(cfd, 200, js);
     } else if (strncmp(req, "GET /v1/status", 14) == 0 || strncmp(req, "GET /health", 11) == 0) {
@@ -1547,7 +1543,7 @@ static void *ds41_client_thread(void *arg) {
         ds41_mode_cfg_t nm;
         if (!ds41_json_get_str(body, "mode", mname, sizeof(mname)) ||
             ds41_parse_mode_preset(mname, &nm) != 0) {
-            ds41_send_json(cfd, 400, "{\"error\":\"Invalid mode; expected standard, fast, fast-cold4, fast-v11, fast-k4, turbo-k3, or v8d-baseline\"}");
+            ds41_send_json(cfd, 400, "{\"error\":\"Invalid mode; expected fast, standard, or turbo-k3\"}");
         } else {
             pthread_mutex_lock(&S->mu);
             if (S->busy) {
