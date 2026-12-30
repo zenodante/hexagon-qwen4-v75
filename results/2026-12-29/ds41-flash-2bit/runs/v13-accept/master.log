@@ -1,0 +1,56 @@
+=== [0] Thermal Steady-State Warmup (64 steps) ===
+=== [1] Core Order-Balanced 3-Rep Acceptance (4 tasks x 4 modes x 3 reps x 256 tok = 255 steps) ===
+[core en_qa v12_fast r1 p1] wall=118.47s rc=0 |   Decode  (256 tok, 255 steps): 336.7 ms/tok -> 2.97 tok/s | Cache hit=73.3% (25655/35021) | SSD=0.32 GB/tok
+[core en_qa v13_pwr r1 p2] wall=121.21s rc=0 |   Decode  (256 tok, 255 steps): 344.8 ms/tok -> 2.90 tok/s | Cache hit=73.6% (25810/35064) | SSD=0.31 GB/tok
+[core en_qa v13_partgu r1 p3] wall=116.72s rc=0 |   Decode  (256 tok, 255 steps): 329.0 ms/tok -> 3.04 tok/s | Cache hit=69.3% (24264/35024) | SSD=0.37 GB/tok
+[core en_qa v13_fast r1 p4] wall=145.41s rc=0 |   Decode  (256 tok, 255 steps): 439.9 ms/tok -> 2.27 tok/s | Cache hit=69.4% (24275/34998) | SSD=0.36 GB/tok
+[core en_qa v13_partgu r2 p1] wall=117.30s rc=0 |   Decode  (256 tok, 255 steps): 324.1 ms/tok -> 3.09 tok/s | Cache hit=73.7% (25821/35018) | SSD=0.31 GB/tok
+[core en_qa v13_fast r2 p2] wall=117.46s rc=0 |   Decode  (256 tok, 255 steps): 334.8 ms/tok -> 2.99 tok/s | Cache hit=70.6% (24703/34977) | SSD=0.35 GB/tok
+[core en_qa v12_fast r2 p3] wall=120.07s rc=0 |   Decode  (256 tok, 255 steps): 342.9 ms/tok -> 2.92 tok/s | Cache hit=74.5% (26098/35015) | SSD=0.30 GB/tok
+[core en_qa v13_pwr r2 p4] wall=121.46s rc=0 |   Decode  (256 tok, 255 steps): 348.9 ms/tok -> 2.87 tok/s | Cache hit=71.1% (24909/35049) | SSD=0.34 GB/tok
+[core en_qa v13_fast r3 p1] wall=119.61s rc=0 |   Decode  (256 tok, 255 steps): 339.1 ms/tok -> 2.95 tok/s | Cache hit=68.6% (23990/34993) | SSD=0.37 GB/tok
+[core en_qa v13_partgu r3 p2] wall=116.04s rc=0 |   Decode  (256 tok, 255 steps): 327.5 ms/tok -> 3.05 tok/s | Cache hit=70.7% (24702/34922) | SSD=0.35 GB/tok
+[core en_qa v13_pwr r3 p3] wall=119.43s rc=0 |   Decode  (256 tok, 255 steps): 340.3 ms/tok -> 2.94 tok/s | Cache hit=70.5% (24653/34978) | SSD=0.35 GB/tok
+[core en_qa v12_fast r3 p4] wall=119.19s rc=0 |   Decode  (256 tok, 255 steps): 340.0 ms/tok -> 2.94 tok/s | Cache hit=71.3% (24987/35022) | SSD=0.34 GB/tok
+[core zh_qa v12_fast r1 p1] wall=120.20s rc=0 |   Decode  (256 tok, 255 steps): 333.8 ms/tok -> 3.00 tok/s | Cache hit=74.5% (26074/34997) | SSD=0.30 GB/tok
+[core zh_qa v13_pwr r1 p2] wall=119.04s rc=0 |   Decode  (256 tok, 255 steps): 334.6 ms/tok -> 2.99 tok/s | Cache hit=73.9% (25820/34952) | SSD=0.31 GB/tok
+[core zh_qa v13_partgu r1 p3] wall=114.19s rc=0 |   Decode  (256 tok, 255 steps): 314.7 ms/tok -> 3.18 tok/s | Cache hit=75.1% (26166/34847) | SSD=0.29 GB/tok
+[core zh_qa v13_fast r1 p4] wall=115.12s rc=0 |   Decode  (256 tok, 255 steps): 315.5 ms/tok -> 3.17 tok/s | Cache hit=75.3% (26218/34823) | SSD=0.29 GB/tok
+[core zh_qa v13_partgu r2 p1] wall=118.19s rc=0 |   Decode  (256 tok, 255 steps): 328.2 ms/tok -> 3.05 tok/s | Cache hit=73.4% (25631/34932) | SSD=0.31 GB/tok
+[core zh_qa v13_fast r2 p2] wall=116.59s rc=0 |   Decode  (256 tok, 255 steps): 323.0 ms/tok -> 3.10 tok/s | Cache hit=75.0% (26117/34824) | SSD=0.29 GB/tok
+[core zh_qa v12_fast r2 p3] wall=119.62s rc=0 |   Decode  (256 tok, 255 steps): 331.6 ms/tok -> 3.02 tok/s | Cache hit=74.7% (26064/34884) | SSD=0.30 GB/tok
+[core zh_qa v13_pwr r2 p4] wall=119.69s rc=0 |   Decode  (256 tok, 255 steps): 334.4 ms/tok -> 2.99 tok/s | Cache hit=75.2% (26232/34871) | SSD=0.29 GB/tok
+[core zh_qa v13_fast r3 p1] wall=117.24s rc=0 |   Decode  (256 tok, 255 steps): 324.4 ms/tok -> 3.08 tok/s | Cache hit=74.7% (26003/34822) | SSD=0.30 GB/tok
+[core zh_qa v13_partgu r3 p2] wall=114.19s rc=0 |   Decode  (256 tok, 255 steps): 313.4 ms/tok -> 3.19 tok/s | Cache hit=75.9% (26520/34935) | SSD=0.28 GB/tok
+[core zh_qa v13_pwr r3 p3] wall=118.21s rc=0 |   Decode  (256 tok, 255 steps): 330.9 ms/tok -> 3.02 tok/s | Cache hit=74.7% (25977/34763) | SSD=0.30 GB/tok
+[core zh_qa v12_fast r3 p4] wall=119.80s rc=0 |   Decode  (256 tok, 255 steps): 331.8 ms/tok -> 3.01 tok/s | Cache hit=75.1% (26169/34867) | SSD=0.29 GB/tok
+[core num_summary v12_fast r1 p1] wall=131.07s rc=0 |   Decode  (256 tok, 255 steps): 353.2 ms/tok -> 2.83 tok/s | Cache hit=71.0% (24936/35130) | SSD=0.35 GB/tok
+[core num_summary v13_pwr r1 p2] wall=130.19s rc=0 |   Decode  (256 tok, 255 steps): 351.9 ms/tok -> 2.84 tok/s | Cache hit=70.7% (24847/35130) | SSD=0.35 GB/tok
+[core num_summary v13_partgu r1 p3] wall=127.41s rc=0 |   Decode  (256 tok, 255 steps): 337.4 ms/tok -> 2.96 tok/s | Cache hit=70.9% (24908/35150) | SSD=0.35 GB/tok
+[core num_summary v13_fast r1 p4] wall=123.98s rc=0 |   Decode  (256 tok, 255 steps): 328.4 ms/tok -> 3.04 tok/s | Cache hit=71.0% (24962/35140) | SSD=0.35 GB/tok
+[core num_summary v13_partgu r2 p1] wall=123.85s rc=0 |   Decode  (256 tok, 255 steps): 329.8 ms/tok -> 3.03 tok/s | Cache hit=70.9% (24902/35127) | SSD=0.35 GB/tok
+[core num_summary v13_fast r2 p2] wall=123.72s rc=0 |   Decode  (256 tok, 255 steps): 327.6 ms/tok -> 3.05 tok/s | Cache hit=71.2% (25017/35130) | SSD=0.34 GB/tok
+[core num_summary v12_fast r2 p3] wall=129.80s rc=0 |   Decode  (256 tok, 255 steps): 351.5 ms/tok -> 2.85 tok/s | Cache hit=71.0% (24955/35126) | SSD=0.35 GB/tok
+[core num_summary v13_pwr r2 p4] wall=130.37s rc=0 |   Decode  (256 tok, 255 steps): 353.2 ms/tok -> 2.83 tok/s | Cache hit=70.7% (24844/35138) | SSD=0.35 GB/tok
+[core num_summary v13_fast r3 p1] wall=124.79s rc=0 |   Decode  (256 tok, 255 steps): 327.7 ms/tok -> 3.05 tok/s | Cache hit=71.0% (24933/35130) | SSD=0.35 GB/tok
+[core num_summary v13_partgu r3 p2] wall=124.62s rc=0 |   Decode  (256 tok, 255 steps): 327.7 ms/tok -> 3.05 tok/s | Cache hit=71.2% (25010/35145) | SSD=0.34 GB/tok
+[core num_summary v13_pwr r3 p3] wall=130.46s rc=0 |   Decode  (256 tok, 255 steps): 352.6 ms/tok -> 2.84 tok/s | Cache hit=70.9% (24924/35150) | SSD=0.35 GB/tok
+[core num_summary v12_fast r3 p4] wall=128.03s rc=0 |   Decode  (256 tok, 255 steps): 345.0 ms/tok -> 2.90 tok/s | Cache hit=70.7% (24835/35136) | SSD=0.35 GB/tok
+[core code_gen v12_fast r1 p1] wall=128.85s rc=0 |   Decode  (256 tok, 255 steps): 340.2 ms/tok -> 2.94 tok/s | Cache hit=74.0% (25710/34763) | SSD=0.31 GB/tok
+[core code_gen v13_pwr r1 p2] wall=130.44s rc=0 |   Decode  (256 tok, 255 steps): 347.0 ms/tok -> 2.88 tok/s | Cache hit=74.1% (25753/34742) | SSD=0.30 GB/tok
+[core code_gen v13_partgu r1 p3] wall=127.11s rc=0 |   Decode  (256 tok, 255 steps): 335.3 ms/tok -> 2.98 tok/s | Cache hit=73.8% (25671/34778) | SSD=0.31 GB/tok
+[core code_gen v13_fast r1 p4] wall=126.69s rc=0 |   Decode  (256 tok, 255 steps): 334.9 ms/tok -> 2.99 tok/s | Cache hit=74.1% (25757/34762) | SSD=0.31 GB/tok
+[core code_gen v13_partgu r2 p1] wall=126.77s rc=0 |   Decode  (256 tok, 255 steps): 333.7 ms/tok -> 3.00 tok/s | Cache hit=74.3% (25814/34761) | SSD=0.30 GB/tok
+[core code_gen v13_fast r2 p2] wall=124.66s rc=0 |   Decode  (256 tok, 255 steps): 328.0 ms/tok -> 3.05 tok/s | Cache hit=73.8% (25665/34758) | SSD=0.31 GB/tok
+[core code_gen v12_fast r2 p3] wall=128.40s rc=0 |   Decode  (256 tok, 255 steps): 341.5 ms/tok -> 2.93 tok/s | Cache hit=74.0% (25737/34757) | SSD=0.31 GB/tok
+[core code_gen v13_pwr r2 p4] wall=128.61s rc=0 |   Decode  (256 tok, 255 steps): 341.0 ms/tok -> 2.93 tok/s | Cache hit=74.0% (25702/34754) | SSD=0.31 GB/tok
+[core code_gen v13_fast r3 p1] wall=125.49s rc=0 |   Decode  (256 tok, 255 steps): 328.5 ms/tok -> 3.04 tok/s | Cache hit=73.9% (25669/34754) | SSD=0.31 GB/tok
+[core code_gen v13_partgu r3 p2] wall=125.94s rc=0 |   Decode  (256 tok, 255 steps): 328.2 ms/tok -> 3.05 tok/s | Cache hit=73.9% (25685/34748) | SSD=0.31 GB/tok
+[core code_gen v13_pwr r3 p3] wall=128.36s rc=0 |   Decode  (256 tok, 255 steps): 341.0 ms/tok -> 2.93 tok/s | Cache hit=74.0% (25703/34738) | SSD=0.31 GB/tok
+[core code_gen v12_fast r3 p4] wall=129.72s rc=0 |   Decode  (256 tok, 255 steps): 347.0 ms/tok -> 2.88 tok/s | Cache hit=74.0% (25740/34765) | SSD=0.31 GB/tok
+=== [2] Standard k=6 Quality Reference (1 rep x 4 tasks x 256 tok) ===
+[std_k6 en_qa std_k6 r1 p1] wall=154.66s rc=0 |   Decode  (256 tok, 255 steps): 480.1 ms/tok -> 2.08 tok/s | Cache hit=66.8% (40863/61200) | SSD=0.69 GB/tok
+[std_k6 zh_qa std_k6 r1 p1] wall=162.18s rc=0 |   Decode  (256 tok, 255 steps): 475.1 ms/tok -> 2.11 tok/s | Cache hit=69.6% (42598/61200) | SSD=0.63 GB/tok
+[std_k6 num_summary std_k6 r1 p1] wall=169.12s rc=0 |   Decode  (256 tok, 255 steps): 499.0 ms/tok -> 2.00 tok/s | Cache hit=65.9% (40334/61200) | SSD=0.71 GB/tok
+[std_k6 code_gen std_k6 r1 p1] wall=176.17s rc=0 |   Decode  (256 tok, 255 steps): 498.0 ms/tok -> 2.01 tok/s | Cache hit=65.5% (40074/61200) | SSD=0.71 GB/tok
+[DONE] V13 acceptance complete!

@@ -1,0 +1,91 @@
+--- prefix=104 delta=32 total=136 ---
+=== [V13-SUFFIX-MACRO] prefix=104 delta=32 total=136 ===
+[PREFILL-MACRO] start=0 M_cap=104 HMX=1 | uniq_cold=4563 NPU_exp=916 A55_exp=333 | dense=1674.2 attn=232.1 mhc=688.0 eng=155.1 rtr=298.8 shexp=369.6 hit=0.0 cold=9379.3 io_wait=273.8 npu_wait=605.6 a55_wait=1.1 npu_cp=700.4 npu_hmx=8979.1 head=12.3 ms
+[PREFILL-MACRO] start=104 M_cap=32 HMX=1 | uniq_cold=1841 NPU_exp=249 A55_exp=268 | dense=624.2 attn=88.5 mhc=212.2 eng=53.9 rtr=94.8 shexp=159.5 hit=1798.8 cold=3162.8 io_wait=406.5 npu_wait=30.4 a55_wait=23.4 npu_cp=357.7 npu_hmx=2136.8 head=12.4 ms
+[PREFILL-MACRO] start=0 M_cap=136 HMX=1 | uniq_cold=4518 NPU_exp=1285 A55_exp=301 | dense=2027.3 attn=313.7 mhc=869.0 eng=193.6 rtr=380.4 shexp=496.6 hit=4171.0 cold=8202.0 io_wait=5248.9 npu_wait=278.2 a55_wait=0.1 npu_cp=2190.1 npu_hmx=10915.0 head=12.4 ms
+[SUFFIX-MACRO-RES] prefix=104 delta=32 | incr_B4=11909.9ms suffix_macro=6830.4ms full_macro=22503.6ms | speedup_vs_incr=1.74x vs_full=3.29x
+[SUFFIX-MACRO-PARITY] next_tok: incr=53091(29.983) suf=53091(30.083) full=53091 | dec1_tok: incr=4374 suf=4374 | top1_match=1 dec1_match=1 max_top8_diff=0.6199
+--- prefix=105 delta=32 total=137 ---
+=== [V13-SUFFIX-MACRO] prefix=105 delta=32 total=137 ===
+[PREFILL-MACRO] start=0 M_cap=105 HMX=1 | uniq_cold=4586 NPU_exp=902 A55_exp=330 | dense=1618.8 attn=236.9 mhc=693.2 eng=154.5 rtr=304.9 shexp=362.8 hit=0.0 cold=9474.2 io_wait=282.5 npu_wait=580.8 a55_wait=3.7 npu_cp=666.7 npu_hmx=8951.9 head=12.4 ms
+[PREFILL-MACRO] start=105 M_cap=32 HMX=1 | uniq_cold=1793 NPU_exp=246 A55_exp=224 | dense=621.4 attn=89.2 mhc=218.8 eng=53.3 rtr=94.0 shexp=155.2 hit=1800.1 cold=3126.4 io_wait=1330.2 npu_wait=33.7 a55_wait=3.6 npu_cp=366.0 npu_hmx=2091.9 head=12.4 ms
+[PREFILL-MACRO] start=0 M_cap=137 HMX=1 | uniq_cold=4524 NPU_exp=1262 A55_exp=291 | dense=1988.2 attn=317.9 mhc=871.8 eng=198.2 rtr=383.5 shexp=482.0 hit=3958.7 cold=8188.5 io_wait=5183.0 npu_wait=276.7 a55_wait=0.0 npu_cp=2241.2 npu_hmx=10818.6 head=12.4 ms
+[SUFFIX-MACRO-RES] prefix=105 delta=32 | incr_B4=12485.3ms suffix_macro=7711.6ms full_macro=22173.1ms | speedup_vs_incr=1.62x vs_full=2.88x
+[SUFFIX-MACRO-PARITY] next_tok: incr=53091(31.246) suf=53091(31.646) full=53091 | dec1_tok: incr=4374 suf=4374 | top1_match=1 dec1_match=1 max_top8_diff=0.4795
+--- prefix=105 delta=54 total=159 ---
+=== [V13-SUFFIX-MACRO] prefix=105 delta=54 total=159 ===
+[PREFILL-MACRO] start=0 M_cap=105 HMX=1 | uniq_cold=4599 NPU_exp=932 A55_exp=299 | dense=1703.7 attn=237.6 mhc=691.7 eng=160.1 rtr=322.9 shexp=363.0 hit=0.0 cold=9293.6 io_wait=1103.3 npu_wait=540.7 a55_wait=4.2 npu_cp=907.5 npu_hmx=8993.8 head=12.0 ms
+[PREFILL-MACRO] start=105 M_cap=54 HMX=1 | uniq_cold=2622 NPU_exp=449 A55_exp=215 | dense=902.2 attn=162.7 mhc=356.1 eng=80.5 rtr=160.1 shexp=219.3 hit=2033.2 cold=4639.7 io_wait=8898.5 npu_wait=101.9 a55_wait=0.0 npu_cp=622.8 npu_hmx=3873.2 head=12.4 ms
+[PREFILL-MACRO] start=0 M_cap=159 HMX=1 | uniq_cold=4690 NPU_exp=1296 A55_exp=316 | dense=2136.3 attn=364.6 mhc=948.6 eng=226.6 rtr=417.3 shexp=528.0 hit=4131.5 cold=8843.3 io_wait=5503.3 npu_wait=267.2 a55_wait=0.0 npu_cp=2128.0 npu_hmx=11422.3 head=12.3 ms
+[SUFFIX-MACRO-RES] prefix=105 delta=54 | incr_B4=22757.8ms suffix_macro=17740.1ms full_macro=23703.5ms | speedup_vs_incr=1.28x vs_full=1.34x
+[SUFFIX-MACRO-PARITY] next_tok: incr=53091(30.182) suf=53091(30.225) full=53091 | dec1_tok: incr=4374 suf=4374 | top1_match=1 dec1_match=1 max_top8_diff=0.3638
+--- prefix=105 delta=78 total=183 ---
+=== [V13-SUFFIX-MACRO] prefix=105 delta=78 total=183 ===
+[PREFILL-MACRO] start=0 M_cap=105 HMX=1 | uniq_cold=4597 NPU_exp=915 A55_exp=309 | dense=1658.5 attn=234.9 mhc=690.8 eng=153.7 rtr=304.0 shexp=363.7 hit=0.0 cold=9202.8 io_wait=232.4 npu_wait=586.9 a55_wait=0.6 npu_cp=518.4 npu_hmx=9074.1 head=11.4 ms
+[PREFILL-MACRO] start=105 M_cap=78 HMX=1 | uniq_cold=3301 NPU_exp=940 A55_exp=218 | dense=1402.4 attn=232.3 mhc=514.9 eng=122.4 rtr=226.8 shexp=288.9 hit=2749.9 cold=5147.3 io_wait=10862.6 npu_wait=240.4 a55_wait=0.0 npu_cp=1444.4 npu_hmx=7716.8 head=11.5 ms
+[PREFILL-MACRO] start=0 M_cap=183 HMX=1 | uniq_cold=4820 NPU_exp=1358 A55_exp=315 | dense=2179.5 attn=421.7 mhc=1023.5 eng=247.0 rtr=455.4 shexp=522.5 hit=4582.9 cold=9153.2 io_wait=5343.0 npu_wait=255.2 a55_wait=0.0 npu_cp=2329.2 npu_hmx=12133.8 head=11.3 ms
+[SUFFIX-MACRO-RES] prefix=105 delta=78 | incr_B4=32338.3ms suffix_macro=22011.5ms full_macro=24523.4ms | speedup_vs_incr=1.47x vs_full=1.11x
+[SUFFIX-MACRO-PARITY] next_tok: incr=53091(29.549) suf=53091(29.923) full=53091 | dec1_tok: incr=4374 suf=4374 | top1_match=1 dec1_match=1 max_top8_diff=0.3809
+--- prefix=105 delta=162 total=267 ---
+=== [V13-SUFFIX-MACRO] prefix=105 delta=162 total=267 ===
+[PREFILL-MACRO] start=0 M_cap=105 HMX=1 | uniq_cold=4581 NPU_exp=907 A55_exp=320 | dense=1639.9 attn=236.2 mhc=699.2 eng=155.1 rtr=304.0 shexp=351.7 hit=0.0 cold=9180.8 io_wait=243.9 npu_wait=568.8 a55_wait=19.8 npu_cp=574.2 npu_hmx=9032.5 head=11.3 ms
+[PREFILL-MACRO] start=105 M_cap=162 HMX=1 | uniq_cold=4492 NPU_exp=1216 A55_exp=324 | dense=2546.7 attn=493.9 mhc=1059.9 eng=226.9 rtr=469.7 shexp=617.6 hit=4202.6 cold=9327.1 io_wait=4219.1 npu_wait=272.7 a55_wait=0.0 npu_cp=1928.3 npu_hmx=11463.8 head=11.3 ms
+[PREFILL-MACRO] start=0 M_cap=267 HMX=1 | uniq_cold=5015 NPU_exp=1374 A55_exp=359 | dense=2604.1 attn=600.0 mhc=1320.6 eng=361.7 rtr=578.8 shexp=579.1 hit=5080.0 cold=10808.9 io_wait=4532.9 npu_wait=324.1 a55_wait=0.0 npu_cp=2094.5 npu_hmx=13380.4 head=11.2 ms
+[SUFFIX-MACRO-RES] prefix=105 delta=162 | incr_B4=74444.1ms suffix_macro=23802.1ms full_macro=27204.1ms | speedup_vs_incr=3.13x vs_full=1.14x
+[SUFFIX-MACRO-PARITY] next_tok: incr=53091(31.017) suf=53091(31.437) full=53091 | dec1_tok: incr=4374 suf=4374 | top1_match=1 dec1_match=1 max_top8_diff=0.6379
+--- prefix=512 delta=32 total=544 ---
+=== [V13-SUFFIX-MACRO] prefix=512 delta=32 total=544 ===
+[PREFILL-MACRO] start=0 M_cap=512 HMX=1 | uniq_cold=6070 NPU_exp=1274 A55_exp=196 | dense=3522.1 attn=1153.4 mhc=2149.0 eng=649.4 rtr=948.9 shexp=729.0 hit=0.0 cold=18476.8 io_wait=219.5 npu_wait=510.8 a55_wait=10.7 npu_cp=375.3 npu_hmx=18162.8 head=11.4 ms
+[PREFILL-MACRO] start=512 M_cap=32 HMX=1 | uniq_cold=2115 NPU_exp=243 A55_exp=273 | dense=606.9 attn=179.8 mhc=213.6 eng=53.6 rtr=94.0 shexp=147.1 hit=1729.0 cold=3649.5 io_wait=874.1 npu_wait=37.8 a55_wait=3.6 npu_cp=366.2 npu_hmx=1990.2 head=11.2 ms
+[PREFILL-MACRO] start=0 M_cap=544 HMX=1 | uniq_cold=5649 NPU_exp=1590 A55_exp=343 | dense=3753.1 attn=1413.2 mhc=2249.6 eng=689.4 rtr=1002.0 shexp=784.5 hit=7757.0 cold=14886.0 io_wait=3494.0 npu_wait=401.9 a55_wait=0.0 npu_cp=1703.9 npu_hmx=19242.5 head=11.6 ms
+[SUFFIX-MACRO-RES] prefix=512 delta=32 | incr_B4=13186.7ms suffix_macro=7774.5ms full_macro=36981.9ms | speedup_vs_incr=1.70x vs_full=4.76x
+[SUFFIX-MACRO-PARITY] next_tok: incr=53091(31.228) suf=53091(30.955) full=53091 | dec1_tok: incr=4374 suf=4374 | top1_match=1 dec1_match=1 max_top8_diff=0.2853
+--- prefix=512 delta=54 total=566 ---
+=== [V13-SUFFIX-MACRO] prefix=512 delta=54 total=566 ===
+[PREFILL-MACRO] start=0 M_cap=512 HMX=1 | uniq_cold=6044 NPU_exp=1278 A55_exp=202 | dense=3606.2 attn=1152.4 mhc=2147.8 eng=647.0 rtr=924.7 shexp=721.5 hit=0.0 cold=18373.4 io_wait=222.0 npu_wait=532.2 a55_wait=35.7 npu_cp=398.6 npu_hmx=18155.8 head=11.4 ms
+[PREFILL-MACRO] start=512 M_cap=54 HMX=1 | uniq_cold=2935 NPU_exp=462 A55_exp=325 | dense=886.3 attn=312.0 mhc=355.6 eng=79.8 rtr=160.8 shexp=224.4 hit=1956.9 cold=5248.3 io_wait=1163.1 npu_wait=73.1 a55_wait=18.6 npu_cp=608.8 npu_hmx=4064.9 head=11.2 ms
+[PREFILL-MACRO] start=0 M_cap=566 HMX=1 | uniq_cold=5623 NPU_exp=1596 A55_exp=325 | dense=3852.4 attn=1467.3 mhc=2317.8 eng=721.5 rtr=1011.4 shexp=771.9 hit=7879.0 cold=15141.9 io_wait=3322.9 npu_wait=288.1 a55_wait=0.0 npu_cp=1671.7 npu_hmx=19527.7 head=13.6 ms
+[SUFFIX-MACRO-RES] prefix=512 delta=54 | incr_B4=21850.8ms suffix_macro=10677.9ms full_macro=37341.5ms | speedup_vs_incr=2.05x vs_full=3.50x
+[SUFFIX-MACRO-PARITY] next_tok: incr=53091(31.250) suf=53091(31.354) full=53091 | dec1_tok: incr=4374 suf=4374 | top1_match=1 dec1_match=1 max_top8_diff=0.3443
+--- prefix=512 delta=78 total=590 ---
+=== [V13-SUFFIX-MACRO] prefix=512 delta=78 total=590 ===
+[PREFILL-MACRO] start=0 M_cap=512 HMX=1 | uniq_cold=6068 NPU_exp=1266 A55_exp=215 | dense=3545.0 attn=1146.1 mhc=2156.9 eng=652.5 rtr=924.4 shexp=723.2 hit=0.0 cold=18592.8 io_wait=231.6 npu_wait=498.6 a55_wait=27.7 npu_cp=423.2 npu_hmx=18144.4 head=12.4 ms
+[PREFILL-MACRO] start=512 M_cap=78 HMX=1 | uniq_cold=3703 NPU_exp=970 A55_exp=226 | dense=1395.2 attn=448.6 mhc=514.1 eng=127.6 rtr=227.8 shexp=287.0 hit=2595.8 cold=6069.4 io_wait=4665.7 npu_wait=272.6 a55_wait=0.0 npu_cp=1663.6 npu_hmx=7906.9 head=12.4 ms
+[PREFILL-MACRO] start=0 M_cap=590 HMX=1 | uniq_cold=5679 NPU_exp=1623 A55_exp=322 | dense=3995.7 attn=1547.4 mhc=2395.6 eng=756.5 rtr=1046.4 shexp=840.6 hit=8268.0 cold=15236.2 io_wait=3307.9 npu_wait=396.6 a55_wait=0.0 npu_cp=1718.5 npu_hmx=20127.7 head=12.4 ms
+[SUFFIX-MACRO-RES] prefix=512 delta=78 | incr_B4=32709.4ms suffix_macro=16828.2ms full_macro=38306.2ms | speedup_vs_incr=1.94x vs_full=2.28x
+[SUFFIX-MACRO-PARITY] next_tok: incr=53091(30.806) suf=53091(30.826) full=53091 | dec1_tok: incr=4374 suf=4374 | top1_match=1 dec1_match=1 max_top8_diff=0.4031
+--- prefix=512 delta=162 total=674 ---
+=== [V13-SUFFIX-MACRO] prefix=512 delta=162 total=674 ===
+[PREFILL-MACRO] start=0 M_cap=512 HMX=1 | uniq_cold=6086 NPU_exp=1266 A55_exp=195 | dense=3574.4 attn=1143.5 mhc=2138.9 eng=708.6 rtr=923.5 shexp=725.2 hit=0.0 cold=18659.6 io_wait=247.9 npu_wait=397.4 a55_wait=4.2 npu_cp=382.5 npu_hmx=18124.1 head=12.4 ms
+[PREFILL-MACRO] start=512 M_cap=162 HMX=1 | uniq_cold=4765 NPU_exp=1319 A55_exp=322 | dense=2571.7 attn=943.9 mhc=1057.9 eng=225.5 rtr=465.6 shexp=606.1 hit=3836.6 cold=9959.3 io_wait=4516.2 npu_wait=262.0 a55_wait=0.0 npu_cp=2051.9 npu_hmx=12146.2 head=12.5 ms
+[PREFILL-MACRO] start=0 M_cap=674 HMX=1 | uniq_cold=5767 NPU_exp=1596 A55_exp=362 | dense=4358.9 attn=1819.4 mhc=2688.8 eng=853.6 rtr=1177.1 shexp=866.9 hit=8809.4 cold=16742.2 io_wait=325.9 npu_wait=424.4 a55_wait=14.2 npu_cp=581.2 npu_hmx=21730.9 head=12.3 ms
+[SUFFIX-MACRO-RES] prefix=512 delta=162 | incr_B4=72500.5ms suffix_macro=24814.0ms full_macro=38472.5ms | speedup_vs_incr=2.92x vs_full=1.55x
+[SUFFIX-MACRO-PARITY] next_tok: incr=53091(31.261) suf=53091(31.047) full=53091 | dec1_tok: incr=4374 suf=4374 | top1_match=1 dec1_match=1 max_top8_diff=0.2695
+--- prefix=2048 delta=32 total=2080 ---
+=== [V13-SUFFIX-MACRO] prefix=2048 delta=32 total=2080 ===
+[PREFILL-MACRO] start=0 M_cap=2048 HMX=1 | uniq_cold=6878 NPU_exp=1499 A55_exp=170 | dense=10180.7 attn=8574.4 mhc=7344.3 eng=2542.3 rtr=3232.1 shexp=1915.9 hit=0.0 cold=48049.5 io_wait=326.1 npu_wait=785.5 a55_wait=0.1 npu_cp=507.1 npu_hmx=46470.7 head=12.3 ms
+[PREFILL-MACRO] start=2048 M_cap=32 HMX=1 | uniq_cold=2252 NPU_exp=226 A55_exp=363 | dense=610.7 attn=431.2 mhc=212.7 eng=53.4 rtr=96.5 shexp=158.0 hit=1922.3 cold=4232.4 io_wait=27.1 npu_wait=20.7 a55_wait=19.9 npu_cp=400.5 npu_hmx=1874.1 head=12.4 ms
+[PREFILL-MACRO] start=0 M_cap=2048 HMX=1 | uniq_cold=8201 NPU_exp=1857 A55_exp=595 | dense=10448.6 attn=8750.2 mhc=7457.3 eng=2595.4 rtr=3191.1 shexp=1997.0 hit=22904.0 cold=38594.9 io_wait=41.4 npu_wait=437.5 a55_wait=8.4 npu_cp=808.1 npu_hmx=45685.0 head=12.7 ms
+[SUFFIX-MACRO-RES] prefix=2048 delta=32 | incr_B4=13757.9ms suffix_macro=7977.0ms full_macro=97016.5ms | speedup_vs_incr=1.72x vs_full=12.16x
+[SUFFIX-MACRO-PARITY] next_tok: incr=53091(30.196) suf=53091(29.685) full=53091 | dec1_tok: incr=4374 suf=4374 | top1_match=1 dec1_match=1 max_top8_diff=0.5158
+--- prefix=2048 delta=54 total=2102 ---
+=== [V13-SUFFIX-MACRO] prefix=2048 delta=54 total=2102 ===
+[PREFILL-MACRO] start=0 M_cap=2048 HMX=1 | uniq_cold=6842 NPU_exp=1492 A55_exp=167 | dense=10099.5 attn=8573.0 mhc=7374.8 eng=2533.9 rtr=3210.8 shexp=1916.5 hit=0.0 cold=48256.8 io_wait=312.4 npu_wait=589.2 a55_wait=14.7 npu_cp=541.9 npu_hmx=46410.4 head=12.3 ms
+[PREFILL-MACRO] start=2048 M_cap=54 HMX=1 | uniq_cold=3333 NPU_exp=456 A55_exp=419 | dense=855.9 attn=724.7 mhc=357.6 eng=81.4 rtr=162.1 shexp=215.3 hit=1990.9 cold=6043.8 io_wait=55.6 npu_wait=77.5 a55_wait=6.8 npu_cp=625.9 npu_hmx=3900.8 head=12.4 ms
+[PREFILL-MACRO] start=0 M_cap=2048 HMX=1 | uniq_cold=9001 NPU_exp=2019 A55_exp=663 | dense=10520.9 attn=8908.1 mhc=7555.0 eng=2603.2 rtr=3260.7 shexp=2006.0 hit=20491.6 cold=40097.0 io_wait=56.6 npu_wait=471.9 a55_wait=27.9 npu_cp=1076.8 npu_hmx=47464.8 head=12.5 ms
+[SUFFIX-MACRO-RES] prefix=2048 delta=54 | incr_B4=24270.4ms suffix_macro=10768.7ms full_macro=96599.1ms | speedup_vs_incr=2.25x vs_full=8.97x
+[SUFFIX-MACRO-PARITY] next_tok: incr=53091(29.634) suf=53091(30.095) full=53091 | dec1_tok: incr=4374 suf=4374 | top1_match=1 dec1_match=1 max_top8_diff=0.4616
+--- prefix=2048 delta=78 total=2126 ---
+=== [V13-SUFFIX-MACRO] prefix=2048 delta=78 total=2126 ===
+[PREFILL-MACRO] start=0 M_cap=2048 HMX=1 | uniq_cold=6902 NPU_exp=1508 A55_exp=171 | dense=10216.9 attn=8585.9 mhc=7366.7 eng=2541.0 rtr=3220.8 shexp=1947.4 hit=0.0 cold=48258.3 io_wait=317.2 npu_wait=732.6 a55_wait=7.7 npu_cp=483.9 npu_hmx=46599.0 head=12.3 ms
+[PREFILL-MACRO] start=2048 M_cap=78 HMX=1 | uniq_cold=4043 NPU_exp=976 A55_exp=424 | dense=1374.7 attn=1042.0 mhc=514.4 eng=122.0 rtr=230.7 shexp=300.9 hit=2552.2 cold=6774.8 io_wait=128.7 npu_wait=502.4 a55_wait=0.0 npu_cp=599.7 npu_hmx=8701.0 head=12.4 ms
+[PREFILL-MACRO] start=0 M_cap=2048 HMX=1 | uniq_cold=9431 NPU_exp=2368 A55_exp=678 | dense=10746.5 attn=9028.2 mhc=7631.3 eng=2661.8 rtr=3306.1 shexp=2044.3 hit=23725.4 cold=40061.9 io_wait=189.6 npu_wait=623.3 a55_wait=7.8 npu_cp=1220.2 npu_hmx=49968.0 head=12.4 ms
+[SUFFIX-MACRO-RES] prefix=2048 delta=78 | incr_B4=34693.8ms suffix_macro=13763.1ms full_macro=100637.5ms | speedup_vs_incr=2.52x vs_full=7.31x
+[SUFFIX-MACRO-PARITY] next_tok: incr=53091(29.665) suf=53091(29.619) full=53091 | dec1_tok: incr=4374 suf=4374 | top1_match=1 dec1_match=1 max_top8_diff=0.4154
+--- prefix=2048 delta=162 total=2210 ---
+=== [V13-SUFFIX-MACRO] prefix=2048 delta=162 total=2210 ===
+[PREFILL-MACRO] start=0 M_cap=2048 HMX=1 | uniq_cold=6883 NPU_exp=1497 A55_exp=158 | dense=10143.4 attn=8549.0 mhc=7355.7 eng=2540.6 rtr=3216.5 shexp=1941.4 hit=0.0 cold=48312.3 io_wait=305.2 npu_wait=528.8 a55_wait=2.0 npu_cp=469.9 npu_hmx=46488.2 head=12.3 ms
+[PREFILL-MACRO] start=2048 M_cap=162 HMX=1 | uniq_cold=4977 NPU_exp=1382 A55_exp=344 | dense=2563.4 attn=2191.7 mhc=1060.8 eng=229.1 rtr=470.2 shexp=656.4 hit=3775.2 cold=10367.2 io_wait=4812.7 npu_wait=356.4 a55_wait=1.0 npu_cp=2278.5 npu_hmx=12439.8 head=12.4 ms
+[PREFILL-MACRO] start=0 M_cap=2048 HMX=1 | uniq_cold=8971 NPU_exp=2446 A55_exp=530 | dense=10903.6 attn=9518.5 mhc=7905.8 eng=2748.4 rtr=3421.0 shexp=2109.6 hit=22586.3 cold=40429.3 io_wait=23.9 npu_wait=824.0 a55_wait=5.4 npu_cp=748.2 npu_hmx=52257.3 head=12.4 ms
+[SUFFIX-MACRO-RES] prefix=2048 delta=162 | incr_B4=72068.4ms suffix_macro=26874.2ms full_macro=101058.0ms | speedup_vs_incr=2.68x vs_full=3.76x
+[SUFFIX-MACRO-PARITY] next_tok: incr=53091(29.874) suf=53091(30.190) full=53091 | dec1_tok: incr=4374 suf=4374 | top1_match=1 dec1_match=1 max_top8_diff=0.3166

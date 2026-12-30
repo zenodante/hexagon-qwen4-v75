@@ -1,0 +1,12 @@
+Darwin arm64
+Apple clang version 17.0.0 (clang-1700.0.13.5)
+Synthetic single thread / clang -O3 -std=c11 -march=armv8.2-a+dotprod -ffp-contract=off
+PASS 4096 IDs x 3 inputs + 16384 random pairs (K=256/2304/5120), 57344 FP32 outputs bitwise equal.
+K=5120 rows=4608 ring=82.58 MB PASS | median ms/expert slice 0.7657 -> 0.6871 | paired time saving 10.37% [min 10.12 max 11.18]
+K=2304 rows=5120 ring=41.29 MB PASS | median ms/expert slice 0.3829 -> 0.3420 | paired time saving 10.68% [min 10.19 max 14.39]
+PASS 4096 IDs x 3 inputs + 16384 random pairs (K=256/2304/5120), 57344 FP32 outputs bitwise equal.
+K=5120 rows=4608 ring=82.58 MB PASS | median ms/expert slice 0.7643 -> 0.6849 | paired time saving 10.48% [min 9.74 max 12.45]
+K=2304 rows=5120 ring=41.29 MB PASS | median ms/expert slice 0.3816 -> 0.3433 | paired time saving 10.03% [min 9.73 max 10.97]
+PASS 4096 IDs x 3 inputs + 16384 random pairs (K=256/2304/5120), 57344 FP32 outputs bitwise equal.
+K=5120 rows=4608 ring=82.58 MB PASS | median ms/expert slice 0.7720 -> 0.6907 | paired time saving 10.66% [min 9.47 max 11.05]
+K=2304 rows=5120 ring=41.29 MB PASS | median ms/expert slice 0.3915 -> 0.3483 | paired time saving 10.98% [min 10.42 max 13.19]

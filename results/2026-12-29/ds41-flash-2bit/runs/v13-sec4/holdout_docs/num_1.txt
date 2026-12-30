@@ -1,0 +1,6 @@
+Benchmark Report: Atlas-9 Edge Module Telemetry Summary.
+CPU complex: 4x Cortex-A78C @ 2361.6 MHz (64 KiB L1D, 512 KiB L2) + 4x Cortex-A55 @ 1958.4 MHz (32 KiB L1D).
+Accelerator: Hexagon v75 NSP @ 1497.6 MHz, 48 TOPS INT8 NPU, 8.0 MiB VTCM SRAM, 49.3 GB/s measured DMA read bandwidth.
+Memory subsystem: 16 GiB LPDDR5X-8533 (64-bit quad-channel, 54.8 GB/s STREAM Triad, 8580 MiB reserved for 1040 MoE expert slots).
+Storage: 1 TB PCIe Gen4 x4 NVMe SSD delivering 3240 MB/s sequential reads and 2343 MB/s QD16 random O_DIRECT reads at 76.5 C steady-state composite temperature.
+Measured results: 2048-token prefill in 44.2 s (46.3 tok/s), 255-step decode at 322.4 ms/tok (3.10 tok/s, P50 318.5 ms, P95 352.1 ms), SSD traffic 0.348 GB/tok, average board power 14.6 W, junction temperature 39.2 C.

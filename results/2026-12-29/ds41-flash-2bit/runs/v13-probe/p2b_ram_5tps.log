@@ -1,0 +1,16 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 2-bit Microbenchmark Suite
+===========================================================================
+GGUF Index (/home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS): 5 shards, 1042 tensors, 40/40 routed-expert layers, Engram=OPEN (82.2 ms)
+
+=== [EXP 10 - V13 P2B & Sec 5] RAM-Resident Real 40L Fast Trajectory (137 exp/tok, 0 SSD I/O) ===
+  Trajectory: 40 layers, 135 experts/tok (avg k=3.38), real per-layer qtypes, RAM-resident cold pool
+  [a] 4xA78C only (135 exp/tok)              : 166.44 ms/tok (1.233 ms/exp) | +128.6ms rest = 295.0 ms (3.39 tok/s)
+  [b] +A55 partial GU (2/9 blks, work-steal): 160.26 ms/tok ( -6.17 ms, +3.7%) | wait=0.00ms a55=80/t stole=0/t err=0.0e+00
+  [b] +A55 partial GU (3/9 blks, work-steal): 157.44 ms/tok ( -8.99 ms, +5.4%) | wait=0.00ms a55=120/t stole=0/t err=0.0e+00
+  [b] +A55 partial GU (4/9 blks, work-steal): 152.46 ms/tok (-13.98 ms, +8.4%) | wait=0.00ms a55=160/t stole=0/t err=0.0e+00
+  [b] +A55 partial GU (5/9 blks, work-steal): 148.85 ms/tok (-17.59 ms, +10.6%) | wait=0.00ms a55=200/t stole=0/t err=0.0e+00
+  [c1] +HVX 1 exp/L (real memcpy->rpcmem   ): 156.86 ms/tok ( -9.58 ms) | copy= 25.4ms wait= 12.3ms dsp= 56.6ms bad=160 | +128.6ms=285.5ms (3.50 tok/s) | 5tps_gate: NO-GO (>200ms)
+  [c2] +HVX 1 exp/L (zero-copy static rpcmem): 130.72 ms/tok (-35.71 ms) | copy=  0.0ms wait= 12.0ms dsp= 57.0ms bad=160 | +128.6ms=259.3ms (3.86 tok/s) | 5tps_gate: NO-GO (>200ms)
+
+[DONE] ds41_microbench complete.

@@ -1,0 +1,5 @@
+Financial and Capacity Ledger: Q4 2026 Infrastructure Rollout.
+Cluster North-01 deployed 128 inference nodes at $2,480.00 per unit ($317,440.00 capital cost), consuming 18.4 kW peak and 14.2 kW average (PUE 1.18, electricity rate $0.092/kWh -> $1,128.45/month).
+Storage tier provisioned 64x 3.84 TB U.2 NVMe drives (245.76 TB raw, 196.61 TB usable RAID-Z2) sustaining 42.8 GB/s aggregate throughput and 1.45M 4 KiB random IOPS at 99.9th percentile latency of 1.84 ms.
+Network fabric utilized dual 100 GbE QSFP28 links per rack (200 Gbps bidirectional, 0.0012% packet drop rate under 87.5% sustained utilization).
+Total quarterly operating expenditure reached $48,920.50 across 412.6 million served tokens, yielding an effective unit cost of $0.1186 per million tokens.

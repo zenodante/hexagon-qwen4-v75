@@ -44,11 +44,13 @@ typedef void (*dspqueue_cb_t)(dspqueue_t, int, void *);
 #ifdef Q4_EXPERIMENTAL_HMX
 #include <HAP_power.h>
 #pragma weak HAP_power_set
+#pragma weak HAP_power_get
 extern int compute_resource_attr_set_hmx_param(void *, unsigned char) __attribute__((weak));
 extern int compute_resource_hmx_lock(uint32_t) __attribute__((weak));
 extern int compute_resource_hmx_unlock(uint32_t) __attribute__((weak));
 #else
 extern int HAP_power_set(void *ctx, void *req) __attribute__((weak));
+extern int HAP_power_get(void *ctx, void *resp) __attribute__((weak));
 #endif
 extern void *HAP_mmap2(void *addr, size_t len, int prot, int flags, int fd, int32_t off) __attribute__((weak));
 extern int HAP_munmap2(void *addr, size_t len) __attribute__((weak));
@@ -398,6 +400,7 @@ static vtcm_scratch_t g_fallback_scratch __attribute__((aligned(128)));
 static vtcm_scratch_t *g_sc = &g_fallback_scratch;
 
 static int g_pwr_ctx = 1;
+static int g_pwr_rcs[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 static uint32_t g_vtcm_rctx = 0;
 static uint32_t g_vtcm_sz = 0;
 
@@ -7573,6 +7576,80 @@ static void dsp_queue_loop(void *arg) {
             tx_bufs[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
             tx_bufs[0].address = 0;
             n_tx_bufs = 1;
+        } else if (cmd.hdr.op == Q4_OP_POWER_PROBE && g_io_base) {
+            uint32_t *dst_out = (uint32_t *)(g_io_base + cmd.gemv.x_off);
+            for (int i = 0; i < 16; i++) dst_out[i] = 0u;
+#ifdef Q4_EXPERIMENTAL_HMX
+            uint32_t pmode  = cmd.gemv.in_dim;      /* 0=query, 1=dcvs_v3, 2=hmx_v2, 3=mips_bw */
+            uint32_t corner = cmd.gemv.group_size;  /* corner value */
+            uint32_t pflags = cmd.gemv.n_mats;      /* sleep_disable / dcvs_en / opt */
+            int vrc = 0;
+            if (pmode == 1u && HAP_power_set) {
+                HAP_power_request_t r = {0};
+                r.type = HAP_power_set_DCVS_v3;
+                r.dcvs_v3.set_dcvs_enable = 1;
+                r.dcvs_v3.dcvs_enable = (pflags & 0x10u) ? 1 : 0;
+                r.dcvs_v3.dcvs_option = (HAP_power_dcvs_v2_payload_option)((pflags >> 8) & 0xffu);
+                r.dcvs_v3.set_latency = 1;
+                r.dcvs_v3.latency = (pflags & 0x20u) ? 1u : 100u;
+                r.dcvs_v3.set_core_params = 1;
+                r.dcvs_v3.core_params.target_corner = (HAP_dcvs_voltage_corner_t)corner;
+                r.dcvs_v3.core_params.min_corner    = (HAP_dcvs_voltage_corner_t)corner;
+                r.dcvs_v3.core_params.max_corner    = (HAP_dcvs_voltage_corner_t)corner;
+                r.dcvs_v3.set_bus_params = 1;
+                r.dcvs_v3.bus_params.target_corner = (HAP_dcvs_voltage_corner_t)corner;
+                r.dcvs_v3.bus_params.min_corner    = (HAP_dcvs_voltage_corner_t)corner;
+                r.dcvs_v3.bus_params.max_corner    = (HAP_dcvs_voltage_corner_t)corner;
+                r.dcvs_v3.set_sleep_disable = 1;
+                r.dcvs_v3.sleep_disable = (unsigned char)(pflags & 0x0fu);
+                vrc = HAP_power_set(&g_pwr_ctx, &r);
+            } else if (pmode == 2u && HAP_power_set) {
+                HAP_power_request_t r = {0};
+                r.type = HAP_power_set_HMX_v2;
+                r.hmx_v2.set_power = 1;
+                r.hmx_v2.power_up  = 1;
+                r.hmx_v2.set_clock = 1;
+                r.hmx_v2.min_corner = r.hmx_v2.target_corner = r.hmx_v2.max_corner = (HAP_dcvs_exp_voltage_corner_t)corner;
+                r.hmx_v2.perf_mode = HAP_CLK_PERF_HIGH;
+                vrc = HAP_power_set(&g_pwr_ctx, &r);
+            } else if (pmode == 3u && HAP_power_set) {
+                HAP_power_request_t r = {0};
+                r.type = HAP_power_set_mips_bw;
+                r.mips_bw.set_mips = 1;
+                r.mips_bw.mipsPerThread = corner ? corner : 4000u;
+                r.mips_bw.mipsTotal     = corner ? corner : 4000u;
+                r.mips_bw.set_bus_bw = 1;
+                r.mips_bw.bwBytePerSec = 100000000000ULL;
+                r.mips_bw.busbwUsagePercentage = 100u;
+                r.mips_bw.set_latency = 1;
+                r.mips_bw.latency = 1u;
+                vrc = HAP_power_set(&g_pwr_ctx, &r);
+            }
+            dst_out[5] = (uint32_t)vrc;
+            if (HAP_power_get) {
+                HAP_power_response_t pr = {0};
+                pr.type = HAP_power_get_clk_Freq;
+                if (HAP_power_get(&g_pwr_ctx, &pr) == 0) dst_out[0] = pr.clkFreqHz;
+                pr.type = HAP_power_get_hmx_core_clk_Freq;
+                if (HAP_power_get(&g_pwr_ctx, &pr) == 0) dst_out[1] = pr.clkFreqHz;
+                pr.type = HAP_power_get_dcvsEnabled;
+                if (HAP_power_get(&g_pwr_ctx, &pr) == 0) dst_out[2] = (uint32_t)pr.dcvsEnabled;
+                pr.type = HAP_power_get_max_mips;
+                if (HAP_power_get(&g_pwr_ctx, &pr) == 0) dst_out[3] = pr.max_mips;
+                pr.type = HAP_power_get_max_bus_bw;
+                if (HAP_power_get(&g_pwr_ctx, &pr) == 0) {
+                    dst_out[4] = (uint32_t)(pr.max_bus_bw & 0xffffffffu);
+                    dst_out[8] = (uint32_t)(pr.max_bus_bw >> 32);
+                }
+            }
+            for (int k = 0; k < 8; k++) dst_out[9 + k] = (uint32_t)g_pwr_rcs[k];
+#endif
+            tx_bufs[0].fd      = g_io_fd;
+            tx_bufs[0].offset  = cmd.gemv.x_off;
+            tx_bufs[0].size    = 128u;
+            tx_bufs[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+            tx_bufs[0].address = 0;
+            n_tx_bufs = 1;
         } else if (cmd.hdr.op != Q4_OP_NOP) {
             resp.status = -1;
         }
@@ -7609,30 +7686,75 @@ static void dsp_queue_loop(void *arg) {
     if (qurt_thread_exit) qurt_thread_exit(0);
 }
 
-/* ---------------- Power Lock (Verified 2.11 GHz + 37.1 GB/s) ---------------- */
+/* ---------------- Power Lock (V13: SDK-typed DCVS_v3 + CENG_bus + LPM_LEVEL1 + mips_bw) ---------------- */
 static int set_turbo_power(void) {
     if (!HAP_power_set) return -999;
-    uint8_t req[128] __attribute__((aligned(8)));
-
-    for (int i = 0; i < 128; i++) req[i] = 0;
-    req[0x00] = 0x0c;
-    req[0x08] = 1; req[0x09] = 0;
-    req[0x10] = 1; req[0x14] = 7; req[0x15] = 7; req[0x16] = 7;
-    req[0x24] = 1; req[0x28] = 7; req[0x29] = 7; req[0x2a] = 7;
-    req[0x3c] = 1; req[0x40] = 7; req[0x41] = 7; req[0x42] = 7;
-    req[0x54] = 1; req[0x55] = 1;
-    int rc1 = HAP_power_set(&g_pwr_ctx, (void *)req);
-
-    for (int i = 0; i < 128; i++) req[i] = 0;
-    req[0x00] = 0x01;
-    req[0x08] = 1;
-    *(uint32_t *)(req + 0x0c) = 2000u;
-    *(uint32_t *)(req + 0x10) = 2000u;
-    req[0x14] = 1;
-    *(uint64_t *)(req + 0x18) = 60000000000ULL;
-    *(uint16_t *)(req + 0x20) = 100u;
-    int rc2 = HAP_power_set(&g_pwr_ctx, (void *)req);
-    return (rc2 == 0) ? rc1 : rc2;
+#ifdef Q4_EXPERIMENTAL_HMX
+    /* 0. Declare COMPUTE client class */
+    {
+        HAP_power_request_t r = {0};
+        r.type = HAP_power_set_apptype;
+        r.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
+        g_pwr_rcs[0] = HAP_power_set(&g_pwr_ctx, &r);
+    }
+    /* 1. Disable DCVS (PERFORMANCE_MODE) */
+    {
+        HAP_power_request_t r = {0};
+        r.type = HAP_power_set_DCVS_v3;
+        r.dcvs_v3.set_dcvs_enable = TRUE;
+        r.dcvs_v3.dcvs_enable = FALSE;
+        r.dcvs_v3.dcvs_option = HAP_DCVS_V2_PERFORMANCE_MODE;
+        g_pwr_rcs[1] = HAP_power_set(&g_pwr_ctx, &r);
+    }
+    /* 2. Lock Q6 core clock to TURBO_PLUS / MAX */
+    {
+        HAP_power_request_t r = {0};
+        r.type = HAP_power_set_DCVS_v3;
+        r.dcvs_v3.set_core_params = TRUE;
+        r.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_MAX;
+        r.dcvs_v3.core_params.min_corner    = HAP_DCVS_VCORNER_MAX;
+        r.dcvs_v3.core_params.max_corner    = HAP_DCVS_VCORNER_MAX;
+        g_pwr_rcs[2] = HAP_power_set(&g_pwr_ctx, &r);
+        if (g_pwr_rcs[2] != 0) {
+            r.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_TURBO_PLUS;
+            r.dcvs_v3.core_params.min_corner    = HAP_DCVS_VCORNER_TURBO_PLUS;
+            r.dcvs_v3.core_params.max_corner    = HAP_DCVS_VCORNER_TURBO_PLUS;
+            g_pwr_rcs[2] = HAP_power_set(&g_pwr_ctx, &r);
+        }
+    }
+    /* 3. Lock DDR/SNOC bus clock to MAX / TURBO_PLUS (prevents 49.3 -> 45.2 GB/s two-tier drop!) */
+    {
+        HAP_power_request_t r = {0};
+        r.type = HAP_power_set_DCVS_v3;
+        r.dcvs_v3.set_bus_params = TRUE;
+        r.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_MAX;
+        r.dcvs_v3.bus_params.min_corner    = HAP_DCVS_VCORNER_MAX;
+        r.dcvs_v3.bus_params.max_corner    = HAP_DCVS_VCORNER_MAX;
+        g_pwr_rcs[3] = HAP_power_set(&g_pwr_ctx, &r);
+        if (g_pwr_rcs[3] != 0) {
+            r.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_TURBO_PLUS;
+            r.dcvs_v3.bus_params.min_corner    = HAP_DCVS_VCORNER_TURBO_PLUS;
+            r.dcvs_v3.bus_params.max_corner    = HAP_DCVS_VCORNER_TURBO_PLUS;
+            g_pwr_rcs[3] = HAP_power_set(&g_pwr_ctx, &r);
+        }
+    }
+    /* 5. Disable deep LPM collapse during inference (HAP_DCVS_LPM_LEVEL1) */
+    {
+        HAP_power_request_t r = {0};
+        r.type = HAP_power_set_DCVS_v3;
+        r.dcvs_v3.set_sleep_disable = TRUE;
+        r.dcvs_v3.sleep_disable = HAP_DCVS_LPM_LEVEL1;
+        g_pwr_rcs[5] = HAP_power_set(&g_pwr_ctx, &r);
+    }
+    /* Keep clean DCVS_v3 corner-only voting (do NOT call legacy HAP_power_set_mips_bw, which
+     * conflicts with DCVS_v3 bus_params corner lock and re-introduces the 49.3 vs 45.2 GB/s two-tier drop!) */
+    g_pwr_rcs[4] = 0;
+    g_pwr_rcs[6] = 0;
+    g_pwr_rcs[7] = 0;
+    return g_pwr_rcs[5] ? g_pwr_rcs[5] : g_pwr_rcs[3];
+#else
+    return 0;
+#endif
 }
 
 static int do_init(uint32_t sc, remote_arg *pra) {

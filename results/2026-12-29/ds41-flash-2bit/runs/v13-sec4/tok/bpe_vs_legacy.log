@@ -1,0 +1,20 @@
+--- Phrase: def lru_evict( ---
+  BPE   : [INIT] Meta loaded: vocab=129280, merges=127741, tok=gguf_bpe, bos=0, eos=1, engram_hash=YES
+  BPE   : [PROMPT_IDS] 0 128803 3465 314 727 65 6384 1435 10 128804 128822
+  LEGACY: [INIT] Meta loaded: vocab=129280, merges=127741, tok=legacy_greedy, bos=0, eos=1, engram_hash=YES
+  LEGACY: [PROMPT_IDS] 0 128803 3465 314 727 17856 113954 10 128804 128822
+--- Phrase: 48 TOPS INT8 NPU ---
+  BPE   : [INIT] Meta loaded: vocab=129280, merges=127741, tok=gguf_bpe, bos=0, eos=1, engram_hash=YES
+  BPE   : [PROMPT_IDS] 0 128803 2170 10290 6446 22493 26 39675 55 128804 128822
+  LEGACY: [INIT] Meta loaded: vocab=129280, merges=127741, tok=legacy_greedy, bos=0, eos=1, engram_hash=YES
+  LEGACY: [PROMPT_IDS] 0 128803 2170 56219 53 22493 26 39675 55 128804 128822
+--- Phrase: LPDDR5X-8533 ---
+  BPE   : [INIT] Meta loaded: vocab=129280, merges=127741, tok=gguf_bpe, bos=0, eos=1, engram_hash=YES
+  BPE   : [PROMPT_IDS] 0 128803 46 12159 11704 23 58 15 30910 21 128804 128822
+  LEGACY: [INIT] Meta loaded: vocab=129280, merges=127741, tok=legacy_greedy, bos=0, eos=1, engram_hash=YES
+  LEGACY: [PROMPT_IDS] 0 128803 23925 17121 52 23 58 15 30910 21 128804 128822
+--- Phrase: merge_intervals ---
+  BPE   : [INIT] Meta loaded: vocab=129280, merges=127741, tok=gguf_bpe, bos=0, eos=1, engram_hash=YES
+  BPE   : [PROMPT_IDS] 0 128803 46467 85237 17175 128804 128822
+  LEGACY: [INIT] Meta loaded: vocab=129280, merges=127741, tok=legacy_greedy, bos=0, eos=1, engram_hash=YES
+  LEGACY: [PROMPT_IDS] 0 128803 46467 85237 17175 128804 128822

@@ -1520,10 +1520,114 @@ static inline void ds41_dot_t3_iq2_bN(int n, int B, const ds41_block_t3_iq2_t *x
     for (int b = 0; b < B; b++) out[b] = 0.125f * sumf[b];
 }
 
+/* V13 candidate: 12-bit folded IQ1_M LUT (4096 x 8 int8 = 32 KiB, 100% bitwise exact FP32).
+ * T[id][j] = 8 * iq1s_grid[id & 2047][j] + ((id & 2048) ? -1 : +1), values in [-9, +9]. */
+static uint64_t ds41_iq1m_folded[4096] __attribute__((aligned(64)));
+static int ds41_iq1m_folded_ready = 0;
+
+static inline void ds41_iq1m_folded_init(void) {
+    if (ds41_iq1m_folded_ready) return;
+    for (int i = 0; i < 4096; i++) {
+        int8_t row[8];
+        memcpy(row, &iq1s_grid[i & 2047], 8);
+        for (int j = 0; j < 8; j++) {
+            row[j] = (int8_t)(8 * row[j] + ((i & 2048) ? -1 : 1));
+        }
+        memcpy(&ds41_iq1m_folded[i], row, 8);
+    }
+    ds41_iq1m_folded_ready = 1;
+}
+
+static inline void ds41_dot_iq1_m_b1_2r_folded(int n, const void *vx0, const void *vx1,
+                                               const ds41_block_q8_k_t *y, float *out0, float *out1) {
+    const ds41_block_iq1_m_t *x0 = (const ds41_block_iq1_m_t *)vx0;
+    const ds41_block_iq1_m_t *x1 = (const ds41_block_iq1_m_t *)vx1;
+    const int nb = n / DS41_QK_K;
+    static const int32_t sh3_arr[4] = { 0, -3, -6, -9 };
+    const int32x4_t vsh3  = vld1q_s32(sh3_arr);
+    const int32x4_t mask  = vdupq_n_s32(0x7);
+    const int32x4_t mone  = vdupq_n_s32(1);
+    const int32x4_t mzero = vdupq_n_s32(0);
+
+    float sumf0 = 0.0f, sumf1 = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        if (i + 2 < nb) {
+            __builtin_prefetch(&x0[i + 2], 0, 0);
+            __builtin_prefetch(&x1[i + 2], 0, 0);
+        }
+        const int8_t  *q8  = y[i].qs;
+        const uint8_t *qsa = x0[i].qs, *qha = x0[i].qh;
+        const uint8_t *qsb = x1[i].qs, *qhb = x1[i].qh;
+        uint16_t sca[4], scb[4];
+        memcpy(sca, x0[i].scales, 8);
+        memcpy(scb, x1[i].scales, 8);
+        uint16_t da16 = (uint16_t)((sca[0] >> 12) | ((sca[1] >> 8) & 0x00f0u) |
+                                   ((sca[2] >> 4) & 0x0f00u) | (sca[3] & 0xf000u));
+        uint16_t db16 = (uint16_t)((scb[0] >> 12) | ((scb[1] >> 8) & 0x00f0u) |
+                                   ((scb[2] >> 4) & 0x0f00u) | (scb[3] & 0xf000u));
+        int32x4_t sa1 = mzero, sb1 = mzero;
+        for (int ib = 0; ib < 4; ib++) {
+            int8x16_t q8_0 = vld1q_s8(q8 +  0);
+            int8x16_t q8_1 = vld1q_s8(q8 + 16);
+            int8x16_t q8_2 = vld1q_s8(q8 + 32);
+            int8x16_t q8_3 = vld1q_s8(q8 + 48);
+            q8 += 64;
+
+            uint32_t qha4, qhb4;
+            memcpy(&qha4, qha, 4); qha += 4;
+            memcpy(&qhb4, qhb, 4); qhb += 4;
+
+            int8x16_t a0 = vcombine_s8(
+                vld1_s8((const int8_t *)(ds41_iq1m_folded + (qsa[0] | ((qha4 <<  8) & 0xf00u)))),
+                vld1_s8((const int8_t *)(ds41_iq1m_folded + (qsa[1] | ((qha4 <<  4) & 0xf00u)))));
+            int8x16_t a1 = vcombine_s8(
+                vld1_s8((const int8_t *)(ds41_iq1m_folded + (qsa[2] | ((qha4      ) & 0xf00u)))),
+                vld1_s8((const int8_t *)(ds41_iq1m_folded + (qsa[3] | ((qha4 >>  4) & 0xf00u)))));
+            int8x16_t a2 = vcombine_s8(
+                vld1_s8((const int8_t *)(ds41_iq1m_folded + (qsa[4] | ((qha4 >>  8) & 0xf00u)))),
+                vld1_s8((const int8_t *)(ds41_iq1m_folded + (qsa[5] | ((qha4 >> 12) & 0xf00u)))));
+            int8x16_t a3 = vcombine_s8(
+                vld1_s8((const int8_t *)(ds41_iq1m_folded + (qsa[6] | ((qha4 >> 16) & 0xf00u)))),
+                vld1_s8((const int8_t *)(ds41_iq1m_folded + (qsa[7] | ((qha4 >> 20) & 0xf00u)))));
+            qsa += 8;
+
+            int32x4_t pa12 = vpaddq_s32(vpaddq_s32(vdotq_s32(mzero, a0, q8_0), vdotq_s32(mzero, a1, q8_1)),
+                                        vpaddq_s32(vdotq_s32(mzero, a2, q8_2), vdotq_s32(mzero, a3, q8_3)));
+            int32x4_t vsca = vorrq_s32(vshlq_n_s32(vandq_s32(vshlq_s32(vdupq_n_s32(sca[ib]), vsh3), mask), 1), mone);
+            sa1 = vmlaq_s32(sa1, vsca, pa12);
+
+            int8x16_t b0 = vcombine_s8(
+                vld1_s8((const int8_t *)(ds41_iq1m_folded + (qsb[0] | ((qhb4 <<  8) & 0xf00u)))),
+                vld1_s8((const int8_t *)(ds41_iq1m_folded + (qsb[1] | ((qhb4 <<  4) & 0xf00u)))));
+            int8x16_t b1 = vcombine_s8(
+                vld1_s8((const int8_t *)(ds41_iq1m_folded + (qsb[2] | ((qhb4      ) & 0xf00u)))),
+                vld1_s8((const int8_t *)(ds41_iq1m_folded + (qsb[3] | ((qhb4 >>  4) & 0xf00u)))));
+            int8x16_t b2 = vcombine_s8(
+                vld1_s8((const int8_t *)(ds41_iq1m_folded + (qsb[4] | ((qhb4 >>  8) & 0xf00u)))),
+                vld1_s8((const int8_t *)(ds41_iq1m_folded + (qsb[5] | ((qhb4 >> 12) & 0xf00u)))));
+            int8x16_t b3 = vcombine_s8(
+                vld1_s8((const int8_t *)(ds41_iq1m_folded + (qsb[6] | ((qhb4 >> 16) & 0xf00u)))),
+                vld1_s8((const int8_t *)(ds41_iq1m_folded + (qsb[7] | ((qhb4 >> 20) & 0xf00u)))));
+            qsb += 8;
+
+            int32x4_t pb12 = vpaddq_s32(vpaddq_s32(vdotq_s32(mzero, b0, q8_0), vdotq_s32(mzero, b1, q8_1)),
+                                        vpaddq_s32(vdotq_s32(mzero, b2, q8_2), vdotq_s32(mzero, b3, q8_3)));
+            int32x4_t vscb = vorrq_s32(vshlq_n_s32(vandq_s32(vshlq_s32(vdupq_n_s32(scb[ib]), vsh3), mask), 1), mone);
+            sb1 = vmlaq_s32(sb1, vscb, pb12);
+        }
+        const float yd = y[i].d;
+        sumf0 += yd * ds41_fp16_to_f32(da16) * ((float)vaddvq_s32(sa1) * 0.125f);
+        sumf1 += yd * ds41_fp16_to_f32(db16) * ((float)vaddvq_s32(sb1) * 0.125f);
+    }
+    *out0 = sumf0;
+    *out1 = sumf1;
+}
+
 #endif /* NEON DOTPROD */
 
-#define DS41_TYPE_T2_IQ1M 101
-#define DS41_TYPE_T3_IQ2  102
+#define DS41_TYPE_T2_IQ1M      101
+#define DS41_TYPE_T3_IQ2       102
+#define DS41_TYPE_IQ1_M_FOLDED 103
 
 static inline void ds41_gemv_iq_rows(int qtype, const uint8_t *W, int r0, int r1, int K,
                                      const ds41_block_q8_k_t *xq, float *y) {
@@ -1547,6 +1651,16 @@ static inline void ds41_gemv_iq_rows(int qtype, const uint8_t *W, int r0, int r1
                                   (const ds41_block_t3_iq2_t *)(W + (size_t)(r + 1) * rb), xq, &y[r], &y[r + 1]);
         for (; r < r1; r++) y[r] = ds41_dot_t3_iq2_b1(K, (const ds41_block_t3_iq2_t *)(W + (size_t)r * rb), xq);
 #endif
+        return;
+    }
+    if (qtype == DS41_TYPE_IQ1_M_FOLDED) {
+        const size_t rb = ds41_type_row_bytes(DS41_TYPE_IQ1_M, K);
+        int r = r0;
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+        for (; r + 1 < r1; r += 2)
+            ds41_dot_iq1_m_b1_2r_folded(K, W + (size_t)r * rb, W + (size_t)(r + 1) * rb, xq, &y[r], &y[r + 1]);
+#endif
+        for (; r < r1; r++) y[r] = ds41_dot_iq1_m_b1(K, W + (size_t)r * rb, xq);
         return;
     }
     const size_t rb = ds41_type_row_bytes(qtype, K);

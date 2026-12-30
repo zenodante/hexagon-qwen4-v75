@@ -1,0 +1,20 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 2-bit Microbenchmark Suite
+===========================================================================
+GGUF Index (/home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS): 5 shards, 1042 tensors, 40/40 routed-expert layers, Engram=OPEN (78.3 ms)
+
+=== [EXP 10 - V13 P2B & Sec 5] RAM-Resident Real 40L Fast Trajectory (137 exp/tok, 0 SSD I/O) ===
+  Trajectory: 40 layers, 135 experts/tok (avg k=3.38), real per-layer qtypes, RAM-resident cold pool
+  [a] 4xA78C only (135 exp/tok)              : 167.61 ms/tok (1.242 ms/exp) | +128.6ms rest = 296.2 ms (3.38 tok/s)
+  [b] +A55 partial GU (2/9 blks, work-steal): 160.07 ms/tok ( -7.54 ms, +4.5%) | wait=0.00ms a55=80/t stole=0/t err=0.0e+00
+  [b] +A55 partial GU (3/9 blks, work-steal): 155.98 ms/tok (-11.62 ms, +6.9%) | wait=0.00ms a55=120/t stole=0/t err=0.0e+00
+  [b] +A55 partial GU (4/9 blks, work-steal): 152.23 ms/tok (-15.37 ms, +9.2%) | wait=0.00ms a55=160/t stole=0/t err=0.0e+00
+  [b] +A55 partial GU (5/9 blks, work-steal): 148.50 ms/tok (-19.11 ms, +11.4%) | wait=0.00ms a55=200/t stole=0/t err=0.0e+00
+  [b] +A55 partial GU (6/9 blks, work-steal): 144.76 ms/tok (-22.85 ms, +13.6%) | wait=0.00ms a55=240/t stole=0/t err=0.0e+00
+  [b] +A55 partial GU (7/9 blks, work-steal): 142.82 ms/tok (-24.78 ms, +14.8%) | wait=1.98ms a55=280/t stole=0/t err=0.0e+00
+  [b] +A55 partial GU (8/9 blks, work-steal): 143.33 ms/tok (-24.27 ms, +14.5%) | wait=4.27ms a55=300/t stole=20/t err=0.0e+00
+  [b] +A55 partial GU (9/9 blks, work-steal): 139.67 ms/tok (-27.94 ms, +16.7%) | wait=1.66ms a55=308/t stole=52/t err=0.0e+00
+  [c1] +HVX 1 exp/L (real memcpy->rpcmem   ): 208.05 ms/tok (+40.44 ms) | copy= 25.4ms wait= 62.4ms dsp=163.3ms bad=0 | +128.6ms=336.7ms (2.97 tok/s) | 5tps_gate: NO-GO (>200ms)
+  [c2] +HVX 1 exp/L (zero-copy static rpcmem): 174.12 ms/tok ( +6.51 ms) | copy=  0.0ms wait= 53.8ms dsp=164.5ms bad=0 | +128.6ms=302.7ms (3.30 tok/s) | 5tps_gate: NO-GO (>200ms)
+
+[DONE] ds41_microbench complete.

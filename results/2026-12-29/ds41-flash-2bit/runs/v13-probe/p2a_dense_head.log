@@ -1,0 +1,51 @@
+--- Process Restart #1 ---
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 2-bit Microbenchmark Suite
+===========================================================================
+
+=== [EXP 9 - V13 P2A] Dense + Head Two-Tier Diagnostic (Live Q6/HMX Clocks + Power Votes) ===
+  [do_init] hvx=4 vtcm=8 MiB init_pwr_rc=0 dq_rc=0 hmx_mode=0x484d5803
+  [0_init_default      ] vrc= 0 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=1267MHz | 37L_dense: host=82.26 dsp=77.46 rpc=4.80 ms | head: host=12.35 dsp=11.56 ms | 37L+head=94.61 ms
+  [1_v3_TURBO_PLUS_LPM1] vrc=-2147482610 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=80.90 dsp=75.94 rpc=4.96 ms | head: host=12.41 dsp=11.63 ms | 37L+head=93.31 ms
+  [2_v3_TURBO_PLUS_LPM3] vrc=-2147482610 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=81.24 dsp=76.47 rpc=4.77 ms | head: host=12.46 dsp=11.45 ms | 37L+head=93.70 ms
+  [3_v3_TURBO_L2_LPM3  ] vrc=-2147482610 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=81.66 dsp=76.81 rpc=4.85 ms | head: host=12.10 dsp=11.44 ms | 37L+head=93.75 ms
+  [4_v3_VCORNER_MAX    ] vrc=-2147482610 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=81.66 dsp=76.74 rpc=4.92 ms | head: host=12.26 dsp=11.50 ms | 37L+head=93.92 ms
+  [5_mips_bw_4000_100G ] vrc=-2147482610 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=81.47 dsp=76.60 rpc=4.88 ms | head: host=12.10 dsp=11.42 ms | 37L+head=93.57 ms
+  [6_hmx_TUR_L2        ] vrc= 0 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=81.40 dsp=76.54 rpc=4.86 ms | head: host=12.34 dsp=11.43 ms | 37L+head=93.75 ms
+  [7_hmx_MAX           ] vrc= 0 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=81.67 dsp=76.86 rpc=4.81 ms | head: host=12.20 dsp=11.48 ms | 37L+head=93.87 ms
+
+[DONE] ds41_microbench complete.
+--- Process Restart #2 ---
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 2-bit Microbenchmark Suite
+===========================================================================
+
+=== [EXP 9 - V13 P2A] Dense + Head Two-Tier Diagnostic (Live Q6/HMX Clocks + Power Votes) ===
+  [do_init] hvx=4 vtcm=8 MiB init_pwr_rc=0 dq_rc=0 hmx_mode=0x484d5803
+  [0_init_default      ] vrc= 0 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=82.46 dsp=77.26 rpc=5.20 ms | head: host=12.41 dsp=11.63 ms | 37L+head=94.86 ms
+  [1_v3_TURBO_PLUS_LPM1] vrc=-2147482610 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=82.16 dsp=77.34 rpc=4.82 ms | head: host=12.30 dsp=11.54 ms | 37L+head=94.45 ms
+  [2_v3_TURBO_PLUS_LPM3] vrc=-2147482610 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=81.09 dsp=76.31 rpc=4.78 ms | head: host=12.12 dsp=11.38 ms | 37L+head=93.21 ms
+  [3_v3_TURBO_L2_LPM3  ] vrc=-2147482610 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=81.33 dsp=76.44 rpc=4.89 ms | head: host=12.11 dsp=11.39 ms | 37L+head=93.43 ms
+  [4_v3_VCORNER_MAX    ] vrc=-2147482610 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=81.38 dsp=76.49 rpc=4.89 ms | head: host=12.16 dsp=11.39 ms | 37L+head=93.54 ms
+  [5_mips_bw_4000_100G ] vrc=-2147482610 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=83.26 dsp=78.44 rpc=4.82 ms | head: host=12.37 dsp=11.60 ms | 37L+head=95.63 ms
+  [6_hmx_TUR_L2        ] vrc= 0 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=82.40 dsp=77.39 rpc=5.01 ms | head: host=12.23 dsp=11.55 ms | 37L+head=94.62 ms
+  [7_hmx_MAX           ] vrc= 0 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=1094MHz | 37L_dense: host=83.39 dsp=78.58 rpc=4.81 ms | head: host=12.31 dsp=11.56 ms | 37L+head=95.70 ms
+
+[DONE] ds41_microbench complete.
+--- Process Restart #3 ---
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 2-bit Microbenchmark Suite
+===========================================================================
+
+=== [EXP 9 - V13 P2A] Dense + Head Two-Tier Diagnostic (Live Q6/HMX Clocks + Power Votes) ===
+  [do_init] hvx=4 vtcm=8 MiB init_pwr_rc=0 dq_rc=0 hmx_mode=0x484d5803
+  [0_init_default      ] vrc= 0 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=81.32 dsp=76.33 rpc=4.99 ms | head: host=12.45 dsp=11.50 ms | 37L+head=93.77 ms
+  [1_v3_TURBO_PLUS_LPM1] vrc=-2147482610 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=81.46 dsp=76.53 rpc=4.92 ms | head: host=12.32 dsp=11.41 ms | 37L+head=93.77 ms
+  [2_v3_TURBO_PLUS_LPM3] vrc=-2147482610 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=81.43 dsp=76.31 rpc=5.12 ms | head: host=12.22 dsp=11.42 ms | 37L+head=93.65 ms
+  [3_v3_TURBO_L2_LPM3  ] vrc=-2147482610 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=81.53 dsp=76.58 rpc=4.95 ms | head: host=12.54 dsp=11.41 ms | 37L+head=94.07 ms
+  [4_v3_VCORNER_MAX    ] vrc=-2147482610 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=81.13 dsp=76.37 rpc=4.77 ms | head: host=12.32 dsp=11.43 ms | 37L+head=93.46 ms
+  [5_mips_bw_4000_100G ] vrc=-2147482610 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=82.22 dsp=77.16 rpc=5.05 ms | head: host=12.35 dsp=11.47 ms | 37L+head=94.57 ms
+  [6_hmx_TUR_L2        ] vrc= 0 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=82.56 dsp=77.67 rpc=4.90 ms | head: host=12.33 dsp=11.58 ms | 37L+head=94.89 ms
+  [7_hmx_MAX           ] vrc= 0 | Q6=1497MHz HMX=   0MHz dcvs=0 CPU3=2361MHz | 37L_dense: host=82.31 dsp=77.29 rpc=5.02 ms | head: host=12.51 dsp=11.60 ms | 37L+head=94.82 ms
+
+[DONE] ds41_microbench complete.

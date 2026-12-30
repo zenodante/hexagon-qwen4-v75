@@ -1,0 +1,60 @@
+=== RESTART 1 ===
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=1017600 cpu3=940800 kHz | chunks=23
+[NPU-DIAG:HEAD] c0=4.85/4.84 c1=4.97/4.96 c2=1.28/1.27 | full1=11.94/11.93 full2=11.92/11.91 full3=11.92/11.90 ms (host/dsp)
+[NPU-DIAG:POST-HEAD] c0_after=5.28/5.27 | full_busyspin=11.45/11.44 ms
+=== RESTART 2 ===
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=1497600 cpu3=1708800 kHz | chunks=23
+[NPU-DIAG:HEAD] c0=4.88/4.87 c1=4.84/4.83 c2=1.25/1.24 | full1=11.33/10.94 full2=10.96/10.95 full3=10.91/10.90 ms (host/dsp)
+[NPU-DIAG:POST-HEAD] c0_after=4.87/4.86 | full_busyspin=10.90/10.89 ms
+=== RESTART 3 ===
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=1344000 cpu3=940800 kHz | chunks=23
+[NPU-DIAG:HEAD] c0=4.88/4.87 c1=4.85/4.85 c2=1.27/1.26 | full1=10.92/10.91 full2=10.92/10.91 full3=10.95/10.94 ms (host/dsp)
+[NPU-DIAG:POST-HEAD] c0_after=4.85/4.84 | full_busyspin=10.87/10.86 ms
+=== RESTART 4 ===
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=1017600 cpu3=1420800 kHz | chunks=23
+[NPU-DIAG:HEAD] c0=4.86/4.85 c1=4.90/4.89 c2=1.28/1.27 | full1=11.82/11.81 full2=11.85/11.84 full3=11.83/11.81 ms (host/dsp)
+[NPU-DIAG:POST-HEAD] c0_after=5.25/5.24 | full_busyspin=11.42/11.41 ms
+=== RESTART 5 ===
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=1190400 cpu3=940800 kHz | chunks=23
+[NPU-DIAG:HEAD] c0=4.87/4.86 c1=4.90/4.89 c2=1.27/1.27 | full1=11.03/11.02 full2=11.14/11.12 full3=11.07/11.06 ms (host/dsp)
+[NPU-DIAG:POST-HEAD] c0_after=4.92/4.91 | full_busyspin=10.92/10.91 ms
+=== RESTART 6 ===
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=1017600 cpu3=940800 kHz | chunks=23
+[NPU-DIAG:HEAD] c0=4.85/4.84 c1=4.88/4.87 c2=1.27/1.26 | full1=11.23/11.22 full2=11.16/11.14 full3=11.15/11.13 ms (host/dsp)
+[NPU-DIAG:POST-HEAD] c0_after=4.92/4.91 | full_busyspin=11.09/11.08 ms
+=== RESTART 7 ===
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=1190400 cpu3=940800 kHz | chunks=23
+[NPU-DIAG:HEAD] c0=4.87/4.86 c1=4.85/4.84 c2=1.25/1.24 | full1=11.13/11.11 full2=10.95/10.94 full3=10.94/10.92 ms (host/dsp)
+[NPU-DIAG:POST-HEAD] c0_after=4.84/4.83 | full_busyspin=10.88/10.87 ms
+=== RESTART 8 ===
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=2112000 cpu3=940800 kHz | chunks=23
+[NPU-DIAG:HEAD] c0=4.86/4.85 c1=4.85/4.84 c2=1.26/1.25 | full1=10.94/10.92 full2=10.95/10.93 full3=10.93/10.91 ms (host/dsp)
+[NPU-DIAG:POST-HEAD] c0_after=4.88/4.87 | full_busyspin=10.90/10.88 ms
+=== RESTART 9 ===
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=2112000 cpu3=940800 kHz | chunks=23
+[NPU-DIAG:HEAD] c0=4.88/4.87 c1=4.83/4.82 c2=1.25/1.24 | full1=11.80/11.79 full2=11.78/11.77 full3=11.77/11.76 ms (host/dsp)
+[NPU-DIAG:POST-HEAD] c0_after=5.21/5.20 | full_busyspin=11.39/11.38 ms
+=== RESTART 10 ===
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=1017600 cpu3=1344000 kHz | chunks=23
+[NPU-DIAG:HEAD] c0=4.89/4.88 c1=4.87/4.86 c2=1.28/1.27 | full1=11.95/11.94 full2=12.00/11.99 full3=11.97/11.96 ms (host/dsp)
+[NPU-DIAG:POST-HEAD] c0_after=5.32/5.31 | full_busyspin=11.42/11.41 ms
+=== RESTART 11 ===
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=1017600 cpu3=2361600 kHz | chunks=23
+[NPU-DIAG:HEAD] c0=4.87/4.86 c1=4.95/4.94 c2=1.27/1.26 | full1=11.92/11.91 full2=11.88/11.86 full3=11.88/11.86 ms (host/dsp)
+[NPU-DIAG:POST-HEAD] c0_after=5.27/5.26 | full_busyspin=11.41/11.40 ms
+=== RESTART 12 ===
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=1420800 cpu3=940800 kHz | chunks=23
+[NPU-DIAG:HEAD] c0=4.90/4.89 c1=4.88/4.87 c2=1.25/1.24 | full1=11.03/11.02 full2=10.95/10.94 full3=10.91/10.90 ms (host/dsp)
+[NPU-DIAG:POST-HEAD] c0_after=4.85/4.84 | full_busyspin=10.94/10.93 ms
+=== RESTART 13 ===
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=1017600 cpu3=940800 kHz | chunks=23
+[NPU-DIAG:HEAD] c0=4.87/4.87 c1=4.87/4.86 c2=1.26/1.25 | full1=10.99/10.98 full2=10.97/10.96 full3=10.95/10.93 ms (host/dsp)
+[NPU-DIAG:POST-HEAD] c0_after=4.85/4.84 | full_busyspin=10.89/10.88 ms
+=== RESTART 14 ===
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=2112000 cpu3=940800 kHz | chunks=23
+[NPU-DIAG:HEAD] c0=4.89/4.88 c1=4.87/4.86 c2=1.27/1.26 | full1=11.87/11.86 full2=11.86/11.85 full3=11.89/11.87 ms (host/dsp)
+[NPU-DIAG:POST-HEAD] c0_after=5.25/5.24 | full_busyspin=11.45/11.44 ms
+=== RESTART 15 ===
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=1017600 cpu3=940800 kHz | chunks=23
+[NPU-DIAG:HEAD] c0=4.91/4.90 c1=4.85/4.84 c2=1.26/1.25 | full1=10.92/10.91 full2=10.92/10.90 full3=10.91/10.90 ms (host/dsp)
+[NPU-DIAG:POST-HEAD] c0_after=4.84/4.83 | full_busyspin=10.86/10.86 ms

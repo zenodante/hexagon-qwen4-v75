@@ -1,0 +1,11 @@
+[1] GET / -> HTTP 200, len=9300, CJK_chars=0
+[2] GET /v1/status: {"mode": "fast", "routing_deterministic": true, "full_output_reproducible": false, "tokenizer": "gguf_bpe", "a55_part_gu": 9, "a55_part_gu_mode": 2, "suffix_macro_prefill": true, "incr_prefill_max": 16}
+[3] Turn 1 (V13 Fast, 256 tok): decode=3.11 tok/s | TTFT=8319.4ms | cached=0(empty_kv) | hit=71.3% | ssd=0.339
+[4] Turn 2 (Short delta=9 -> incr): decode=3.03 tok/s | TTFT=3995.5ms | prompt=308 cached=299(exact_prefix_incr)
+[5] Turn 3 (Long delta=133 -> suffix_macro): decode=3.00 tok/s | TTFT=19988.8ms | prompt=504 cached=371(exact_prefix_suffix_macro)
+[6] Turn 4 (Fast->Standard invalidation): decode=2.12 tok/s | TTFT=45112.8ms | cached=0(mode_mismatch)
+[7] Switch -> fast-v12: {"mode":"fast-v12","deterministic":true,"routing_deterministic":true,"full_output_reproducible":false,"decode_top_k":6,"decode_dyn_k":0.00,"a55_smart":2,"a55_part_gu":0,"a55_part_gu_mode":1,"cold4_relax":0.00,"cache_policy":"lrfu","a55_min_k":3}
+[8] Switch -> fast: {"mode":"fast","deterministic":true,"routing_deterministic":true,"full_output_reproducible":false,"decode_top_k":6,"decode_dyn_k":0.00,"a55_smart":2,"a55_part_gu":9,"a55_part_gu_mode":2,"cold4_relax":0.00,"cache_policy":"lrfu","a55_min_k":3}
+[9] Turn 5 (V13 Fast ZH, 256 tok): decode=3.14 tok/s | TTFT=10785.9ms | hit=76.3% | ssd=0.280
+
+[SERVER SUMMARY] V13 Fast 256-tok turns: T1=3.11, T3=3.00, T5=3.14 | mean=3.08 tok/s

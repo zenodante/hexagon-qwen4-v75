@@ -1,0 +1,41 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, merges=127741, tok=gguf_bpe, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM, HMX_FP16=ON
+[NPU] Allocated 20.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfc000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=1017600 cpu3=2361600 kHz | chunks=22
+[NPU-DIAG:HEAD] c0=4.93/4.92 c1=4.91/4.90 c2=1.27/1.26 | full1=11.86/11.85 full2=11.88/11.87 full3=11.85/11.84 ms (host/dsp)
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 16.11 s (top_k=6, dec_k=6, dyn_k=0.00, cache=lrfu, a55_min_k=3, a55_max=1, fast_iq=0, la_gate=0, engram=ON, hmx_dec_mqa=1)
+
+[PROMPT] 105 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Provide a thorough technical comparison of sliding-window attention with compressed long-range KV memory versus standard full-context paged KV caches for single-stream autoregressive decoding on memory-constrained edge SoCs. Structure your answer into four clear sections: (1) memory footprint scaling from 512 to 32768 tokens, (2) arithmetic intensity and LPDDR5 bandwidth utilization, (3) impact on speculative verification rollback, and (4) practical failure modes when compression ratios exceed 2x."
+[PROMPT_IDS] 0 128803 86148 260 15146 10021 10870 294 38400 4586 14988 5671 418 41761 1606 42487 126664 6464 14842 5103 3530 10386 2067 280 ...
+[OUTPUT] 
+[PREFILL-MACRO] start=0 M_cap=105 HMX=1 | uniq_cold=5049 NPU_exp=988 A55_exp=383 | dense=1625.1 attn=244.0 mhc=690.9 eng=151.2 rtr=303.1 shexp=370.7 hit=0.0 cold=9992.9 io_wait=388.5 npu_wait=527.4 a55_wait=23.0 npu_cp=753.0 npu_hmx=9529.3 head=12.4 ms
+# Sliding-Window Attention with Compressed Long-Range KV vs. Full-Context Paged KV Caches on Edge SoCs
+
+## 1. Memory Footprint Scaling (512 → 32,768 tokens)
+
+**Full-context paged KV cache.** Footprint scales linearly with sequence length: `bytes = L · H_kv · d_head · b · 2` (K and V), where `b` is the storage precision. Page granularity (typically 16–256 tokens) adds internal fragmentation of up to `(page_size − 1) · H_kv · d_head · b · 2` bytes per stream, plus a page-table indirection structure of roughly `L/page_size · 8–16` bytes. For a representative 7B-class model (e.g., 32 layers, 8 KV heads, 128 head dim, FP16), the per-token cost is ~128 KB/token across all layers, giving:
+
+| Context | Full paged KV (FP16) | Sliding window (W=4K, FP16) | Sliding + 2× compressed long-range (FP16) |
+|---|---|---|---|
+| 512 | ~64 MB | ~64 MB (
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (105 tok, B=4): 14818.8 ms (7.09 tok/s) | Cache hit=0.0% | SSD=43.42 GB
+  Decode  (256 tok, 255 steps): 334.8 ms/tok -> 2.99 tok/s | Cache hit=70.6% (24703/34977) | SSD=0.35 GB/tok
+  Breakdown (ms/tok): dense=73.3  attn=18.1  pref=0.0  mhc=10.9  engram=4.4  router=7.2  io_sub=3.0  q8x=0.2  moe_hit=112.7  miss_comp=55.0  io_wait=36.0  het_wait=0.8  head=12.4  misc=0.3
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=4.2/tok | NPU_exp=0.0/tok | a55_wait=0.8 npu_wait=0.0 merge=0.0 | dense_npu=5.4 dense_cpu=6.7 | head_dsp=12.37
+  A55-PartGU (cap=9/9 mode=2): full_hit(L=14.9/t a55=113.0/t stole=20.7/t w=0.60ms) 1_miss(L=13.8/t a55=86.4/t stole=37.8/t w=0.21ms) 2p_miss(L=0.0/t a55=0.0/t stole=0.0/t w=0.00ms)
+[NPU-DIAG:POST] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=2112000 cpu3=2361600 kHz | chunks=22
+  DynK stats: thresh=0.00 layer_dyn=1 avg_k=3.429 | k2=0.0% k3=57.3% k4=42.6% k6=0.1% | cold4_drop=0 kept_hot=0
+  DynK layers: L0=3.00 L1=3.00 L2=3.00 L3=3.00 L4=3.00 L5=3.78 L6=3.87 L7=3.62 L8=3.59 L9=3.73 L10=3.88 L11=3.92 L12=3.93 L13=3.92 L14=3.95 L15=3.00 L16=3.00 L17=3.00 L18=3.00 L19=3.00 L20=3.79 L21=3.84 L22=3.89 L23=3.58 L24=3.85 L25=3.00 L26=3.00 L27=3.00 L28=3.00 L29=3.00 L30=3.00 L31=3.00 L32=3.00 L33=3.00 L34=3.00 L35=4.00 L36=4.00 L37=4.00 L38=4.00 L39=4.00
+  Extra stats: PeakRSS=9498.5 MiB | P50=330.8 P95=386.8 ms/tok | ssd_bytes=88890986496 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+  ColdPipe/V12: cold_pipe=0 det_merge=0 a55_smart=2 | blocked_overlap=0.04 ms/tok (events=8)

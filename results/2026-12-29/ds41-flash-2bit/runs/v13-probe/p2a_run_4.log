@@ -1,0 +1,31 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM, HMX_FP16=ON
+[NPU] Allocated 20.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfc000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr_rc=0 | cpu0=2112000 cpu3=940800 kHz | chunks=22
+[NPU-DIAG:HEAD] c0=4.86/4.86 c1=4.84/4.83 c2=1.28/1.27 | full=12.59/11.79 ms (host/dsp)
+[NPU-DIAG:BUDDY] Node 0, zone   Normal    417    118    122    695    186     31      8    274    868    473    292 
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 17.49 s (top_k=6, dec_k=6, dyn_k=0.00, cache=lrfu, a55_min_k=3, a55_max=1, fast_iq=0, la_gate=0, engram=ON, hmx_dec_mqa=1)
+
+[PROMPT] 18 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Explain why FlashAttention reduces HBM traffic in 3 bullet points."
+[PROMPT_IDS] 0 128803 65106 3939 32958 108558 18749 45936 47 11843 295 223 21 37561 4365 16 128804 128822
+[OUTPUT] 
+[PREFILL-MACRO] M_cap=18 HMX=1 | uniq_cold=2210 NPU_exp=113 A55_exp=174 | dense=469.7 attn=37.1 mhc=121.4 eng=39.4 rtr=56.7 shexp=120.0 hit=0.0 cold=4038.9 io_wait=465.4 npu_wait=108.4 a55_wait=11.1 npu_cp=305.5 npu_hmx=858.1 head=13.0 ms
+- **Tiling keeps attention blocks in on-chip SRAM/registers:** FlashAttention splits Q, K, and
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (18 tok, B=4): 5671.6 ms (3.17 tok/s) | Cache hit=0.0% | SSD=19.02 GB
+  Decode  (24 tok, 23 steps): 474.9 ms/tok -> 2.11 tok/s | Cache hit=59.8% (3301/5520) | SSD=0.83 GB/tok
+  Breakdown (ms/tok): dense=73.1  attn=15.0  pref=0.0  mhc=10.1  engram=4.4  router=7.1  io_sub=1.3  q8x=0.1  moe_hit=169.3  miss_comp=131.6  io_wait=49.1  het_wait=0.0  head=13.1  misc=0.2
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=36.7/tok | NPU_exp=0.0/tok | a55_wait=0.0 npu_wait=0.0 merge=0.1 | dense_npu=5.4 dense_cpu=6.4 | head_dsp=12.38
+[NPU-DIAG:POST] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr_rc=0 | cpu0=2112000 cpu3=2361600 kHz | chunks=22
+  Extra stats: PeakRSS=9431.6 MiB | P50=470.7 P95=524.0 ms/tok | ssd_bytes=19123974144 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+  ColdPipe/V12: cold_pipe=0 det_merge=0 a55_smart=2 | blocked_overlap=0.00 ms/tok (events=15)

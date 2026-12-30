@@ -938,8 +938,8 @@ static void a78_exec_job(a78_pool_t *p, int tid) {
         idx_scores_range(ij, t0, t1);
     } else if (j.kind == CJOB_IQ_GU_SILU) {
         iq_gu_job_t *gj = (iq_gu_job_t *)j.W;
-        /* 36 chunks of 64 rows across 4 A78C cores -> 9.0 chunks/core (0% tail imbalance!) */
-        const int nchunks = DS41_MOE_INTER / 64;
+        /* j.M / 64 chunks across 4 A78C cores (supports full 2304 rows OR partial [b0..b1)*256 rows!) */
+        const int nchunks = j.M / 64;
         const size_t rb_g = ds41_type_row_bytes(gj->qt_g, DS41_H);
         const size_t rb_u = ds41_type_row_bytes(gj->qt_u, DS41_H);
         float hbuf[DS41_QK_K];
@@ -1123,6 +1123,10 @@ typedef struct {
     uint8_t *cp_dst[3];
     size_t cp_sz[3];
 
+    /* Mode E: V13 Partial gate/up block work-stealing (blocks 0..part_cap-1 on 4xA55, A78C steals unclaimed!) */
+    int is_part_gu;
+    int part_cap;
+
     /* Mode B: Stage 1+2 = 4xA55 full expert compute (gate+up+SiLU+Q8_K -> down) */
     int has_exp;
     int qt_g, qt_u, qt_d;
@@ -1141,6 +1145,8 @@ typedef struct {
     volatile int copy_done;
     volatile int next_gu;
     volatile int blk_done[DS41_MOE_INTER / DS41_QK_K];
+    volatile int part_blk_st[DS41_MOE_INTER / DS41_QK_K]; /* 0=unclaimed, 1=claimed, 2=done */
+    volatile int part_blk_go[DS41_MOE_INTER / DS41_QK_K]; /* -1=wait, 0=stop, 1=run */
     volatile int phase1_done;
     volatile int next_dn;
     volatile int done_cnt;
@@ -1251,6 +1257,36 @@ static void *a55_moe_worker_fn(void *arg) {
             continue;
         }
 
+        /* Mode E: V13 Partial gate/up + SiLU + Q8_K block work-stealing (all 4 A55 cores cooperate on 1 block at a time!) */
+        if (j.is_part_gu) {
+            const size_t rb_g = ds41_type_row_bytes(j.qt_g, DS41_H);
+            const size_t rb_u = ds41_type_row_bytes(j.qt_u, DS41_H);
+            for (int b = 0; b < j.part_cap; b++) {
+                if (tid == 0) {
+                    int expected = 0;
+                    int won = __atomic_compare_exchange_n(&p->part_blk_st[b], &expected, 1, 0,
+                                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                    __atomic_store_n(&p->part_blk_go[b], won ? 1 : 0, __ATOMIC_RELEASE);
+                } else {
+                    while (__atomic_load_n(&p->part_blk_go[b], __ATOMIC_ACQUIRE) < 0)
+                        __asm__ volatile("yield" ::: "memory");
+                }
+                if (__atomic_load_n(&p->part_blk_go[b], __ATOMIC_ACQUIRE) == 0) break;
+                int r0 = b * DS41_QK_K + tid * 64;
+                ds41_gemv_iq_rows(j.qt_g, j.wg + (size_t)r0 * rb_g, 0, 64, DS41_H, j.xq_h, j.g_buf + r0);
+                ds41_gemv_iq_rows(j.qt_u, j.wu + (size_t)r0 * rb_u, 0, 64, DS41_H, j.xq_h, j.u_buf + r0);
+                if (__atomic_fetch_add(&p->blk_done[b], 1, __ATOMIC_ACQ_REL) == 3) {
+                    int br0 = b * DS41_QK_K;
+                    const float *gp = j.g_buf + br0, *up = j.u_buf + br0;
+                    for (int i = 0; i < DS41_QK_K; i++) hbuf[i] = silu_limit10(gp[i], up[i]);
+                    quantize_q8_k_blk_neon(hbuf, &j.xq_mid[b]);
+                    __atomic_store_n(&p->part_blk_st[b], 2, __ATOMIC_RELEASE);
+                }
+            }
+            __atomic_fetch_add(&p->done_cnt, 1, __ATOMIC_RELEASE);
+            continue;
+        }
+
         /* Stage 0: 4-way parallel memcpy into uncached rpcmem (draining WC buffers via DSB SY!) */
         if (j.has_copy) {
             for (int s = 0; s < 3; s++) {
@@ -1308,7 +1344,11 @@ static void a55_moe_pool_launch(a55_moe_pool_t *p, const a55_moe_job_t *j) {
     p->job = *j;
     __atomic_store_n(&p->copy_done, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&p->next_gu, 0, __ATOMIC_RELAXED);
-    for (int b = 0; b < DS41_MOE_INTER / DS41_QK_K; b++) __atomic_store_n(&p->blk_done[b], 0, __ATOMIC_RELAXED);
+    for (int b = 0; b < DS41_MOE_INTER / DS41_QK_K; b++) {
+        __atomic_store_n(&p->blk_done[b], 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&p->part_blk_st[b], 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&p->part_blk_go[b], -1, __ATOMIC_RELAXED);
+    }
     __atomic_store_n(&p->phase1_done, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&p->next_dn, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&p->done_cnt, 0, __ATOMIC_RELAXED);
@@ -1421,6 +1461,26 @@ static q4_npu_resp_t npu_exec(npu_ctx_t *n, const q4_npu_cmd_t *cmd,
                               struct q4_dq_buffer *txb, uint32_t ntx) {
     npu_submit(n, cmd, txb, ntx);
     return npu_wait(n);
+}
+
+static q4_npu_resp_t npu_exec_head(npu_ctx_t *n, const q4_npu_cmd_t *cmd,
+                                   struct q4_dq_buffer *txb, uint32_t ntx, int use_spin) {
+    npu_submit(n, cmd, txb, ntx);
+    if (!use_spin || !n->dq_read_nb) return npu_wait(n);
+    /* Continuous dq_read_nb spin on CPU 3 while Hexagon runs lm_head (~10.9-11.5 ms):
+     * keeps CPU3/DDR OPP awake (avoiding +0.5ms bus drop during usleep) AND eliminates 0.67ms IRQ wakeup! */
+    q4_npu_resp_t resp = {0};
+    struct q4_dq_buffer rxb[4];
+    uint32_t rfl = 0, rnb = 0, rml = 0;
+    int rc = -1;
+    for (int spin = 0; spin < 4000000; spin++) {
+        rc = n->dq_read_nb(n->q, &rfl, 4, &rnb, rxb, sizeof(resp), &rml, (uint8_t *)&resp);
+        if (rc == 0) break;
+        __asm__ volatile("yield" ::: "memory");
+    }
+    if (rc != 0) rc = n->dq_read(n->q, &rfl, 4, &rnb, rxb, sizeof(resp), &rml, (uint8_t *)&resp, Q4_DQ_TIMEOUT_NONE);
+    if (rc != 0) resp.status = -9999;
+    return resp;
 }
 
 static int npu_init(npu_ctx_t *n) {
@@ -2853,10 +2913,74 @@ typedef struct {
     float *spec_st_sc;                  /* [4][4][2][512] F32 exact CSA2 rollback */
     uint16_t *spec_win_bak;             /* [3][40][512] FP16 exact SWA ring rollback */
 
+    /* V13 Priority 2B + Head Spin */
+    int      a55_part_gu;         /* 0=off, 2..9 = max 256-row gate/up blocks A55 may claim on last RAM hit */
+    int      a55_part_gu_mode;    /* 1=full-hit only (n_miss_new==0), 2=full-hit+1-miss, 3=any */
+    int      npu_head_spin;       /* 1=usleep(9ms)+spin dq_read_nb on lm_head (-0.65ms FastRPC wakeup) */
+    uint64_t part_gu_layers[3];   /* [0]=full-hit, [1]=1-miss, [2]=2+miss */
+    uint64_t part_gu_a55_blks[3];
+    uint64_t part_gu_stole_blks[3];
+    double   ms_part_gu_wait[3];
+
     /* Timing telemetry (ms) */
     double ms_dense, ms_attn, ms_engram, ms_router, ms_io_sub, ms_q8x, ms_moe_hit, ms_miss_comp, ms_io_wait, ms_head, ms_mhc, ms_misc, ms_pref, ms_het_wait;
     double ms_a55_wait, ms_npu_wait, ms_merge, ms_dense_npu, ms_dense_cpu;
+    double ms_head_dsp, ms_npu_q4_dsp;
+    uint64_t npu_q4_calls;
 } ds41_engine_t;
+
+static void ds41_npu_diag_print(ds41_engine_t *E, const char *tag) {
+    if (!E || !E->npu.ready) return;
+    q4_npu_cmd_t pcmd = {0};
+    pcmd.gemv.op = Q4_OP_POWER_PROBE;
+    pcmd.gemv.in_dim = 0u; /* query only */
+    pcmd.gemv.x_off = Q4_NPU_IO_Y_OFF;
+    q4_npu_resp_t pr = npu_exec(&E->npu, &pcmd, NULL, 0);
+    const uint32_t *po = (const uint32_t *)(E->npu.io_buf + Q4_NPU_IO_Y_OFF);
+    uint64_t bw_max = (uint64_t)po[4] | ((uint64_t)po[8] << 32);
+    long c0 = 0, c3 = 0;
+    FILE *f0 = fopen("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "r");
+    if (f0) { if (fscanf(f0, "%ld", &c0) != 1) c0 = 0; fclose(f0); }
+    FILE *f3 = fopen("/sys/devices/system/cpu/cpu3/cpufreq/scaling_cur_freq", "r");
+    if (f3) { if (fscanf(f3, "%ld", &c3) != 1) c3 = 0; fclose(f3); }
+    printf("[NPU-DIAG:%s] Q6=%.1fMHz HMX=%.1fMHz dcvs=%u mips=%u bw=%.1fGB/s pr=%d | rcs=[%d,%d,%d,%d,%d,%d,%d,%d] | cpu0=%ld cpu3=%ld kHz | chunks=%d\n",
+           tag, po[0] / 1e6, po[1] / 1e6, po[2], po[3], bw_max / 1e9, pr.status,
+           (int)po[9], (int)po[10], (int)po[11], (int)po[12], (int)po[13], (int)po[14], (int)po[15], (int)po[16],
+           c0, c3, E->npu.n_chunks);
+    /* Probe each lm_head chunk + 3x full calls once at INIT */
+    if (E->W.lm_va[0] && strcmp(tag, "INIT") == 0) {
+        memset(E->npu.io_buf + Q4_NPU_IO_X_OFF, 0, DS41_H * sizeof(float));
+        double h_c[3] = {0}, d_c[3] = {0};
+        for (int c = 0; c < 3; c++) {
+            q4_npu_cmd_t lc = {0};
+            lc.gemv.op = Q4_OP_Q6_TILE32_DMA;
+            lc.gemv.in_dim = DS41_H;
+            lc.gemv.group_size = 64u | (48u << 8);
+            lc.gemv.batch = 1u; lc.gemv.n_mats = 1u; lc.gemv.x_off = Q4_NPU_IO_X_OFF;
+            lc.gemv.mats[0] = (q4_mat_desc_t){ E->W.lm_va[c], E->W.lm_base[c], 0u, E->W.lm_rows[c], Q4_NPU_IO_Y_OFF };
+            struct q4_dq_buffer txb = { (uint32_t)E->npu.io_fd, DS41_H * 4u, Q4_NPU_IO_X_OFF, Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+            npu_exec(&E->npu, &lc, &txb, 1); /* warmup */
+            double t0 = now_us();
+            q4_npu_resp_t lr = npu_exec(&E->npu, &lc, &txb, 1);
+            h_c[c] = (now_us() - t0) / 1000.0;
+            d_c[c] = lr.dsp_us / 1000.0;
+        }
+        q4_npu_cmd_t fc = {0};
+        fc.gemv.op = Q4_OP_Q6_TILE32_DMA; fc.gemv.in_dim = DS41_H;
+        fc.gemv.group_size = 64u | (48u << 8); fc.gemv.batch = 1u; fc.gemv.n_mats = 3u; fc.gemv.x_off = Q4_NPU_IO_X_OFF;
+        for (int c = 0; c < 3; c++) fc.gemv.mats[c] = (q4_mat_desc_t){ E->W.lm_va[c], E->W.lm_base[c], 0u, E->W.lm_rows[c], Q4_NPU_IO_Y_OFF };
+        struct q4_dq_buffer txb = { (uint32_t)E->npu.io_fd, DS41_H * 4u, Q4_NPU_IO_X_OFF, Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+        double fh[3], fd[3];
+        for (int r = 0; r < 3; r++) {
+            double t0 = now_us();
+            q4_npu_resp_t fr = npu_exec_head(&E->npu, &fc, &txb, 1, E->npu_head_spin);
+            fh[r] = (now_us() - t0) / 1000.0;
+            fd[r] = fr.dsp_us / 1000.0;
+        }
+        printf("[NPU-DIAG:HEAD] c0=%.2f/%.2f c1=%.2f/%.2f c2=%.2f/%.2f | full1=%.2f/%.2f full2=%.2f/%.2f full3=%.2f/%.2f ms (host/dsp)\n",
+               h_c[0], d_c[0], h_c[1], d_c[1], h_c[2], d_c[2], fh[0], fd[0], fh[1], fd[1], fh[2], fd[2]);
+    }
+}
 
 static inline int qtype_to_bucket(uint32_t qt) {
     if (qt == DS41_TYPE_IQ1_M)   return 0;
@@ -4014,9 +4138,40 @@ static void run_moe_layer(ds41_engine_t *E, int l) {
         if (E->deterministic_merge) nf.npu_dst = E->det_exp_d + (size_t)npu_rank * DS41_H;
     }
 
-    /* Launch Engine 2 (4xA55): parallel copy of npu_sl (if any) + compute of a55_q[0] (if any)! */
+    /* V13 Priority 2B: A55 Partial gate/up block work-stealing on last RAM-hit expert when full A55 is idle! */
+    exp_slot_t *part_sl = NULL;
+    float part_w = 0.0f;
+    int part_rank = -1, part_cap = 0, part_active = 0;
+    int part_bkt = (n_miss_new == 0) ? 0 : ((n_miss_new == 1) ? 1 : 2);
+    if (E->use_a55_moe && E->a55_part_gu > 0 && n_a55_q == 0 && !npu_sl && n_hit >= 2) {
+        int allow_part = (E->a55_part_gu_mode == 1) ? (n_miss_new == 0)
+                       : (E->a55_part_gu_mode == 2) ? (n_miss_new <= 1) : 1;
+        if (allow_part) {
+            n_hit--;
+            part_sl   = hit_slots[n_hit];
+            part_w    = hit_w[n_hit];
+            part_rank = hit_rank[n_hit];
+            part_cap  = E->a55_part_gu;
+            if (part_cap > 9) part_cap = 9;
+            part_active = 1;
+        }
+    }
+
+    /* Launch Engine 2 (4xA55): parallel copy of npu_sl (if any) + compute of a55_q[0] OR partial gate/up! */
     int a55_inflight = 0;
-    if (n_a55_q > 0 || npu_sl) {
+    if (part_active) {
+        a55_moe_job_t aj;
+        memset(&aj, 0, sizeof(aj));
+        aj.is_part_gu = 1;
+        aj.part_cap   = part_cap;
+        aj.qt_g = qt_g; aj.qt_u = qt_u;
+        aj.wg = part_sl->buf[0] + part_sl->lead[0];
+        aj.wu = part_sl->buf[1] + part_sl->lead[1];
+        aj.xq_h = E->xq_h;
+        aj.g_buf = E->a55_g; aj.u_buf = E->a55_u;
+        aj.xq_mid = E->a55_xq_mid;
+        a55_moe_pool_launch(&E->a55_moe, &aj);
+    } else if (n_a55_q > 0 || npu_sl) {
         a55_moe_job_t aj;
         memset(&aj, 0, sizeof(aj));
         if (npu_sl) {
@@ -4130,6 +4285,88 @@ static void run_moe_layer(ds41_engine_t *E, int l) {
             POLL_A55_SINGLE();
         }
         E->ms_moe_hit += (now_us() - th0) / 1000.0;
+    }
+
+#define FINISH_PART_GU() do { \
+    if (part_active) { \
+        double _tp0 = now_us(); \
+        const size_t _rbg = ds41_type_row_bytes(qt_g, DS41_H); \
+        const size_t _rbu = ds41_type_row_bytes(qt_u, DS41_H); \
+        const uint8_t *_pwg = part_sl->buf[0] + part_sl->lead[0]; \
+        const uint8_t *_pwu = part_sl->buf[1] + part_sl->lead[1]; \
+        /* 1. Compute guaranteed blocks [part_cap..9) FIRST so A55 gets maximum overlap time! */ \
+        if (part_cap < 9) { \
+            int _r0 = part_cap * DS41_QK_K; \
+            iq_gu_job_t _pgu = { qt_g, qt_u, E->fast_iq_kernel, _pwg + (size_t)_r0 * _rbg, _pwu + (size_t)_r0 * _rbu, \
+                                 E->xq_h, E->a55_g + _r0, E->a55_u + _r0, E->a55_xq_mid + part_cap, {0} }; \
+            cpu_job_t _jpgu = { CJOB_IQ_GU_SILU, 0, &_pgu, NULL, NULL, (9 - part_cap) * DS41_QK_K, DS41_H }; \
+            a78_pool_run(&E->pool, &_jpgu); \
+            npu_moe_advance(E, &nf, 0); \
+        } \
+        /* 2. Work-steal any unclaimed blocks [0..part_cap) backwards so A78C never waits on unstarted A55 blocks! */ \
+        int _steal_from = part_cap; \
+        for (int _b = part_cap - 1; _b >= 0; _b--) { \
+            int _exp0 = 0; \
+            if (__atomic_compare_exchange_n(&E->a55_moe.part_blk_st[_b], &_exp0, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { \
+                _steal_from = _b; \
+            } else { \
+                break; \
+            } \
+        } \
+        if (_steal_from < part_cap) { \
+            int _r0 = _steal_from * DS41_QK_K; \
+            iq_gu_job_t _sgu = { qt_g, qt_u, E->fast_iq_kernel, _pwg + (size_t)_r0 * _rbg, _pwu + (size_t)_r0 * _rbu, \
+                                 E->xq_h, E->a55_g + _r0, E->a55_u + _r0, E->a55_xq_mid + _steal_from, {0} }; \
+            cpu_job_t _jsgu = { CJOB_IQ_GU_SILU, 0, &_sgu, NULL, NULL, (part_cap - _steal_from) * DS41_QK_K, DS41_H }; \
+            a78_pool_run(&E->pool, &_jsgu); \
+            npu_moe_advance(E, &nf, 0); \
+        } \
+        /* 3. Join A55 in-progress block (usually 0.00 ms!) then run ordered down on 4xA78C! */ \
+        double _tpw0 = now_us(); \
+        a55_moe_pool_wait(&E->a55_moe); \
+        double _tpw1 = now_us(); \
+        double _wms = (_tpw1 - _tpw0) / 1000.0; \
+        E->ms_a55_wait += _wms; \
+        E->ms_het_wait += _wms; \
+        E->ms_part_gu_wait[part_bkt] += _wms; \
+        E->part_gu_layers[part_bkt]++; \
+        E->part_gu_a55_blks[part_bkt] += (uint64_t)_steal_from; \
+        E->part_gu_stole_blks[part_bkt] += (uint64_t)(part_cap - _steal_from); \
+        if (E->deterministic_merge) { \
+            cpu_job_t _jd = { CJOB_IQ, qt_d, part_sl->buf[2] + part_sl->lead[2], E->a55_xq_mid, \
+                              E->det_exp_d + (size_t)part_rank * DS41_H, DS41_H, DS41_MOE_INTER }; \
+            a78_pool_run(&E->pool, &_jd); \
+        } else if (E->fast_iq_kernel) { \
+            iq_down_axpy_job_t _dj = { qt_d, part_sl->buf[2] + part_sl->lead[2], E->a55_xq_mid, E->moe_out, part_w, DS41_H, DS41_MOE_INTER }; \
+            cpu_job_t _jd = { CJOB_IQ_DOWN_AXPY, 0, &_dj, NULL, NULL, DS41_H, DS41_MOE_INTER }; \
+            a78_pool_run(&E->pool, &_jd); \
+        } else { \
+            cpu_job_t _jd = { CJOB_IQ, qt_d, part_sl->buf[2] + part_sl->lead[2], E->a55_xq_mid, E->exp_d, DS41_H, DS41_MOE_INTER }; \
+            a78_pool_run(&E->pool, &_jd); \
+            vec_axpy_f32(E->moe_out, E->exp_d, part_w, DS41_H); \
+        } \
+        npu_moe_advance(E, &nf, 0); \
+        E->ms_moe_hit += ((now_us() - _tp0) / 1000.0) - _wms; \
+        part_active = 0; \
+    } \
+} while (0)
+
+    if (part_active) {
+        int defer_part = 0;
+        if (n_miss > 0) {
+            /* Peek CQEs first: if a cold miss already has gate+up ready, run cold miss first so A55 finishes 100% overlap! */
+            if (use_ur && uring_rem > 0) {
+                uint64_t ud = 0; int32_t res = 0;
+                while (ds41_uring_peek_cqe(&E->ring_moe, &ud, &res)) {
+                    handle_moe_cqe(E, l, ud, res, miss_jobs, miss_req_id);
+                    uring_rem--;
+                }
+            }
+            for (int m = 0; m < n_miss; m++) {
+                if ((__atomic_load_n(&miss_jobs[m].ready_mask, __ATOMIC_ACQUIRE) & 3) == 3) { defer_part = 1; break; }
+            }
+        }
+        if (!defer_part) FINISH_PART_GU();
     }
     if (n_miss_new > 0 && !io_submitted) {
         double ts0 = now_us();
@@ -4401,6 +4638,10 @@ static void run_moe_layer(ds41_engine_t *E, int l) {
         }
     }
 
+    /* If partial gate/up was deferred behind an already-ready cold miss, finish it now! */
+    if (part_active) FINISH_PART_GU();
+#undef FINISH_PART_GU
+
     /* 6. Join remaining async I/O, Hexagon v75 (shexp_dn + optional IQ_GEMV), and 4xA55 expert(s)! */
     if (n_miss_new > 0 || E->pref_rem > 0) {
         double twa = now_us();
@@ -4637,7 +4878,7 @@ static int32_t ds41_forward_token(ds41_engine_t *E, const int32_t *hist, int pos
         (uint32_t)E->npu.io_fd, DS41_H * 4u, Q4_NPU_IO_X_OFF,
         Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0}
     };
-    q4_npu_resp_t r_lm = npu_exec(&E->npu, &cmd, &txb, 1);
+    q4_npu_resp_t r_lm = npu_exec_head(&E->npu, &cmd, &txb, 1, E->npu_head_spin);
     const q4_top_ent_t *top = (const q4_top_ent_t *)(E->npu.io_buf + Q4_NPU_IO_Y_OFF);
     if (E->debug) {
         fprintf(stderr, "  [DBG] lm_head status=%d res=%u top5:", r_lm.status, r_lm.reserved);
@@ -4653,6 +4894,7 @@ static int32_t ds41_forward_token(ds41_engine_t *E, const int32_t *hist, int pos
         fprintf(stderr, " | margin01=%.5f\n", top[0].val - top[1].val);
     }
     E->ms_head += (now_us() - th0) / 1000.0;
+    E->ms_head_dsp += (double)r_lm.dsp_us / 1000.0;
     return top[0].id;
 }
 
@@ -5765,7 +6007,7 @@ static void ds41_forward_batch(ds41_engine_t *E, const int32_t *hist, int start_
         (uint32_t)E->npu.io_fd, (uint32_t)B * DS41_H * 4u, Q4_NPU_IO_X_OFF,
         Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0}
     };
-    q4_npu_resp_t r_lm = npu_exec(&E->npu, &cmd, &txb, 1);
+    q4_npu_resp_t r_lm = npu_exec_head(&E->npu, &cmd, &txb, 1, E->npu_head_spin);
     if (r_lm.status != 0) fprintf(stderr, "[ERR] npu lm_head_batch B=%d status=%d\n", B, r_lm.status);
     const q4_top_ent_t *top = (const q4_top_ent_t *)(E->npu.io_buf + Q4_NPU_IO_Y_OFF);
     if (out_top1) {
@@ -5911,7 +6153,7 @@ int main(int argc, char **argv) {
     int serve_port = 0;
     const char *serve_bind = "127.0.0.1";
     const char *mode_preset = NULL;
-    int serve_incr_max = 48;
+    int serve_incr_max = 16; /* V13: Sec 4D proved suffix_macro beats incr_B4 by 1.6-2.7x from delta>=32 (keep <=16 on incr_B4) */
     int prefill_qd = 6;
     int prefill_hmx_qfix = 1; /* V12 default ON (-2.26 s warm 309t, 0 regression 2K); disable via --no-prefill-hmx-qfix */
     int profile_prefill = 0;
@@ -5919,6 +6161,11 @@ int main(int argc, char **argv) {
     int deterministic_merge = 0;
     int profile_layers = 0;
     int a55_smart = 0;
+    int a55_part_gu = 0;       /* V13 Priority 2B: 0=off, 2..9 = partial gate/up block work-stealing cap */
+    int a55_part_gu_mode = 1;  /* 1=full-hit only, 2=full-hit+1-miss, 3=any */
+    int npu_head_spin = 1;     /* V13: usleep(9ms)+spin dq_read_nb on lm_head (-0.65ms FastRPC wakeup) */
+    int tok_legacy = 0;        /* V13: 0=exact GGUF BPE (default), 1=V12 greedy rollback */
+    int verify_suffix_macro = -1; /* V13: >=1 compares incr_B4 vs suffix_macro vs full_macro from split_pos */
     int dump_logits_pos = -1;
     const char *layer_dyn_k_spec = NULL;
     int dyn_k_min = 2;
@@ -5993,11 +6240,13 @@ int main(int argc, char **argv) {
             static char mode_ldk_buf[96];
             static char mode_c4l_buf[48];
             top_k        = 6;
-            decode_top_k = mc.decode_top_k;
-            decode_dyn_k = mc.decode_dyn_k;
-            a55_min_k    = mc.a55_min_k;
-            a55_smart    = mc.a55_smart;
-            dyn_k_min    = mc.dyn_k_min;
+            decode_top_k     = mc.decode_top_k;
+            decode_dyn_k     = mc.decode_dyn_k;
+            a55_min_k        = mc.a55_min_k;
+            a55_smart        = mc.a55_smart;
+            a55_part_gu      = mc.a55_part_gu;
+            a55_part_gu_mode = mc.a55_part_gu_mode;
+            dyn_k_min        = mc.dyn_k_min;
             cold4_relax  = mc.cold4_relax;
             snprintf(mode_ldk_buf, sizeof(mode_ldk_buf), "%s", mc.layer_dyn_k);
             snprintf(mode_c4l_buf, sizeof(mode_c4l_buf), "%s", mc.cold4_layers);
@@ -6015,6 +6264,12 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--no-sqpoll") == 0) use_sqpoll = 0;
         else if (strcmp(argv[i], "--a55-moe") == 0) use_a55_moe = 1;
         else if (strcmp(argv[i], "--no-a55-moe") == 0) use_a55_moe = 0;
+        else if (strcmp(argv[i], "--a55-part-gu") == 0 && i + 1 < argc) a55_part_gu = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--a55-part-gu-mode") == 0 && i + 1 < argc) a55_part_gu_mode = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--npu-head-spin") == 0) npu_head_spin = 1;
+        else if (strcmp(argv[i], "--no-npu-head-spin") == 0) npu_head_spin = 0;
+        else if (strcmp(argv[i], "--tok-legacy") == 0) tok_legacy = 1;
+        else if (strcmp(argv[i], "--verify-suffix-macro") == 0 && i + 1 < argc) verify_suffix_macro = atoi(argv[++i]);
         else if (strcmp(argv[i], "--npu-moe") == 0) use_npu_moe = 1;
         else if (strcmp(argv[i], "--no-npu-moe") == 0) use_npu_moe = 0;
         else if (strcmp(argv[i], "--lookahead") == 0 && i + 1 < argc) lookahead = atoi(argv[++i]);
@@ -6097,6 +6352,9 @@ int main(int argc, char **argv) {
     E->deterministic_merge = deterministic_merge;
     E->profile_layers  = profile_layers;
     E->a55_smart       = a55_smart;
+    E->a55_part_gu     = a55_part_gu;
+    E->a55_part_gu_mode = a55_part_gu_mode;
+    E->npu_head_spin   = npu_head_spin;
     E->dump_logits_pos = dump_logits_pos;
     E->force_layer_k_l0 = force_layer_k_l0;
     E->force_layer_k_l1 = force_layer_k_l1;
@@ -6128,8 +6386,10 @@ int main(int argc, char **argv) {
     char shard1[512];
     snprintf(shard1, sizeof(shard1), "%s/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf", gguf_dir);
     if (ds41_meta_load(&E->meta, shard1) != 0) { fprintf(stderr, "Meta load failed!\n"); return 4; }
-    printf("[INIT] Meta loaded: vocab=%u, bos=%u, eos=%u, engram_hash=%s\n",
-           E->meta.vocab_size, E->meta.bos_id, E->meta.eos_id, E->meta.has_engram ? "YES" : "NO");
+    E->meta.use_legacy_greedy = tok_legacy;
+    printf("[INIT] Meta loaded: vocab=%u, merges=%u, tok=%s, bos=%u, eos=%u, engram_hash=%s\n",
+           E->meta.vocab_size, E->meta.n_merges, E->meta.use_legacy_greedy ? "legacy_greedy" : "gguf_bpe",
+           E->meta.bos_id, E->meta.eos_id, E->meta.has_engram ? "YES" : "NO");
 
     if (npu_init(&E->npu) != 0) { fprintf(stderr, "Hexagon v75 NPU init failed!\n"); return 5; }
     if (E->use_npu_moe || prefill_batch > 1 || use_spec) {
@@ -6141,6 +6401,7 @@ int main(int argc, char **argv) {
         }
     }
     if (load_dense_weights(dense_path, &E->npu, npu_layers, &E->W) != 0) return 6;
+    ds41_npu_diag_print(E, "INIT");
     if (exp_cache_init(&E->cache, &E->gguf, cache_mb) != 0) return 7;
     E->cache.policy = cache_policy;
     if (ds41_uring_init_ex(&E->ring, 256, use_sqpoll, 5) != 0) { fprintf(stderr, "io_uring init failed!\n"); return 8; }
@@ -6497,6 +6758,91 @@ int main(int argc, char **argv) {
     printf("\n[OUTPUT] ");
     fflush(stdout);
 
+    /* V13 Sec 4D: Suffix Macro-Prefill Parity & Crossover Benchmark (--verify-suffix-macro <split_pos>) */
+    if (verify_suffix_macro > 0 && verify_suffix_macro < n_prompt) {
+        int split = verify_suffix_macro;
+        int delta = n_prompt - split;
+        printf("\n=== [V13-SUFFIX-MACRO] prefix=%d delta=%d total=%d ===\n", split, delta, n_prompt);
+        /* 1. Prefill prefix [0..split-1] with full macro-prefill */
+        int32_t dummy_tok = 0;
+        ds41_kv_reset(&E->kv);
+        ds41_prefill_macro_ex(E, hist, split, 0, prefill_macro > 0 ? prefill_macro : 2048, &dummy_tok);
+
+        /* Snapshot exact post-prefix KV state so both incr_B4 and suffix_macro start from IDENTICAL KV! */
+        size_t sz_win  = (size_t)DS41_N_LAYERS * DS41_SWA_WIN * DS41_HEAD_DIM * sizeof(uint16_t);
+        size_t sz_comp = (size_t)DS41_N_KV_BANKS * (size_t)E->kv.max_ctx * DS41_HEAD_DIM * sizeof(uint16_t);
+        size_t sz_idx  = (size_t)DS41_N_KV_BANKS * (size_t)E->kv.max_ctx * DS41_IDX_DIM * sizeof(uint16_t);
+        size_t sz_st   = (size_t)DS41_N_KV_BANKS * 2u * DS41_HEAD_DIM * sizeof(float);
+        uint16_t *bak_win  = (uint16_t *)malloc(sz_win);
+        uint16_t *bak_comp = (uint16_t *)malloc(sz_comp);
+        uint16_t *bak_idx  = (uint16_t *)malloc(sz_idx);
+        float    *bak_skv  = (float *)malloc(sz_st);
+        float    *bak_ssc  = (float *)malloc(sz_st);
+        memcpy(bak_win,  E->kv.win_kv,     sz_win);
+        memcpy(bak_comp, E->kv.comp_kv,    sz_comp);
+        memcpy(bak_idx,  E->kv.idx_k,      sz_idx);
+        memcpy(bak_skv,  E->kv.comp_st_kv, sz_st);
+        memcpy(bak_ssc,  E->kv.comp_st_sc, sz_st);
+
+        /* 2. Reference path: step-by-step incremental B<=4 on [split..n_prompt-1] */
+        E->want_full_logits = 0;
+        double ti0 = now_us();
+        int32_t tok_incr = 0;
+        for (int p = split; p < n_prompt; ) {
+            int B = n_prompt - p; if (B > prefill_batch) B = prefill_batch;
+            int is_last = (p + B == n_prompt);
+            int32_t top1_b[4] = {0};
+            ds41_forward_batch(E, hist, p, B, 0, is_last, top1_b);
+            if (is_last) tok_incr = top1_b[B - 1];
+            p += B;
+        }
+        double ms_incr = (now_us() - ti0) / 1000.0;
+        q4_top_ent_t top_incr[8];
+        int last_b = ((n_prompt - split) % prefill_batch); if (last_b == 0) last_b = prefill_batch;
+        memcpy(top_incr, (const q4_top_ent_t *)(E->npu.io_buf + Q4_NPU_IO_Y_OFF) + (size_t)(last_b - 1) * Q4_LM_TOPK, sizeof(top_incr));
+        /* Also run 1 decode step at n_prompt to verify post-suffix KV ring & CSA2 parity! */
+        hist[n_prompt] = tok_incr;
+        int32_t dec_incr = ds41_forward_token(E, hist, n_prompt, 0, 1);
+
+        /* 3. Candidate path: Suffix Macro-Prefill (start_pos = split) from IDENTICAL KV snapshot! */
+        memcpy(E->kv.win_kv,     bak_win,  sz_win);
+        memcpy(E->kv.comp_kv,    bak_comp, sz_comp);
+        memcpy(E->kv.idx_k,      bak_idx,  sz_idx);
+        memcpy(E->kv.comp_st_kv, bak_skv,  sz_st);
+        memcpy(E->kv.comp_st_sc, bak_ssc,  sz_st);
+        double ts0 = now_us();
+        int32_t tok_suf = 0;
+        ds41_prefill_macro_ex(E, hist, n_prompt, split, prefill_macro > 0 ? prefill_macro : 2048, &tok_suf);
+        double ms_suf = (now_us() - ts0) / 1000.0;
+        q4_top_ent_t top_suf[8];
+        memcpy(top_suf, (const q4_top_ent_t *)(E->npu.io_buf + Q4_NPU_IO_Y_OFF), sizeof(top_suf));
+        int32_t dec_suf = ds41_forward_token(E, hist, n_prompt, 0, 1);
+
+        /* 4. Baseline full-recompute Macro-Prefill (start_pos = 0) for timing comparison! */
+        ds41_kv_reset(&E->kv);
+        double tf0 = now_us();
+        int32_t tok_full = 0;
+        ds41_prefill_macro_ex(E, hist, n_prompt, 0, prefill_macro > 0 ? prefill_macro : 2048, &tok_full);
+        double ms_full = (now_us() - tf0) / 1000.0;
+
+        float max_top_diff = 0.0f;
+        for (int k = 0; k < 8; k++) {
+            float d = fabsf(top_incr[k].val - top_suf[k].val);
+            if (d > max_top_diff) max_top_diff = d;
+        }
+        printf("[SUFFIX-MACRO-RES] prefix=%d delta=%d | incr_B%d=%.1fms suffix_macro=%.1fms full_macro=%.1fms | speedup_vs_incr=%.2fx vs_full=%.2fx\n",
+               split, delta, prefill_batch, ms_incr, ms_suf, ms_full, ms_incr / ms_suf, ms_full / ms_suf);
+        printf("[SUFFIX-MACRO-PARITY] next_tok: incr=%d(%.3f) suf=%d(%.3f) full=%d | dec1_tok: incr=%d suf=%d | top1_match=%d dec1_match=%d max_top8_diff=%.4f\n",
+               tok_incr, top_incr[0].val, tok_suf, top_suf[0].val, tok_full,
+               dec_incr, dec_suf, (tok_incr == tok_suf), (dec_incr == dec_suf), max_top_diff);
+        free(bak_win); free(bak_comp); free(bak_idx); free(bak_skv); free(bak_ssc);
+        a78_pool_destroy(&E->pool); a55_moe_pool_destroy(&E->a55_moe);
+        if (!E->use_uring_moe) a55_io_pool_destroy(&E->io_pool);
+        ds41_uring_destroy(&E->ring_pref); ds41_uring_destroy(&E->ring_moe); ds41_uring_destroy(&E->ring);
+        npu_destroy(&E->npu); ds41_meta_free(&E->meta); ds41_gguf_close(&E->gguf); free(hist); free(E);
+        return 0;
+    }
+
     /* V8 Layer-by-Layer Macro-Batch Prefill (with CED L20 + Direct FP16 HMX + Sorted O_DIRECT Macro-MoE!) */
     E->inject_short_read = inject_short_read_prefill;
     double t_pf0 = now_us();
@@ -6567,6 +6913,11 @@ int main(int argc, char **argv) {
     uint64_t pf_lookups = E->cache.total_lookups, pf_hits = E->cache.total_hits, pf_ssd = E->cache.total_ssd_bytes;
     E->ms_dense = E->ms_attn = E->ms_engram = E->ms_router = E->ms_io_sub = E->ms_q8x = E->ms_moe_hit = E->ms_miss_comp = E->ms_io_wait = E->ms_head = E->ms_mhc = E->ms_misc = E->ms_pref = E->ms_het_wait = 0.0;
     E->ms_a55_wait = E->ms_npu_wait = E->ms_merge = E->ms_dense_npu = E->ms_dense_cpu = 0.0;
+    E->ms_head_dsp = E->ms_npu_q4_dsp = 0.0; E->npu_q4_calls = 0;
+    memset(E->part_gu_layers, 0, sizeof(E->part_gu_layers));
+    memset(E->part_gu_a55_blks, 0, sizeof(E->part_gu_a55_blks));
+    memset(E->part_gu_stole_blks, 0, sizeof(E->part_gu_stole_blks));
+    memset(E->ms_part_gu_wait, 0, sizeof(E->ms_part_gu_wait));
     memset(E->la_l_iss, 0, sizeof(E->la_l_iss));
     memset(E->la_l_hit, 0, sizeof(E->la_l_hit));
     memset(E->dyn_k_hist, 0, sizeof(E->dyn_k_hist));
@@ -6960,12 +7311,21 @@ int main(int argc, char **argv) {
                E->ms_io_sub / n_dec_toks, E->ms_q8x / n_dec_toks, E->ms_moe_hit / n_dec_toks,
                E->ms_miss_comp / n_dec_toks, E->ms_io_wait / n_dec_toks, E->ms_het_wait / n_dec_toks,
                E->ms_head / n_dec_toks, E->ms_misc / n_dec_toks);
-        printf("  Het/Pref stats: lookahead=%llu/%llu (%.1f%% prec) | A55_exp=%.1f/tok | NPU_exp=%.1f/tok | a55_wait=%.1f npu_wait=%.1f merge=%.1f | dense_npu=%.1f dense_cpu=%.1f\n",
+        printf("  Het/Pref stats: lookahead=%llu/%llu (%.1f%% prec) | A55_exp=%.1f/tok | NPU_exp=%.1f/tok | a55_wait=%.1f npu_wait=%.1f merge=%.1f | dense_npu=%.1f dense_cpu=%.1f | head_dsp=%.2f\n",
                (unsigned long long)E->pref_hits, (unsigned long long)E->pref_issued,
                E->pref_issued ? (100.0 * E->pref_hits / E->pref_issued) : 0.0,
                (double)E->a55_exps / n_dec_toks, (double)E->npu_exps / n_dec_toks,
                E->ms_a55_wait / n_dec_toks, E->ms_npu_wait / n_dec_toks, E->ms_merge / n_dec_toks,
-               E->ms_dense_npu / n_dec_toks, E->ms_dense_cpu / n_dec_toks);
+               E->ms_dense_npu / n_dec_toks, E->ms_dense_cpu / n_dec_toks,
+               E->ms_head_dsp / n_dec_toks);
+        if (E->a55_part_gu > 0) {
+            printf("  A55-PartGU (cap=%d/9 mode=%d): full_hit(L=%.1f/t a55=%.1f/t stole=%.1f/t w=%.2fms) 1_miss(L=%.1f/t a55=%.1f/t stole=%.1f/t w=%.2fms) 2p_miss(L=%.1f/t a55=%.1f/t stole=%.1f/t w=%.2fms)\n",
+                   E->a55_part_gu, E->a55_part_gu_mode,
+                   (double)E->part_gu_layers[0] / n_dec_toks, (double)E->part_gu_a55_blks[0] / n_dec_toks, (double)E->part_gu_stole_blks[0] / n_dec_toks, E->ms_part_gu_wait[0] / n_dec_toks,
+                   (double)E->part_gu_layers[1] / n_dec_toks, (double)E->part_gu_a55_blks[1] / n_dec_toks, (double)E->part_gu_stole_blks[1] / n_dec_toks, E->ms_part_gu_wait[1] / n_dec_toks,
+                   (double)E->part_gu_layers[2] / n_dec_toks, (double)E->part_gu_a55_blks[2] / n_dec_toks, (double)E->part_gu_stole_blks[2] / n_dec_toks, E->ms_part_gu_wait[2] / n_dec_toks);
+        }
+        ds41_npu_diag_print(E, "POST");
         if (E->decode_dyn_k > 0.0f || E->has_layer_dyn_k || E->force_layer_k_val > 0) {
             uint64_t dk[4] = {0, 0, 0, 0};
             for (int l = 0; l < DS41_N_LAYERS; l++) for (int j = 0; j < 4; j++) dk[j] += E->dyn_k_hist[l][j];

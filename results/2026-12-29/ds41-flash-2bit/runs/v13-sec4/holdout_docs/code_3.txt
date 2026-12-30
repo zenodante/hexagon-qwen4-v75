@@ -1,0 +1,49 @@
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+typedef struct {
+    uint8_t *buf;
+    size_t   cap_mask;
+    size_t   head;
+    size_t   tail;
+} ring_buffer_t;
+
+int ring_buffer_init(ring_buffer_t *rb, uint8_t *backing, size_t cap_pow2) {
+    if (!rb || !backing || cap_pow2 < 2 || (cap_pow2 & (cap_pow2 - 1u)) != 0) return -1;
+    rb->buf      = backing;
+    rb->cap_mask = cap_pow2 - 1u;
+    rb->head     = 0;
+    rb->tail     = 0;
+    return 0;
+}
+
+size_t ring_buffer_size(const ring_buffer_t *rb) {
+    return rb->head - rb->tail;
+}
+
+size_t ring_buffer_push(ring_buffer_t *rb, const uint8_t *src, size_t n) {
+    size_t cap  = rb->cap_mask + 1u;
+    size_t free_bytes = cap - (rb->head - rb->tail);
+    if (n > free_bytes) n = free_bytes;
+    size_t idx   = rb->head & rb->cap_mask;
+    size_t first = cap - idx;
+    if (first > n) first = n;
+    memcpy(rb->buf + idx, src, first);
+    if (n > first) memcpy(rb->buf, src + first, n - first);
+    rb->head += n;
+    return n;
+}
+
+size_t ring_buffer_pop(ring_buffer_t *rb, uint8_t *dst, size_t n) {
+    size_t avail = rb->head - rb->tail;
+    if (n > avail) n = avail;
+    size_t cap   = rb->cap_mask + 1u;
+    size_t idx   = rb->tail & rb->cap_mask;
+    size_t first = cap - idx;
+    if (first > n) first = n;
+    memcpy(dst, rb->buf + idx, first);
+    if (n > first) memcpy(dst + first, rb->buf, n - first);
+    rb->tail += n;
+    return n;
+}

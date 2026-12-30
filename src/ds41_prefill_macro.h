@@ -628,8 +628,9 @@ typedef struct {
     const float *idx_w_m;    /* [M_act][32] */
     int16_t *topk_idxs_m;    /* [M_act][512] */
     int *topk_cnt_m;         /* [M_act] */
-    uint8_t *cand_mask_m;    /* [128][max_ctx] */
+    uint8_t *cand_mask_m;    /* [cand_cap][max_ctx] */
     int ced_m0;
+    int cand_cap;
     volatile int next_m;
 } par_idx_macro_ctx_t;
 
@@ -656,7 +657,7 @@ static void par_idx_macro_fn(void *vctx, int tid, int nt) {
             for (int t = 0; t < compress_len; t++) tids[t] = (int16_t)t;
             if (c->l == DS41_CAND_SRC && (c->m_base + m) >= c->ced_m0) {
                 int dm = (c->m_base + m) - c->ced_m0;
-                if (dm >= 0 && dm < DS41_SWA_WIN)
+                if (dm >= 0 && dm < c->cand_cap)
                     memset(c->cand_mask_m + (size_t)dm * (size_t)E->kv.max_ctx, 1, (size_t)compress_len);
             }
             continue;
@@ -672,7 +673,7 @@ static void par_idx_macro_fn(void *vctx, int tid, int nt) {
         int use_cand = 0;
         if (c->l > DS41_CAND_SRC) {
             int dm = (c->m_base + m) - c->ced_m0;
-            if (dm >= 0 && dm < DS41_SWA_WIN) {
+            if (dm >= 0 && dm < c->cand_cap) {
                 cm = c->cand_mask_m + (size_t)dm * (size_t)E->kv.max_ctx;
                 use_cand = 1;
             }
@@ -682,7 +683,7 @@ static void par_idx_macro_fn(void *vctx, int tid, int nt) {
 
         if (c->l == DS41_CAND_SRC && (c->m_base + m) >= c->ced_m0) {
             int dm = (c->m_base + m) - c->ced_m0;
-            if (dm >= 0 && dm < DS41_SWA_WIN) {
+            if (dm >= 0 && dm < c->cand_cap) {
                 uint8_t *dst_cm = c->cand_mask_m + (size_t)dm * (size_t)E->kv.max_ctx;
                 int n_blk = (compress_len + DS41_CAND_BLK - 1) / DS41_CAND_BLK;
                 if (n_blk <= DS41_CAND_TOPK) {
@@ -1085,15 +1086,20 @@ static void macro_hmx_drv_destroy(macro_hmx_drv_t *d) {
     d->active = 0;
 }
 
-/* Main Layer-by-Layer Macro-Batch Prefill entry point */
-static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prompt,
-                               int macro_max, int32_t *out_next_tok) {
+/* Main Layer-by-Layer Macro-Batch Prefill entry point (V13: supports suffix start_pos >= 0!) */
+static void ds41_prefill_macro_ex(ds41_engine_t *E, const int32_t *hist, int n_prompt,
+                                  int start_pos, int macro_max, int32_t *out_next_tok) {
+    if (start_pos < 0) start_pos = 0;
+    if (start_pos >= n_prompt) return;
     if (macro_max < 64) macro_max = 64;
     if (macro_max > 2048) macro_max = 2048;
-    int M_cap = (n_prompt < macro_max) ? n_prompt : macro_max;
-    const int ced_end = (n_prompt > DS41_SWA_WIN) ? (n_prompt - DS41_SWA_WIN) : 0;
+    int n_suffix = n_prompt - start_pos;
+    int M_cap = (n_suffix < macro_max) ? n_suffix : macro_max;
+    /* When start_pos > 0 (suffix macro-prefill), disable CED pruning so all suffix tokens update L0..L39 KV identically to incremental B<=4! */
+    const int ced_end = (start_pos > 0) ? 0 : ((n_prompt > DS41_SWA_WIN) ? (n_prompt - DS41_SWA_WIN) : 0);
+    const int cand_cap = (start_pos > 0) ? M_cap : DS41_SWA_WIN;
 
-    /* Allocate temporary Macro-Batch buffers (~220 MiB @ 439 tok, ~445 MiB @ 2048 tok; freed on return!) */
+    /* Allocate temporary Macro-Batch buffers (~220 MiB @ 439 tok, ~40 MiB @ 78-tok suffix; freed on return!) */
     float *H_m        = (float *)alloc_4k((size_t)M_cap * DS41_HC_DIM * sizeof(float));
     float *x_norm_m   = (float *)alloc_4k((size_t)M_cap * DS41_H * sizeof(float));
     float *delta_m    = (float *)alloc_4k((size_t)M_cap * DS41_H * sizeof(float));
@@ -1109,7 +1115,7 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
     ds41_block_q8_k_t *xq_h_m = (ds41_block_q8_k_t *)alloc_4k((size_t)M_cap * (DS41_H / DS41_QK_K) * sizeof(ds41_block_q8_k_t));
     int16_t *topk_idxs_m = (int16_t *)calloc((size_t)M_cap * DS41_IDX_TOPK, sizeof(int16_t));
     int     *topk_cnt_m  = (int *)calloc((size_t)M_cap, sizeof(int));
-    uint8_t *cand_mask_m = (uint8_t *)calloc((size_t)DS41_SWA_WIN * (size_t)E->kv.max_ctx, 1);
+    uint8_t *cand_mask_m = (uint8_t *)calloc((size_t)cand_cap * (size_t)E->kv.max_ctx, 1);
 
     /* Sub-batch S=64 / S=128 dense & attention scratch */
     const int S_ATTN = 64;
@@ -1185,7 +1191,7 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
                            delta_npu_m, npu_x_m, npu_g_m, npu_u_m, npu_h_m, npu_d_m);
     }
 
-    for (int chunk_start = 0; chunk_start < n_prompt; chunk_start += macro_max) {
+    for (int chunk_start = start_pos; chunk_start < n_prompt; chunk_start += macro_max) {
         int M = (chunk_start + macro_max <= n_prompt) ? macro_max : (n_prompt - chunk_start);
         int is_last_chunk = (chunk_start + M == n_prompt);
         int ced_m0 = ced_end - chunk_start;
@@ -1396,7 +1402,7 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
                         for (int t = 0; t < cl; t++) tids[t] = (int16_t)t;
                         if (l == DS41_CAND_SRC && (m_base + m) >= ced_m0) {
                             int dm = (m_base + m) - ced_m0;
-                            if (dm >= 0 && dm < DS41_SWA_WIN)
+                            if (dm >= 0 && dm < cand_cap)
                                 memset(cand_mask_m + (size_t)dm * (size_t)E->kv.max_ctx, 1, (size_t)cl);
                         }
                     }
@@ -1410,7 +1416,7 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
 
                     par_idx_macro_ctx_t ic = {
                         l, bank, chunk_start, M_act, m_base, E, idx_q_m, idx_w_m,
-                        topk_idxs_m, topk_cnt_m, cand_mask_m, ced_m0, 0
+                        topk_idxs_m, topk_cnt_m, cand_mask_m, ced_m0, cand_cap, 0
                     };
                     cpu_job_t ji = { CJOB_PARALLEL_FN, 0, (const void *)par_idx_macro_fn, &ic, NULL, 0, 0 };
                     a78_pool_run(&E->pool, &ji);
@@ -2101,7 +2107,7 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
                 (uint32_t)E->npu.io_fd, DS41_H * 4u, Q4_NPU_IO_X_OFF,
                 Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0}
             };
-            q4_npu_resp_t r_lm = npu_exec(&E->npu, &cmd, &txb, 1);
+            q4_npu_resp_t r_lm = npu_exec_head(&E->npu, &cmd, &txb, 1, E->npu_head_spin);
             if (r_lm.status != 0) fprintf(stderr, "[ERR] npu lm_head macro status=%d\n", r_lm.status);
             const q4_top_ent_t *top = (const q4_top_ent_t *)(E->npu.io_buf + Q4_NPU_IO_Y_OFF);
             *out_next_tok = top[0].id;
@@ -2111,8 +2117,8 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
 
     macro_hmx_drv_destroy(&hmx_drv);
 
-    printf("\n[PREFILL-MACRO] M_cap=%d HMX=%d | uniq_cold=%llu NPU_exp=%llu A55_exp=%llu | dense=%.1f attn=%.1f mhc=%.1f eng=%.1f rtr=%.1f shexp=%.1f hit=%.1f cold=%.1f io_wait=%.1f npu_wait=%.1f a55_wait=%.1f npu_cp=%.1f npu_hmx=%.1f head=%.1f ms\n",
-           M_cap, (E->npu.hmx_fp16 && E->use_hmx_prefill),
+    printf("\n[PREFILL-MACRO] start=%d M_cap=%d HMX=%d | uniq_cold=%llu NPU_exp=%llu A55_exp=%llu | dense=%.1f attn=%.1f mhc=%.1f eng=%.1f rtr=%.1f shexp=%.1f hit=%.1f cold=%.1f io_wait=%.1f npu_wait=%.1f a55_wait=%.1f npu_cp=%.1f npu_hmx=%.1f head=%.1f ms\n",
+           start_pos, M_cap, (E->npu.hmx_fp16 && E->use_hmx_prefill),
            (unsigned long long)pf_uniq_cold, (unsigned long long)hmx_drv.total_exps, (unsigned long long)pf_a55_exps,
            pf_dense, pf_attn, pf_mhc, pf_eng, pf_rtr, pf_shexp, pf_moe_hit, pf_moe_cold,
            pf_io_wait, pf_npu_wait, pf_a55_wait, hmx_drv.ms_copy, hmx_drv.ms_hmx, pf_head);
@@ -2136,6 +2142,11 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
     free(cand_mask_m); free(topk_cnt_m); free(topk_idxs_m); free(xq_h_m);
     free(rlogits_m); free(mhc_comb_m); free(mhc_post_m); free(mhc_pre_b); free(mhc_pre_a);
     free(qr_m); free(kv_f16_m); free(kv_vec_m); free(delta_npu_m); free(delta_m); free(x_norm_m); free(H_m);
+}
+
+static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prompt,
+                               int macro_max, int32_t *out_next_tok) {
+    ds41_prefill_macro_ex(E, hist, n_prompt, 0, macro_max, out_next_tok);
 }
 
 #endif /* DS41_PREFILL_MACRO_H */

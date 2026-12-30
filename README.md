@@ -1,8 +1,8 @@
 # hexagon-qwen4-v75 (Arduino VENTUNO Q / Hexagon v75 Linux Port)
 
-> **Branch `exp/v75-ds41-flash-2bit` — DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS + 110.6 GB Engram, V12)**:  
-> Bare-metal VENTUNO Q engine (`./ds41-serve --menu` English TUI + Web UI + OpenAI/SSE API) delivering **`2.045 tok/s` exact `k=6`**, **`2.889–2.958 tok/s` V12 strictly deterministic Fast** (independent holdout ΔNLL `+0.90%`), **`2.914–3.073 tok/s` V12 cache-aware Fast** (ΔNLL `+1.28%`), and **`24.36 tok/s` 2K prefill**.  
-> See [**DeepSeek-V4.1-Flash V12 Benchmark Summary**](results/2026-12-29/ds41-flash-2bit/README.md) and [**V12 Full Execution Report (`V12_EXECUTION_REPORT_ZH.md`)**](results/2026-12-29/ds41-flash-2bit/V12_EXECUTION_REPORT_ZH.md).
+> **Branch `exp/v75-ds41-flash-2bit` — DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS + 110.6 GB Engram, V13)**:  
+> Bare-metal VENTUNO Q engine (`./ds41-serve --menu` 100% English TUI + Web UI + OpenAI/SSE API) with **A55 Partial `gate/up` Block Work-Stealing (`cap=9/9, mode=2`)**, **official GGUF 127,741-merge BPE** (`6/6` raw Python exec PASS, `19/19` num specs exact), **Suffix Macro-Prefill (`start_pos > 0`, 13/13 exact parity, 1.28–12.16× speedup)**, and **continuous busy-spin `lm_head`**, delivering **`3.08 tok/s` persistent-server Fast decode** (`3.00–3.14 tok/s` across 4/4 turns), **`3.045–3.054 tok/s` CLI thermal steady-state Fast decode** (clean `v13_fast` / 12-run `v13_partgu`, both FAST `3.068` & SLOW `3.019` NPU tiers > 3.0 tok/s), **`2.05–2.12 tok/s` exact `k=6`**, and **`24.36 tok/s` 2K prefill**.  
+> See [**DeepSeek-V4.1-Flash V13 Benchmark Summary**](results/2026-12-29/ds41-flash-2bit/README.md) and [**V13 Full Execution Report (`V13_EXECUTION_REPORT_ZH.md`)**](results/2026-12-29/ds41-flash-2bit/V13_EXECUTION_REPORT_ZH.md).
 
 > **Upstream Project & Original Author**: This repository is a **Hexagon v75 + Linux aarch64** port of [**afsozer/hexagon-qwen4**](https://github.com/afsozer/hexagon-qwen4) by [**@afsozer**](https://github.com/afsozer) (MIT License). All core bare-metal Hexagon HVX kernels, Dual-Chip prefill, Asymmetric `g64` 128K KV cache, native 4-bit MTP speculative decoding, and `Q4LP` zero-LoRA recurrent depth (`40 → 72` layers) originate from upstream.
 

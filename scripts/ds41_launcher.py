@@ -102,10 +102,10 @@ STANDARD_PRESET = Preset(
 FAST_PRESET = Preset(
     key="fast",
     mode_flag="fast",
-    title="Fast V12 (Deterministic)",
-    menu_name="Layer-wise deterministic routing (Recommended)",
-    summary="V12 layer-wise deterministic routing (k>=3, L35-39=k4) + Smart A55 gate. Holdout dNLL +0.90% (beats V11 +2.06%).",
-    detail_line="V12-det (avg_k~3.40)   ·   ~2.96 tok/s   ·   0.29 GB/tok SSD   ·   Deterministic",
+    title="Fast V13 (Deterministic)",
+    menu_name="V13 deterministic 3+ tok/s (Recommended)",
+    summary="V13 deterministic routing + SDK Hexagon NPU power lock + A55 partial gate/up work-stealing + GGUF BPE + suffix macro-prefill.",
+    detail_line="V13-Fast (avg_k~3.40)   ·   3.0+ tok/s   ·   0.33 GB/tok SSD   ·   Routing Deterministic",
     decode_top_k=6,
     decode_dyn_k=0.0,
     cache_policy="lrfu",
@@ -122,6 +122,22 @@ MENU_PRESETS: Tuple[Preset, ...] = (
 )
 
 CLI_PRESETS: Tuple[Preset, ...] = (
+    Preset(
+        key="fast-v12",
+        mode_flag="fast-v12",
+        title="Fast V12 (Rollback)",
+        menu_name="V12 Fast rollback (no A55 partial gate/up)",
+        summary="V12 layer-wise deterministic routing without A55 partial gate/up work-stealing (rollback reference).",
+        detail_line="V12-det rollback   ·   ~2.9 tok/s   ·   0.33 GB/tok SSD   ·   Routing Deterministic",
+        decode_top_k=6,
+        decode_dyn_k=0.0,
+        cache_policy="lrfu",
+        pipe_hmx_mqa=True,
+        a55_min_k=3,
+        a55_smart=2,
+        dyn_k_min=3,
+        layer_dyn_k="default=0.68,0-4=k3,5-9=0.66,15-19=k3,25-34=k3,35-39=k4",
+    ),
     Preset(
         key="fast-cold4",
         mode_flag="fast-cold4",

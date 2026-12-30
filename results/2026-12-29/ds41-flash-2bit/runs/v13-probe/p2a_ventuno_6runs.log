@@ -1,0 +1,66 @@
+=== RUN 1 ===
+MemFree:        12244908 kB Cached:          2390464 kB SwapCached:            0 kB Slab:             265088 kB SReclaimable:      95716 kB 
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr_rc=0 | cpu0=1017600 cpu3=2361600 kHz | chunks=22
+[NPU-DIAG:HEAD] c0=4.88/4.86 c1=4.89/4.88 c2=1.29/1.28 | full=12.86/11.89 ms (host/dsp)
+[NPU-DIAG:BUDDY] Node 0, zone   Normal    412    115     51    738    209     57     23     10      2    220    292 
+[PREFILL-MACRO] M_cap=18 HMX=1 | uniq_cold=2210 NPU_exp=112 A55_exp=183 | dense=481.6 attn=38.0 mhc=133.0 eng=39.4 rtr=56.5 shexp=120.5 hit=0.0 cold=4096.1 io_wait=410.1 npu_wait=74.1 a55_wait=24.0 npu_cp=281.5 npu_hmx=821.4 head=13.1 ms
+  Decode  (24 tok, 23 steps): 477.2 ms/tok -> 2.10 tok/s | Cache hit=59.5% (3285/5520) | SSD=0.84 GB/tok
+  Breakdown (ms/tok): dense=73.4  attn=15.2  pref=0.0  mhc=11.3  engram=4.4  router=7.1  io_sub=1.4  q8x=0.1  moe_hit=170.9  miss_comp=133.4  io_wait=43.2  het_wait=2.7  head=13.1  misc=0.5
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=36.7/tok | NPU_exp=0.0/tok | a55_wait=2.6 npu_wait=0.0 merge=0.1 | dense_npu=5.5 dense_cpu=6.4 | head_dsp=12.44
+[NPU-DIAG:POST] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr_rc=0 | cpu0=2112000 cpu3=2361600 kHz | chunks=22
+  Extra stats: PeakRSS=9431.4 MiB | P50=474.3 P95=517.4 ms/tok | ssd_bytes=19251675136 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+=== RUN 2 ===
+MemFree:        13671988 kB Cached:           787688 kB SwapCached:            0 kB Slab:             265100 kB SReclaimable:      95716 kB 
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr_rc=0 | cpu0=1017600 cpu3=940800 kHz | chunks=22
+[NPU-DIAG:HEAD] c0=4.85/4.84 c1=4.84/4.83 c2=1.26/1.25 | full=11.75/10.92 ms (host/dsp)
+[NPU-DIAG:BUDDY] Node 0, zone   Normal    412   1320    537    732    249     61   1652    465    537    345    291 
+[PREFILL-MACRO] M_cap=18 HMX=1 | uniq_cold=2201 NPU_exp=114 A55_exp=181 | dense=460.6 attn=37.6 mhc=125.9 eng=38.6 rtr=55.9 shexp=120.8 hit=0.0 cold=4020.5 io_wait=389.6 npu_wait=115.5 a55_wait=7.5 npu_cp=303.7 npu_hmx=855.7 head=12.0 ms
+  Decode  (24 tok, 23 steps): 460.2 ms/tok -> 2.17 tok/s | Cache hit=59.6% (3289/5520) | SSD=0.84 GB/tok
+  Breakdown (ms/tok): dense=67.3  attn=15.5  pref=0.0  mhc=10.5  engram=4.0  router=7.0  io_sub=1.6  q8x=0.1  moe_hit=170.2  miss_comp=132.8  io_wait=38.4  het_wait=0.0  head=12.0  misc=0.2
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=36.8/tok | NPU_exp=0.0/tok | a55_wait=0.0 npu_wait=0.0 merge=0.1 | dense_npu=5.0 dense_cpu=6.4 | head_dsp=11.32
+[NPU-DIAG:POST] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr_rc=0 | cpu0=2112000 cpu3=2361600 kHz | chunks=22
+  Extra stats: PeakRSS=9432.2 MiB | P50=457.3 P95=488.1 ms/tok | ssd_bytes=19223199744 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+=== RUN 3 ===
+MemFree:        13661252 kB Cached:           812016 kB SwapCached:            0 kB Slab:             265124 kB SReclaimable:      95716 kB 
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr_rc=0 | cpu0=1017600 cpu3=2361600 kHz | chunks=22
+[NPU-DIAG:HEAD] c0=4.86/4.85 c1=4.88/4.87 c2=1.28/1.27 | full=12.11/10.91 ms (host/dsp)
+[NPU-DIAG:BUDDY] Node 0, zone   Normal    413    918    732    729    240     61     16    250    860    465    292 
+[PREFILL-MACRO] M_cap=18 HMX=1 | uniq_cold=2206 NPU_exp=109 A55_exp=190 | dense=467.3 attn=37.6 mhc=120.7 eng=39.1 rtr=56.6 shexp=117.8 hit=0.0 cold=4195.5 io_wait=351.2 npu_wait=98.8 a55_wait=0.0 npu_cp=298.0 npu_hmx=840.5 head=12.1 ms
+  Decode  (24 tok, 23 steps): 461.3 ms/tok -> 2.17 tok/s | Cache hit=60.3% (3326/5520) | SSD=0.82 GB/tok
+  Breakdown (ms/tok): dense=67.4  attn=15.3  pref=0.0  mhc=10.7  engram=4.0  router=7.1  io_sub=2.2  q8x=0.1  moe_hit=172.1  miss_comp=131.7  io_wait=37.9  het_wait=0.0  head=12.1  misc=0.3
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=36.7/tok | NPU_exp=0.0/tok | a55_wait=0.0 npu_wait=0.0 merge=0.1 | dense_npu=5.0 dense_cpu=6.4 | head_dsp=11.35
+[NPU-DIAG:POST] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr_rc=0 | cpu0=2112000 cpu3=2361600 kHz | chunks=22
+  Extra stats: PeakRSS=9434.0 MiB | P50=456.7 P95=486.5 ms/tok | ssd_bytes=18897117184 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+=== RUN 4 ===
+MemFree:        13709596 kB Cached:           758692 kB SwapCached:            0 kB Slab:             265092 kB SReclaimable:      95716 kB 
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr_rc=0 | cpu0=2112000 cpu3=940800 kHz | chunks=22
+[NPU-DIAG:HEAD] c0=4.86/4.86 c1=4.84/4.83 c2=1.28/1.27 | full=12.59/11.79 ms (host/dsp)
+[NPU-DIAG:BUDDY] Node 0, zone   Normal    417    118    122    695    186     31      8    274    868    473    292 
+[PREFILL-MACRO] M_cap=18 HMX=1 | uniq_cold=2210 NPU_exp=113 A55_exp=174 | dense=469.7 attn=37.1 mhc=121.4 eng=39.4 rtr=56.7 shexp=120.0 hit=0.0 cold=4038.9 io_wait=465.4 npu_wait=108.4 a55_wait=11.1 npu_cp=305.5 npu_hmx=858.1 head=13.0 ms
+  Decode  (24 tok, 23 steps): 474.9 ms/tok -> 2.11 tok/s | Cache hit=59.8% (3301/5520) | SSD=0.83 GB/tok
+  Breakdown (ms/tok): dense=73.1  attn=15.0  pref=0.0  mhc=10.1  engram=4.4  router=7.1  io_sub=1.3  q8x=0.1  moe_hit=169.3  miss_comp=131.6  io_wait=49.1  het_wait=0.0  head=13.1  misc=0.2
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=36.7/tok | NPU_exp=0.0/tok | a55_wait=0.0 npu_wait=0.0 merge=0.1 | dense_npu=5.4 dense_cpu=6.4 | head_dsp=12.38
+[NPU-DIAG:POST] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr_rc=0 | cpu0=2112000 cpu3=2361600 kHz | chunks=22
+  Extra stats: PeakRSS=9431.6 MiB | P50=470.7 P95=524.0 ms/tok | ssd_bytes=19123974144 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+=== RUN 5 ===
+MemFree:        13666440 kB Cached:           794416 kB SwapCached:            0 kB Slab:             265120 kB SReclaimable:      95716 kB 
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr_rc=0 | cpu0=1017600 cpu3=2361600 kHz | chunks=22
+[NPU-DIAG:HEAD] c0=4.96/4.95 c1=4.86/4.85 c2=1.26/1.25 | full=13.64/12.02 ms (host/dsp)
+[NPU-DIAG:BUDDY] Node 0, zone   Normal    413    115     46    771    261     29      7    245    869    475    290 
+[PREFILL-MACRO] M_cap=18 HMX=1 | uniq_cold=2192 NPU_exp=117 A55_exp=161 | dense=469.7 attn=37.4 mhc=123.4 eng=39.5 rtr=55.7 shexp=122.7 hit=0.0 cold=4002.3 io_wait=488.8 npu_wait=110.6 a55_wait=15.4 npu_cp=308.5 npu_hmx=868.2 head=13.1 ms
+  Decode  (24 tok, 23 steps): 478.2 ms/tok -> 2.09 tok/s | Cache hit=59.6% (3290/5520) | SSD=0.84 GB/tok
+  Breakdown (ms/tok): dense=75.1  attn=14.9  pref=0.0  mhc=10.2  engram=4.4  router=8.1  io_sub=1.5  q8x=0.1  moe_hit=172.3  miss_comp=134.5  io_wait=42.9  het_wait=0.0  head=13.3  misc=0.5
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=36.6/tok | NPU_exp=0.0/tok | a55_wait=0.0 npu_wait=0.0 merge=0.1 | dense_npu=5.4 dense_cpu=6.4 | head_dsp=12.45
+[NPU-DIAG:POST] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr_rc=0 | cpu0=2112000 cpu3=2361600 kHz | chunks=22
+  Extra stats: PeakRSS=9433.0 MiB | P50=471.0 P95=495.7 ms/tok | ssd_bytes=19209838592 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+=== RUN 6 ===
+MemFree:        13682300 kB Cached:           792168 kB SwapCached:            0 kB Slab:             265140 kB SReclaimable:      95716 kB 
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr_rc=0 | cpu0=1017600 cpu3=940800 kHz | chunks=22
+[NPU-DIAG:HEAD] c0=4.84/4.83 c1=4.86/4.85 c2=1.25/1.24 | full=11.73/10.90 ms (host/dsp)
+[NPU-DIAG:BUDDY] Node 0, zone   Normal    412    966    758    721    253     66     15    117    871    477    291 
+[PREFILL-MACRO] M_cap=18 HMX=1 | uniq_cold=2210 NPU_exp=110 A55_exp=189 | dense=472.3 attn=37.6 mhc=123.1 eng=42.0 rtr=57.9 shexp=121.9 hit=0.0 cold=4036.2 io_wait=387.5 npu_wait=96.3 a55_wait=4.5 npu_cp=275.6 npu_hmx=844.5 head=12.0 ms
+  Decode  (24 tok, 23 steps): 454.0 ms/tok -> 2.20 tok/s | Cache hit=60.1% (3319/5520) | SSD=0.82 GB/tok
+  Breakdown (ms/tok): dense=67.3  attn=15.0  pref=0.0  mhc=10.2  engram=4.0  router=7.0  io_sub=2.2  q8x=0.1  moe_hit=170.8  miss_comp=131.3  io_wait=33.6  het_wait=0.0  head=12.0  misc=0.3
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=36.5/tok | NPU_exp=0.0/tok | a55_wait=0.0 npu_wait=0.0 merge=0.1 | dense_npu=5.0 dense_cpu=6.4 | head_dsp=11.32
+[NPU-DIAG:POST] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr_rc=0 | cpu0=2112000 cpu3=2361600 kHz | chunks=22
+  Extra stats: PeakRSS=9431.5 MiB | P50=450.1 P95=487.4 ms/tok | ssd_bytes=18960826368 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0

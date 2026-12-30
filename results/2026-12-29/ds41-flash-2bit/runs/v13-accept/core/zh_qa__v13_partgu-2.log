@@ -1,0 +1,49 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, merges=127741, tok=gguf_bpe, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM, HMX_FP16=ON
+[NPU] Allocated 20.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfc000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[NPU-DIAG:INIT] Q6=0.0MHz HMX=0.0MHz dcvs=0 mips=0 bw=0.0GB/s pr=-1 | rcs=[0,0,0,0,0,0,0,0] | cpu0=1017600 cpu3=940800 kHz | chunks=22
+[NPU-DIAG:HEAD] c0=4.86/4.85 c1=4.89/4.88 c2=1.25/1.24 | full1=12.60/11.80 full2=12.64/11.77 full3=12.68/11.83 ms (host/dsp)
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 16.67 s (top_k=6, dec_k=6, dyn_k=0.00, cache=lrfu, a55_min_k=3, a55_max=1, fast_iq=0, la_gate=0, engram=ON, hmx_dec_mqa=1)
+
+[PROMPT] 144 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "请系统分析在 16GB 内存的嵌入式边缘 SoC 上部署超大规模稀疏混合专家（MoE）语言模型时，如何协同优化 NVMe PCIe Gen4 异步直读（io_uring O_DIRECT）、大核/小核异构调度以及专家 RAM 缓存淘汰策略。请分四个小节展开：1）冷专家流式读取与计算重叠的关键瓶颈；2）大核与小核同时执行专家时的内存带宽竞争与负载均衡；3）为什么纯 LRU 缓存容易被长尾专家污染以及频次感知淘汰的优势；4）在保证数值精度前提下降低尾延迟（P95）的工程方法。"
+[PROMPT_IDS] 0 128803 2788 2971 3803 445 223 926 8948 223 26127 301 105375 23854 3016 37 223 572 15133 3185 35151 89722 14769 10756 ...
+[OUTPUT] 
+[PREFILL-MACRO] start=0 M_cap=144 HMX=1 | uniq_cold=5170 NPU_exp=991 A55_exp=328 | dense=2122.2 attn=325.3 mhc=891.1 eng=210.9 rtr=390.8 shexp=460.9 hit=0.0 cold=10952.4 io_wait=355.8 npu_wait=487.3 a55_wait=18.8 npu_cp=628.4 npu_hmx=10431.2 head=13.1 ms
+下面按你要求的四个小节展开，重点放在“协同优化”而不是单点技巧。先给一个统一前提：16GB 内存的 SoC 上，模型权重远大于 RAM，专家按需从 NVMe 流式读取；NVMe PCIe Gen4 顺序带宽约 5–7 GB/s 量级，但随机 4K–64K 读、io_uring 队列深度、页缓存/内存带宽、NUMA/IOMMU 与 SoC 内存控制器都会显著压低有效吞吐。MoE 的稀疏激活意味着每 token 只触发少量专家，但不同 token 的专家集合高度动态，冷专家读取与计算重叠、异构核竞争、缓存污染和尾延迟是四个耦合问题。
+
+---
+
+## 1）冷专家流式读取与计算重叠的关键瓶颈
+
+### 1.1 瓶颈不在“读带宽”单一维度，而在“读—算—同步”三段耦合
+
+冷专家路径可抽象为：
+
+```
+token routing → 专家集合 S → 对每个 e∈S:
+    if e in RAM cache: 直接 GEMM
+    else: NVMe 读 e 的权重分片 → 计算
+```
+
+
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (144 tok, B=4): 16708.0 ms (8.62 tok/s) | Cache hit=0.0% | SSD=44.45 GB
+  Decode  (256 tok, 255 steps): 328.2 ms/tok -> 3.05 tok/s | Cache hit=73.4% (25631/34932) | SSD=0.31 GB/tok
+  Breakdown (ms/tok): dense=72.7  attn=18.8  pref=0.0  mhc=10.7  engram=4.4  router=7.2  io_sub=1.7  q8x=0.2  moe_hit=115.4  miss_comp=49.2  io_wait=31.8  het_wait=2.5  head=13.1  misc=0.2
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=3.9/tok | NPU_exp=0.0/tok | a55_wait=2.5 npu_wait=0.0 merge=0.0 | dense_npu=5.4 dense_cpu=6.4 | head_dsp=12.49
+  A55-PartGU (cap=9/9 mode=2): full_hit(L=15.7/t a55=119.3/t stole=22.0/t w=1.66ms) 1_miss(L=14.7/t a55=90.6/t stole=41.6/t w=0.80ms) 2p_miss(L=0.0/t a55=0.0/t stole=0.0/t w=0.00ms)
+[NPU-DIAG:POST] Q6=0.0MHz HMX=1106.9MHz dcvs=8674 mips=1102894544 bw=1245.5GB/s pr=-1 | rcs=[1100861707,3437,1100602704,12748,1100496610,28986,1100041727,3392] | cpu0=2112000 cpu3=2361600 kHz | chunks=22
+  DynK stats: thresh=0.00 layer_dyn=1 avg_k=3.425 | k2=0.0% k3=58.0% k4=41.8% k6=0.2% | cold4_drop=0 kept_hot=0
+  DynK layers: L0=3.00 L1=3.00 L2=3.00 L3=3.00 L4=3.00 L5=3.89 L6=3.84 L7=3.59 L8=3.51 L9=3.84 L10=3.91 L11=3.90 L12=3.98 L13=3.95 L14=3.99 L15=3.00 L16=3.00 L17=3.00 L18=3.00 L19=3.00 L20=3.83 L21=3.75 L22=3.80 L23=3.42 L24=3.80 L25=3.00 L26=3.00 L27=3.00 L28=3.00 L29=3.00 L30=3.00 L31=3.00 L32=3.00 L33=3.00 L34=3.00 L35=4.00 L36=4.00 L37=4.00 L38=4.00 L39=4.00
+  Extra stats: PeakRSS=9511.5 MiB | P50=320.8 P95=373.8 ms/tok | ssd_bytes=80321093632 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+  ColdPipe/V12: cold_pipe=0 det_merge=0 a55_smart=2 | blocked_overlap=0.01 ms/tok (events=5)

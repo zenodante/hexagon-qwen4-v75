@@ -1,0 +1,22 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, merges=127741, tok=gguf_bpe, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM, HMX_FP16=ON
+[NPU] Allocated 20.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfc000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,-2147482610,0,-3,0] | cpu0=1017600 cpu3=940800 kHz | chunks=22
+[NPU-DIAG:HEAD] c0=4.86/4.85 c1=4.88/4.87 c2=1.26/1.25 | full1=11.65/11.64 full2=11.56/11.54 full3=11.56/11.54 ms (host/dsp)
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 17.09 s (top_k=6, dec_k=6, dyn_k=0.70, cache=lrfu, a55_min_k=3, a55_max=1, fast_iq=0, la_gate=0, engram=ON, hmx_dec_mqa=1)
+
+[EVAL-NLL] file=/home/arduino/ventuno-q-qwen4/experiments/ds41-flash-2bit/runs/v13-sec4/holdout_docs/num_2.txt total_toks=228 prefix=64 eval_toks=32 (1 prefill + 31 decode | k=6->6 dyn=0.70 layer_dyn=0 cold4=0.000 a55_min_k=3)
+
+[PREFILL-MACRO] start=0 M_cap=64 HMX=1 | uniq_cold=3812 NPU_exp=734 A55_exp=288 | dense=933.9 attn=133.8 mhc=419.8 eng=88.2 rtr=186.0 shexp=250.0 hit=0.0 cold=7109.2 io_wait=420.4 npu_wait=509.1 a55_wait=4.3 npu_cp=850.1 npu_hmx=6595.8 head=12.1 ms
+[EVAL-NLL-RESULT] eval_toks=32 (dec=31) | mean_nll=2.485841 (dec_nll=2.480562) | ppl=12.0112 (dec_ppl=11.9480) | top1=53.12% (17/32) | 356.4 ms/tok (2.81 tok/s) | SSD=0.32 GB/tok
+[DYN-K] thresh=0.70 layer_dyn=0 avg_k=3.848 | k2=1.3% k3=19.0% k4=76.5% k6=3.2% | cold4_drop=0 kept_hot=0
+[DYN-K-LAYERS] L0=4.03 L1=4.13 L2=4.29 L3=4.00 L4=4.19 L5=4.10 L6=4.13 L7=3.65 L8=3.94 L9=3.90 L10=4.16 L11=4.10 L12=3.97 L13=4.03 L14=4.19 L15=3.16 L16=4.10 L17=3.94 L18=3.94 L19=3.77 L20=3.90 L21=3.90 L22=3.87 L23=3.52 L24=3.90 L25=3.87 L26=3.58 L27=3.58 L28=3.61 L29=3.39 L30=3.55 L31=3.81 L32=3.77 L33=3.52 L34=3.84 L35=3.84 L36=3.94 L37=3.97 L38=3.35 L39=3.52

@@ -1,0 +1,87 @@
+=== [A] 4-RUN POWER LOCK VERIFY (--mode fast, -n 32) ===
+--- PWR RUN 1 ---
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,-2147482610,0,-3,-2147482610] | cpu0=1017600 cpu3=2361600 kHz | chunks=22
+[NPU-DIAG:HEAD] c0=4.85/4.84 c1=4.94/4.93 c2=1.28/1.27 | full1=11.12/11.11 full2=11.04/11.03 full3=10.90/10.89 ms (host/dsp)
+[PREFILL-MACRO] M_cap=39 HMX=1 | uniq_cold=3042 NPU_exp=347 A55_exp=249 | dense=712.6 attn=80.3 mhc=267.1 eng=62.9 rtr=118.9 shexp=177.8 hit=0.0 cold=5688.4 io_wait=361.0 npu_wait=188.1 a55_wait=37.7 npu_cp=788.8 npu_hmx=2895.5 head=11.9 ms
+  Decode  (32 tok, 31 steps): 344.8 ms/tok -> 2.90 tok/s | Cache hit=66.4% (2826/4258) | SSD=0.40 GB/tok
+  Breakdown (ms/tok): dense=65.4  attn=18.7  pref=0.0  mhc=10.3  engram=4.0  router=7.0  io_sub=2.7  q8x=0.1  moe_hit=124.0  miss_comp=62.1  io_wait=38.1  het_wait=0.1  head=11.4  misc=0.4
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=5.1/tok | NPU_exp=0.0/tok | a55_wait=0.1 npu_wait=0.0 merge=0.0 | dense_npu=5.0 dense_cpu=6.3 | head_dsp=11.31
+[NPU-DIAG:POST] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,-2147482610,0,-3,-2147482610] | cpu0=2112000 cpu3=2361600 kHz | chunks=22
+  Extra stats: PeakRSS=9455.0 MiB | P50=342.0 P95=373.4 ms/tok | ssd_bytes=12396072960 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+--- PWR RUN 2 ---
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,-2147482610,0,-3,-2147482610] | cpu0=1344000 cpu3=1420800 kHz | chunks=22
+[NPU-DIAG:HEAD] c0=4.86/4.85 c1=4.84/4.83 c2=1.25/1.24 | full1=10.91/10.90 full2=10.91/10.90 full3=10.91/10.90 ms (host/dsp)
+[PREFILL-MACRO] M_cap=39 HMX=1 | uniq_cold=3044 NPU_exp=343 A55_exp=259 | dense=713.1 attn=80.2 mhc=263.8 eng=63.4 rtr=137.2 shexp=191.3 hit=0.0 cold=5743.7 io_wait=327.8 npu_wait=197.2 a55_wait=15.9 npu_cp=757.2 npu_hmx=2883.6 head=12.0 ms
+  Decode  (32 tok, 31 steps): 345.3 ms/tok -> 2.90 tok/s | Cache hit=65.5% (2793/4266) | SSD=0.41 GB/tok
+  Breakdown (ms/tok): dense=65.7  attn=18.8  pref=0.0  mhc=10.8  engram=4.0  router=7.1  io_sub=2.9  q8x=0.1  moe_hit=123.5  miss_comp=64.4  io_wait=35.3  het_wait=0.2  head=11.5  misc=0.6
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=5.5/tok | NPU_exp=0.0/tok | a55_wait=0.1 npu_wait=0.0 merge=0.0 | dense_npu=4.9 dense_cpu=6.3 | head_dsp=11.35
+[NPU-DIAG:POST] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,-2147482610,0,-3,-2147482610] | cpu0=2112000 cpu3=2361600 kHz | chunks=22
+  Extra stats: PeakRSS=9455.8 MiB | P50=338.7 P95=374.5 ms/tok | ssd_bytes=12746608640 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+--- PWR RUN 3 ---
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,-2147482610,0,-3,-2147482610] | cpu0=1017600 cpu3=2361600 kHz | chunks=22
+[NPU-DIAG:HEAD] c0=4.86/4.85 c1=4.87/4.86 c2=1.28/1.27 | full1=11.02/11.01 full2=10.92/10.91 full3=10.89/10.88 ms (host/dsp)
+[PREFILL-MACRO] M_cap=39 HMX=1 | uniq_cold=3050 NPU_exp=348 A55_exp=244 | dense=719.2 attn=80.2 mhc=259.2 eng=61.1 rtr=116.6 shexp=175.5 hit=0.0 cold=5707.1 io_wait=344.8 npu_wait=214.0 a55_wait=5.2 npu_cp=824.0 npu_hmx=2915.7 head=11.9 ms
+  Decode  (32 tok, 31 steps): 350.7 ms/tok -> 2.85 tok/s | Cache hit=62.4% (2649/4243) | SSD=0.44 GB/tok
+  Breakdown (ms/tok): dense=65.5  attn=18.3  pref=0.0  mhc=10.4  engram=4.0  router=7.0  io_sub=4.3  q8x=0.1  moe_hit=117.7  miss_comp=69.9  io_wait=41.0  het_wait=0.1  head=11.5  misc=0.4
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=5.3/tok | NPU_exp=0.0/tok | a55_wait=0.1 npu_wait=0.0 merge=0.0 | dense_npu=5.0 dense_cpu=6.4 | head_dsp=11.35
+[NPU-DIAG:POST] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,-2147482610,0,-3,-2147482610] | cpu0=2112000 cpu3=2361600 kHz | chunks=22
+  Extra stats: PeakRSS=9455.0 MiB | P50=344.7 P95=394.8 ms/tok | ssd_bytes=13769736192 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+--- PWR RUN 4 ---
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,-2147482610,0,-3,-2147482610] | cpu0=1017600 cpu3=940800 kHz | chunks=22
+[NPU-DIAG:HEAD] c0=4.88/4.87 c1=4.87/4.86 c2=1.29/1.28 | full1=11.02/11.01 full2=10.92/10.91 full3=10.95/10.94 ms (host/dsp)
+[PREFILL-MACRO] M_cap=39 HMX=1 | uniq_cold=3044 NPU_exp=343 A55_exp=257 | dense=683.7 attn=80.0 mhc=257.4 eng=61.0 rtr=118.7 shexp=177.9 hit=0.0 cold=5724.0 io_wait=333.8 npu_wait=183.2 a55_wait=59.5 npu_cp=770.4 npu_hmx=2893.9 head=14.2 ms
+  Decode  (32 tok, 31 steps): 345.3 ms/tok -> 2.90 tok/s | Cache hit=66.5% (2828/4254) | SSD=0.40 GB/tok
+  Breakdown (ms/tok): dense=65.4  attn=18.6  pref=0.0  mhc=11.9  engram=4.0  router=7.2  io_sub=3.1  q8x=0.1  moe_hit=125.4  miss_comp=62.2  io_wait=34.9  het_wait=0.1  head=11.5  misc=0.6
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=4.8/tok | NPU_exp=0.0/tok | a55_wait=0.1 npu_wait=0.0 merge=0.0 | dense_npu=5.0 dense_cpu=6.4 | head_dsp=11.34
+[NPU-DIAG:POST] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,-2147482610,0,-3,-2147482610] | cpu0=2112000 cpu3=2361600 kHz | chunks=22
+  Extra stats: PeakRSS=9457.0 MiB | P50=344.9 P95=370.0 ms/tok | ssd_bytes=12340834304 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+=== [B] EXACT PARITY CHECK (--prefill-macro 0 --deterministic-merge, -n 16) ===
+Ref logits:
+def binary_search(arr[LOGITS-DUMP] pos=18 x_norm_rms=0.183315 x0=0.305228 x1=-0.124110 | top8: (14:35.02840) (28:27.77149) (3395:21.40762) (1137:18.33604) (1537:17.12961) (26909:17.04897) (989:16.64047) (201:16.38072) | margin01=7.25691
+PartGU logits:
+def binary_search(arr[LOGITS-DUMP] pos=18 x_norm_rms=0.184391 x0=0.298860 x1=-0.117210 | top8: (14:35.12498) (28:27.63667) (3395:21.41898) (1137:18.11792) (1537:16.95487) (26909:16.55273) (989:16.42318) (201:16.14419) | margin01=7.48831
+PARITY EXACT TEXT MATCH: False len: 507 507
+REF: '\n[PROMPT] 12 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Write a concise Python binary search function."\n[PROMPT_IDS] 0 128803 21750 260 47468 15255 11680 53'
+PGU: '\n[PROMPT] 12 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Write a concise Python binary search function."\n[PROMPT_IDS] 0 128803 21750 260 47468 15255 11680 53'
+=== [C] A55 PARTIAL GU SWEEP ON REAL FAST (-n 128) ===
+--- PART-GU cap=0 mode=1 ---
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,-2147482610,0,-3,-2147482610] | cpu0=1190400 cpu3=2361600 kHz | chunks=22
+  Decode  (128 tok, 127 steps): 345.9 ms/tok -> 2.89 tok/s | Cache hit=67.2% (11690/17408) | SSD=0.39 GB/tok
+  Breakdown (ms/tok): dense=67.0  attn=17.6  pref=0.0  mhc=11.1  engram=4.0  router=7.1  io_sub=3.1  q8x=0.1  moe_hit=124.9  miss_comp=60.8  io_wait=37.1  het_wait=0.5  head=11.9  misc=0.4
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=4.9/tok | NPU_exp=0.0/tok | a55_wait=0.5 npu_wait=0.0 merge=0.0 | dense_npu=5.0 dense_cpu=6.4 | head_dsp=11.80
+  Extra stats: PeakRSS=9457.8 MiB | P50=341.4 P95=384.0 ms/tok | ssd_bytes=49314160640 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+--- PART-GU cap=5 mode=1 ---
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,-2147482610,0,-3,-2147482610] | cpu0=1017600 cpu3=940800 kHz | chunks=22
+  Decode  (128 tok, 127 steps): 341.5 ms/tok -> 2.93 tok/s | Cache hit=66.1% (11499/17384) | SSD=0.40 GB/tok
+  Breakdown (ms/tok): dense=66.9  attn=17.4  pref=0.0  mhc=11.0  engram=4.0  router=7.1  io_sub=3.2  q8x=0.1  moe_hit=119.4  miss_comp=62.5  io_wait=37.5  het_wait=0.2  head=11.4  misc=0.4
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=4.7/tok | NPU_exp=0.0/tok | a55_wait=0.2 npu_wait=0.0 merge=0.0 | dense_npu=5.0 dense_cpu=6.4 | head_dsp=11.39
+  A55-PartGU (cap=5/9 mode=1): full_hit(L=11.6/t a55=58.0/t stole=0.0/t w=0.08ms) 1_miss(L=0.0/t a55=0.0/t stole=0.0/t w=0.00ms) 2p_miss(L=0.0/t a55=0.0/t stole=0.0/t w=0.00ms)
+  Extra stats: PeakRSS=9456.8 MiB | P50=339.6 P95=381.4 ms/tok | ssd_bytes=50821419008 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+--- PART-GU cap=6 mode=1 ---
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,-2147482610,0,-3,-2147482610] | cpu0=1017600 cpu3=2361600 kHz | chunks=22
+  Decode  (128 tok, 127 steps): 336.7 ms/tok -> 2.97 tok/s | Cache hit=66.8% (11631/17409) | SSD=0.39 GB/tok
+  Breakdown (ms/tok): dense=66.9  attn=17.4  pref=0.0  mhc=10.5  engram=4.0  router=7.2  io_sub=2.9  q8x=0.1  moe_hit=119.2  miss_comp=61.6  io_wait=33.9  het_wait=0.7  head=11.4  misc=0.5
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=4.9/tok | NPU_exp=0.0/tok | a55_wait=0.6 npu_wait=0.0 merge=0.0 | dense_npu=5.0 dense_cpu=6.4 | head_dsp=11.38
+  A55-PartGU (cap=6/9 mode=1): full_hit(L=11.8/t a55=70.7/t stole=0.0/t w=0.43ms) 1_miss(L=0.0/t a55=0.0/t stole=0.0/t w=0.00ms) 2p_miss(L=0.0/t a55=0.0/t stole=0.0/t w=0.00ms)
+  Extra stats: PeakRSS=9455.9 MiB | P50=332.4 P95=379.9 ms/tok | ssd_bytes=49785454592 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+--- PART-GU cap=9 mode=1 ---
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,-2147482610,0,-3,-2147482610] | cpu0=1017600 cpu3=940800 kHz | chunks=22
+  Decode  (128 tok, 127 steps): 337.9 ms/tok -> 2.96 tok/s | Cache hit=66.0% (11476/17389) | SSD=0.40 GB/tok
+  Breakdown (ms/tok): dense=66.7  attn=17.5  pref=0.0  mhc=10.6  engram=4.0  router=7.2  io_sub=3.4  q8x=0.1  moe_hit=115.5  miss_comp=62.9  io_wait=36.8  het_wait=1.0  head=11.4  misc=0.5
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=4.9/tok | NPU_exp=0.0/tok | a55_wait=1.0 npu_wait=0.0 merge=0.0 | dense_npu=5.0 dense_cpu=6.4 | head_dsp=11.35
+  A55-PartGU (cap=9/9 mode=1): full_hit(L=11.6/t a55=87.4/t stole=17.3/t w=0.70ms) 1_miss(L=0.0/t a55=0.0/t stole=0.0/t w=0.00ms) 2p_miss(L=0.0/t a55=0.0/t stole=0.0/t w=0.00ms)
+  Extra stats: PeakRSS=9457.2 MiB | P50=336.9 P95=377.2 ms/tok | ssd_bytes=51056832512 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+--- PART-GU cap=6 mode=2 ---
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,-2147482610,0,-3,-2147482610] | cpu0=2112000 cpu3=940800 kHz | chunks=22
+  Decode  (128 tok, 127 steps): 332.8 ms/tok -> 3.01 tok/s | Cache hit=67.7% (11771/17385) | SSD=0.38 GB/tok
+  Breakdown (ms/tok): dense=66.7  attn=17.4  pref=0.0  mhc=11.1  engram=4.0  router=7.1  io_sub=3.2  q8x=0.2  moe_hit=113.2  miss_comp=60.1  io_wait=36.3  het_wait=1.3  head=11.4  misc=0.5
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=4.2/tok | NPU_exp=0.0/tok | a55_wait=1.3 npu_wait=0.0 merge=0.0 | dense_npu=4.9 dense_cpu=6.4 | head_dsp=11.35
+  A55-PartGU (cap=6/9 mode=2): full_hit(L=12.9/t a55=77.5/t stole=0.0/t w=0.01ms) 1_miss(L=14.4/t a55=80.8/t stole=5.7/t w=1.21ms) 2p_miss(L=0.0/t a55=0.0/t stole=0.0/t w=0.00ms)
+  Extra stats: PeakRSS=9456.2 MiB | P50=327.6 P95=379.9 ms/tok | ssd_bytes=48468529152 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+--- PART-GU cap=9 mode=2 ---
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,-2147482610,0,-3,-2147482610] | cpu0=1017600 cpu3=940800 kHz | chunks=22
+  Decode  (128 tok, 127 steps): 328.3 ms/tok -> 3.05 tok/s | Cache hit=67.9% (11825/17421) | SSD=0.38 GB/tok
+  Breakdown (ms/tok): dense=67.1  attn=17.4  pref=0.0  mhc=10.8  engram=4.0  router=7.1  io_sub=2.8  q8x=0.2  moe_hit=110.4  miss_comp=60.1  io_wait=35.2  het_wait=1.1  head=11.4  misc=0.4
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=4.5/tok | NPU_exp=0.0/tok | a55_wait=1.1 npu_wait=0.0 merge=0.0 | dense_npu=5.1 dense_cpu=6.5 | head_dsp=11.34
+  A55-PartGU (cap=9/9 mode=2): full_hit(L=12.8/t a55=97.2/t stole=18.1/t w=0.62ms) 1_miss(L=14.6/t a55=91.4/t stole=39.6/t w=0.40ms) 2p_miss(L=0.0/t a55=0.0/t stole=0.0/t w=0.00ms)
+  Extra stats: PeakRSS=9459.0 MiB | P50=325.6 P95=365.1 ms/tok | ssd_bytes=48228761600 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0

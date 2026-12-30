@@ -1,0 +1,38 @@
+from collections import OrderedDict
+from typing import Dict, List, Optional, Tuple
+
+
+class ExpertLRUCache:
+    def __init__(self, capacity: int) -> None:
+        if capacity <= 0:
+            raise ValueError("capacity must be positive")
+        self.capacity = capacity
+        self._store: OrderedDict[int, bytes] = OrderedDict()
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, expert_id: int) -> Optional[bytes]:
+        if expert_id not in self._store:
+            self.misses += 1
+            return None
+        self.hits += 1
+        self._store.move_to_end(expert_id)
+        return self._store[expert_id]
+
+    def lru_evict(self, pinned: set[int]) -> Optional[int]:
+        for key in list(self._store.keys()):
+            if key not in pinned:
+                self._store.pop(key)
+                return key
+        return None
+
+    def put(self, expert_id: int, payload: bytes, pinned: Optional[set[int]] = None) -> None:
+        if expert_id in self._store:
+            self._store[expert_id] = payload
+            self._store.move_to_end(expert_id)
+            return
+        if len(self._store) >= self.capacity:
+            victim = self.lru_evict(pinned or set())
+            if victim is None:
+                raise RuntimeError("all cache slots are pinned")
+        self._store[expert_id] = payload

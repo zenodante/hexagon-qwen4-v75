@@ -1,0 +1,20 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 2-bit Microbenchmark Suite
+===========================================================================
+GGUF Index (/home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS): 5 shards, 1042 tensors, 40/40 routed-expert layers, Engram=OPEN (79.6 ms)
+
+=== [EXP 8 - V13 P1] Real-Model IQ1_M Folded LUT (1T/2T/4T A78C + 4T A55) & True QType Time Share ===
+  [L0 real IQ1_M gate index distribution] unique_12bit_IDs=4096/4096 | entropy=11.82 / 12.00 bits (eff_working_set=3626 entries = 28.3 KiB)
+  [Real L0 Expert 0 Parity] gate bit_diff=0 max_err=0.00e+00 | down bit_diff=0 max_err=0.00e+00
+  [L0 IQ1_M Cold 16-Exp 1T A78C] orig=5.341 (gu=3.596 dn=1.745) | folded=5.032 (gu=3.304 dn=1.728, +5.78%) | hyb_gu_only=5.049 (+5.47%)
+  [L0 IQ1_M Cold 16-Exp 2T A78C] orig=3.006 (gu=2.019 dn=0.988) | folded=2.584 (gu=1.702 dn=0.881, +14.06%) | hyb_gu_only=2.690 (+10.52%)
+  [L0 IQ1_M Cold 16-Exp 4T A78C] orig=1.370 (gu=0.934 dn=0.436) | folded=1.392 (gu=0.926 dn=0.466, -1.63%) | hyb_gu_only=1.363 (+0.53%)
+
+  --- Real 40-Layer Fast-Weighted Mixed-QType Cold Ring (4T A78C, true time share & >=4% gate) ---
+    IQ1_M   (src=L00): gu=0.850 ms  dn=0.406 ms  full=1.256 ms | Fast slices: gu=173.7 dn=35.9
+    IQ2_XXS (src=L09): gu=0.764 ms  dn=0.382 ms  full=1.146 ms | Fast slices: gu=53.2 dn=58.2
+    IQ2_XS  (src=L11): gu=0.853 ms  dn=0.418 ms  full=1.271 ms | Fast slices: gu=42.6 dn=40.6
+  => True 4T Cold-Ring Time Share (Fast 137 exp/tok): IQ1_M=53.2% (88.5ms) | IQ2_XXS=25.6% (42.5ms) | IQ2_XS=21.1% (35.1ms) | TOTAL=166.13 ms/tok
+  => V13 IQ1_M Folded (all): 166.13 ms/tok (-0.00 ms, +0.00%) | Folded (GU-only): 165.39 ms/tok (-0.73 ms, +0.44%) | Gate>=4%: FAIL (<4%)
+
+[DONE] ds41_microbench complete.

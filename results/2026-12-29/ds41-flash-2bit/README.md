@@ -4,27 +4,53 @@
 - **Model**: `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF` (`IQ2_XXS` 5 shards + shared `Engram-IQ4_NL.gguf`, 7 files = **249.40 GB**, 100% SHA-256 verified)
 - **Runtime**: Bare-metal C99 engine [`ds41_ventuno.c`](../../../src/ds41_ventuno.c) + Macro-Batch Prefill [`ds41_prefill_macro.h`](../../../src/ds41_prefill_macro.h) + Embedded OpenAI/SSE Server & English Web UI [`ds41_serve.h`](../../../src/ds41_serve.h) + English TUI Launcher [`ds41_launcher.py`](../../../scripts/ds41_launcher.py) (`./ds41-serve`) + NEON `DOTPROD` quant kernels [`ds41_quants.h`](../../../src/ds41_quants.h) + `io_uring` wrapper [`ds41_iouring.h`](../../../src/ds41_iouring.h) + Hexagon v75 skeleton [`qwen4_skel.c`](../../../src/qwen4_skel.c) / [`qwen4_hmx_fp16.h`](../../../src/qwen4_hmx_fp16.h) / [`qwen4_hmx_dn_fa.h`](../../../src/qwen4_hmx_dn_fa.h) + dense packer [`ds41_pack_dense.c`](../../../src/ds41_pack_dense.c) (zero `llama.cpp`, zero `liburing`, zero Python runtime deps for inference; 100% unmodified GGUF shards on NVMe)
 - **Branch**: `exp/v75-ds41-flash-2bit`
-- **Reports**: [**V12 复盘实施与板端实测报告 (`V12_EXECUTION_REPORT_ZH.md`)**](V12_EXECUTION_REPORT_ZH.md) · [V11 复盘建议 (`V11_REVIEW_V12_ZH.md`)](V11_REVIEW_V12_ZH.md) · [V11 阶段报告 (`DECODE_5TPS_EXECUTION_REPORT_ZH.md`)](DECODE_5TPS_EXECUTION_REPORT_ZH.md)
+- **Reports**: [**V13 复盘优化与板端验收执行报告 (`V13_EXECUTION_REPORT_ZH.md`)**](V13_EXECUTION_REPORT_ZH.md) · [V12 复盘建议 (`V12_REVIEW_V13_ZH.md`)](V12_REVIEW_V13_ZH.md) · [V12 阶段报告 (`V12_EXECUTION_REPORT_ZH.md`)](V12_EXECUTION_REPORT_ZH.md) · [V11 阶段报告 (`DECODE_5TPS_EXECUTION_REPORT_ZH.md`)](DECODE_5TPS_EXECUTION_REPORT_ZH.md)
 
 ---
 
-## 0. V12 Latest Results & Quick Start (`./ds41-serve`)
+## 0. V13 Latest Results & Quick Start (`./ds41-serve`)
 
 ### Quick Start on VENTUNO Q
 ```bash
-# Interactive English TUI mode menu (Standard k=6 lossless / Fast V12 Deterministic)
+# Interactive English TUI mode menu (0 CJK: Standard k=6 / V13 Fast / Rollbacks)
 ./ds41-serve --menu
 
 # Direct CLI presets (with full rollback options)
-./ds41-serve --preset standard      # Exact k=6 lossless (~2.05-2.08 tok/s)
-./ds41-serve --preset fast          # V12 Strictly Deterministic Fast (~2.89-2.96 tok/s, recommended)
-./ds41-serve --preset fast-cold4    # V12 Cache-Aware Fast (~2.91-3.07 tok/s, non-deterministic)
+./ds41-serve --preset standard      # Exact k=6 lossless (~2.05-2.12 tok/s)
+./ds41-serve --preset fast          # V13 Fast: A55 PartGU 9/9 m2 + GGUF BPE + Suffix Macro + head-spin (~3.05-3.08 tok/s)
+./ds41-serve --preset fast-v12      # V12 Strictly Deterministic Fast rollback (~2.93 tok/s)
+./ds41-serve --preset fast-cold4    # V12 Cache-Aware Fast (non-deterministic)
 ./ds41-serve --preset fast-v11      # V11 global dyn 0.70 rollback reference
 ./ds41-serve --preset v8d-baseline  # V8d frozen Anchor+LRU rollback reference
 ```
-- **Embedded HTTP/SSE Server (`http://127.0.0.1:8765`)**: English-only Web Chat UI (`GET /`, 0 CJK chars), OpenAI-compatible `/v1/chat/completions`, live zero-reload `/v1/mode`, mode-aware KV prefix reuse (`Fast → Standard` invalidates with `mode_mismatch`; `Standard → Standard` and `Standard → Fast` hit `exact_prefix`), and auto-tuned `incr_prefill_max = 48` (physical `B≤4` vs macro crossover measured at `~55 tokens`).
+- **Embedded HTTP/SSE Server (`http://127.0.0.1:8765`, V13 verified in [runs/v13-server/server_test.log](runs/v13-server/server_test.log))**:
+  - 100% English Web Chat UI (`GET /`, `CJK_chars=0`) & English TUI (`ds41_launcher.py`, `CJK_chars=0`).
+  - Honest `/v1/status` separation: `routing_deterministic: true` vs `full_output_reproducible: false`, `tokenizer: "gguf_bpe"`, `a55_part_gu: 9`, `a55_part_gu_mode: 2`, `suffix_macro_prefill: true`, `incr_prefill_max: 16`.
+  - **Persistent Server V13 Fast Decode**: **`3.08 tok/s` mean** across 256-tok turns (`T1=3.11`, `T3=3.00`, `T5=3.14 tok/s`; `T2` short delta `3.03 tok/s`; **4/4 Fast turns >= 3.00 tok/s**).
+  - **Multi-Turn Suffix Macro-Prefill (`start_pos > 0`)**: 13/13 exact parity across 128-SWA & even/odd CSA2 boundaries, speeding up multi-turn `delta >= 32` by **1.28–3.13×** vs `incr_B4` and **1.11–12.16×** vs `full_macro` (live server Turn 3 `delta=133`: `TTFT = 19.99 s` vs `45.11 s` full recompute; Turn 2 `delta=9`: `exact_prefix_incr`, `TTFT = 4.00 s`; Turn 4 `Fast → Standard`: `mode_mismatch` safe invalidation).
+- **GGUF Official 127,741-Merge BPE Rescue ([runs/v13-sec4/tok/](runs/v13-sec4/tok/))**: Completely cured V12's shared greedy-tokenizer typos (`lru_eict`, `48 TOP SDRAM`, `LPDPR5X`, `intervalIs`), raising raw Python execution to **`6/6 = 100% PASS`** and `num_summary` specs/units to **`19/19 = 100% exact`** on both Fast and Standard `k=6` (`--tok-legacy` rollback preserved).
 
-### V12 Order-Balanced Core 4-Task Acceptance (CLI, 40 Runs = 2,040 Steps/Mode, Unified Accounting)
+### V13 Order-Balanced 3-Rep Thermal Steady-State Core Acceptance (CLI, 48 Core + 4 Std Runs, 255 Steps/Run)
+Reproducible via `python3 scripts/audit_v13_results.py --sec4-dir results/2026-12-29/ds41-flash-2bit/runs/v13-sec4 --accept-dir results/2026-12-29/ds41-flash-2bit/runs/v13-accept` ([runs/v13-accept/](runs/v13-accept/), SoC `42.2–44.4 °C`, NVMe `73.8–78.8 °C`):
+
+| Mode | Runs | Decode (tok/s) | ms/tok | `Dense+Head` | `MoeHit` | `IO_W` | `HetW` | `P50 / P95` med | Per-Task (tok/s: `en / zh / num / code`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `v12_fast` (V12 baseline) | 12 | `2.930` | `341.27` | `80.81` | `135.59` | `30.99` | `0.18` | `336.9 / 381.4` | `2.942 / 3.008 / 2.858 / 2.916` |
+| `v13_pwr` (SDK DCVS_v3 + head-spin only) | 12 | `2.912` | `343.38` | `81.43` | `135.12` | `31.82` | `0.15` | `338.6 / 383.3` | `2.901 / 3.000 / 2.836 / 2.915` |
+| **`v13_partgu` (A55 PartGU 9/9 m2 only)** | **12** | **`3.054`** | **`327.42`** | `81.33` | **`115.87`** | `33.63` | `1.30` | **`323.7 / 374.2`** | **`3.059 / 3.137 / 3.015 / 3.008` (4/4 >= 3.0)** |
+| `v13_fast` (raw 12 runs incl. `apt-daily`*) | 12 | `2.962` | `337.65` | `82.33` | `117.22` | `34.72` | `4.88` | `324.1 / 368.2` | `2.693* / 3.116 / 3.050 / 3.026` |
+| **`v13_fast` (clean 11 runs, ex `apt-daily`)** | **11** | **`3.045`** | **`328.35`** | `81.06` | **`115.54`** | `34.48` | `1.66` | **`323.5 / 368.2`** | `2.968 / 3.116 / 3.050 / 3.026` (**FAST `3.068` / SLOW `3.019`**) |
+| `std_k6` (V13 exact `k=6` ref) | 4 | **`2.049`** | `488.05` | `78.55` | `207.0` | `66.1` | `0.6` | `485.0 / 561.2` | `2.08 / 2.11 / 2.00 / 2.01` |
+
+- `*` Forensic `journalctl` proof: `apt-daily.service` fired during `en_qa__v13_fast-1` (`17:56:00–17:56:39`, `31.841 s` CPU time), causing its single `439.9 ms/tok` spike. Matched by NPU bus tier, **`v13_fast` exceeds 3.0 tok/s in BOTH FAST (`3.068 tok/s`, `P95=368.2 ms`) and SLOW (`3.019 tok/s`) tiers**, whereas `v12_fast` misses 3.0 tok/s in BOTH (`2.962 / 2.868 tok/s`).
+- **12-Doc Multi-Domain Holdout NLL (372 decode tokens, [nll_summary_v13.txt](runs/v13-sec4/holdout/nll_summary_v13.txt))**: `V13 Fast vs k=6` = **`+1.78%` (DocBoot 95% CI `[-2.35%, +5.81%]`)**, `V11 vs k=6` = `+0.22% [-3.58%, +3.99%]` (statistically overlapping CIs; code Top-1 `91.4% → 91.4%`).
+- **Hardware Gate Verdicts**:
+  - `IQ1_M` 12-bit 32 KiB Folded LUT: **REJECTED** (`-1.63%` 4T L0 cold ring; `+0.00% / +0.44%` mixed-qtype < 4% gate, [p1_iq1m_v13.log](runs/v13-probe/p1_iq1m_v13.log)).
+  - `5 tok/s` RAM-Resident Single-Token Gate: **NO-GO PROVED** (`4×A78C+A55 PartGU 9/9` @ 0 SSD I/O = `268.3 ms = 3.73 tok/s`; `+HVX` = `302.7–336.7 ms` slower than CPU alone, [p2b_ram_5tps_v2.log](runs/v13-probe/p2b_ram_5tps_v2.log)).
+
+---
+
+## 0b. V12 Historical Acceptance Reference (CLI, 40 Runs = 2,040 Steps/Mode, Unified Accounting)
 Reproducible via `python3 scripts/audit_v12_decode.py --runs results/2026-12-29/ds41-flash-2bit/runs/v12-accept` ([v12_core_audit.csv](runs/v12-accept/v12_core_audit.csv)). Every mode has exact mean order position `3.0` across `en_qa`, `zh_qa`, `num_summary`, `code_gen` (cyclic shift + reverse):
 
 | Category | Mode | Prefill s (Δ vs V8d) | Decode tok/s | Total ms/tok | P95 med ms | Experts ms | I/O Wait ms | Het Wait ms | Rest ms | SSD GB/tok | Avg k | Request s (Δ vs V8d) |

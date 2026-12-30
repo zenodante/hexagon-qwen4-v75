@@ -1,0 +1,72 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, merges=127741, tok=gguf_bpe, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM, HMX_FP16=ON
+[NPU] Allocated 20.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfc000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[NPU-DIAG:INIT] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=1017600 cpu3=940800 kHz | chunks=22
+[NPU-DIAG:HEAD] c0=4.85/4.84 c1=4.89/4.88 c2=1.25/1.24 | full1=10.95/10.94 full2=10.93/10.92 full3=10.97/10.96 ms (host/dsp)
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 16.74 s (top_k=6, dec_k=6, dyn_k=0.00, cache=lrfu, a55_min_k=3, a55_max=1, fast_iq=0, la_gate=0, engram=ON, hmx_dec_mqa=1)
+
+[PROMPT] 244 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Write clean, self-contained Python 3 implementations (standard library only, no explanations outside comments) of the following three functions inside a single ```python code block:
+1. `merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]`: merges overlapping or endpoint-touching closed intervals where `next_start <= prev_end` (e.g., [(1,3),(3,5),(6,8)] -> [(1,5),(6,8)], whereas [(1,4),(5,7)] do NOT merge), returning sorted disjoint tuples.
+2. `eval_rpn(tokens: list[str]) -> int`: evaluates a Reverse Polish Notation expression supporting +, -, *, / (integer division truncating toward zero like Python int(a/b)).
+3. `shortest_path(n: int, edges: list[tuple[int, int, int]], src: int, dst: int) -> int`: Dijkstra's shortest path on a directed graph with non-negative weights (nodes 0..n-1); returns minimum distance or -1 if unreachable.
+After the code block, briefly state the time complexity of each function."
+[PROMPT_IDS] 0 128803 21750 6219 14 2280 112803 15255 223 21 50132 343 32574 11202 1353 14 1119 31714 5854 8785 11 294 270 2502 ...
+[OUTPUT] 
+[PREFILL-MACRO] start=0 M_cap=244 HMX=1 | uniq_cold=7040 NPU_exp=1446 A55_exp=389 | dense=2442.0 attn=550.0 mhc=1229.8 eng=316.4 rtr=538.0 shexp=497.2 hit=0.0 cold=15047.5 io_wait=2150.2 npu_wait=519.5 a55_wait=8.0 npu_cp=1043.3 npu_hmx=14692.8 head=11.2 ms
+```python
+from typing import List, Tuple
+import heapq
+
+
+def merge_intervals(intervals: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    if not intervals:
+        return []
+    sorted_intervals = sorted(intervals, key=lambda x: (x[0], x[1]))
+    merged = [sorted_intervals[0]]
+    for start, end in sorted_intervals[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def eval_rpn(tokens: List[str]) -> int:
+    stack: List[int] = []
+    ops = {"+", "-", "*", "/"}
+    for token in tokens:
+        if token in ops:
+            b = stack.pop()
+            a = stack.pop()
+            if token == "+":
+                stack.append(a + b)
+            elif token == "-":
+                stack.append(a - b)
+            elif token == "*":
+                stack.append(a * b)
+            else:
+                stack.append(int(a / b))
+        else:
+            stack.append(int(token
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (244 tok, B=4): 23838.7 ms (10.24 tok/s) | Cache hit=0.0% | SSD=60.43 GB
+  Decode  (256 tok, 255 steps): 328.5 ms/tok -> 3.04 tok/s | Cache hit=73.9% (25669/34754) | SSD=0.31 GB/tok
+  Breakdown (ms/tok): dense=66.4  attn=21.0  pref=0.0  mhc=10.6  engram=4.0  router=7.3  io_sub=1.5  q8x=0.2  moe_hit=116.9  miss_comp=47.2  io_wait=39.8  het_wait=1.6  head=11.4  misc=0.1
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=3.9/tok | NPU_exp=0.0/tok | a55_wait=1.6 npu_wait=0.0 merge=0.0 | dense_npu=5.0 dense_cpu=6.4 | head_dsp=11.27
+  A55-PartGU (cap=9/9 mode=2): full_hit(L=15.7/t a55=119.2/t stole=22.4/t w=1.06ms) 1_miss(L=15.0/t a55=91.5/t stole=43.5/t w=0.54ms) 2p_miss(L=0.0/t a55=0.0/t stole=0.0/t w=0.00ms)
+[NPU-DIAG:POST] Q6=1497.6MHz HMX=0.0MHz dcvs=0 mips=1497 bw=2.1GB/s pr=0 | rcs=[0,0,0,0,0,0,0,0] | cpu0=2112000 cpu3=2361600 kHz | chunks=22
+  DynK stats: thresh=0.00 layer_dyn=1 avg_k=3.407 | k2=0.0% k3=59.6% k4=40.3% k6=0.1% | cold4_drop=0 kept_hot=0
+  DynK layers: L0=3.00 L1=3.00 L2=3.00 L3=3.00 L4=3.00 L5=3.92 L6=3.60 L7=3.73 L8=3.58 L9=3.69 L10=3.93 L11=3.73 L12=3.90 L13=3.93 L14=3.88 L15=3.00 L16=3.00 L17=3.00 L18=3.00 L19=3.00 L20=3.66 L21=3.71 L22=3.70 L23=3.60 L24=3.73 L25=3.00 L26=3.00 L27=3.00 L28=3.00 L29=3.00 L30=3.00 L31=3.00 L32=3.00 L33=3.00 L34=3.00 L35=4.00 L36=4.00 L37=4.00 L38=4.00 L39=4.00
+  Extra stats: PeakRSS=9529.1 MiB | P50=325.2 P95=375.5 ms/tok | ssd_bytes=78551040000 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+  ColdPipe/V12: cold_pipe=0 det_merge=0 a55_smart=2 | blocked_overlap=0.00 ms/tok (events=3)

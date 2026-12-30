@@ -43,6 +43,7 @@ enum q4_npu_op {
     Q4_OP_Q6_TILE32_DMA    = 28, /* Exact 6-bit g64 32-row lane-parallel VTCM DMA + Top-K (lm_head & 65K shortlist) */
     Q4_OP_DS41_IQ_GEMV     = 29, /* Native unmodified GGUF IQ1_M/IQ2_XXS/IQ2_XS GEMV/GEMM (B=1..4) via VTCM VGATHER + VRMPY */
     Q4_OP_DS41_HMX_MQA     = 30, /* Direct FP16 HMX 64-Head MQA FlashAttention (T=1..16, HQ=64, HD=512, K==V, sinks+bitmask) */
+    Q4_OP_POWER_PROBE      = 31, /* V13: Query live Q6/HMX clocks via HAP_power_get + optional DCVS_v3/HMX re-vote */
     Q4_OP_STOP             = 99
 };
 
