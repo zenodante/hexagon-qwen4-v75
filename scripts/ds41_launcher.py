@@ -75,6 +75,11 @@ class Preset:
     cache_policy: str     # lrfu | alru
     pipe_hmx_mqa: bool
     a55_min_k: int
+    a55_smart: int = 0
+    dyn_k_min: int = 2
+    layer_dyn_k: str = ""
+    cold4_relax: float = 0.0
+    cold4_layers: str = ""
     lookahead: int = 0
     cache_mb: int = 8750
     prefill_macro: int = 2048
@@ -84,9 +89,9 @@ STANDARD_PRESET = Preset(
     key="standard",
     mode_flag="standard",
     title="Standard (k=6 lossless)",
-    menu_name="标准模式 · 完整 6 专家无损",
-    summary="Full 6-expert lossless routing + Ghost-LRFU + Pipelined HMX MQA.  完整 6 专家无损路由，适合高精度问答与严谨推理。",
-    detail_line="k=6 lossless   ·   ~1.98 tok/s   ·   0.69 GB/tok SSD   ·   Engram ON",
+    menu_name="Full 6-expert lossless routing",
+    summary="Full 6-expert lossless routing + Ghost-LRFU + Pipelined HMX MQA + V12 Prefill QFix. Best for maximum accuracy.",
+    detail_line="k=6 lossless   ·   ~2.0-2.2 tok/s   ·   0.61-0.69 GB/tok SSD   ·   Engram ON",
     decode_top_k=6,
     decode_dyn_k=0.0,
     cache_policy="lrfu",
@@ -97,15 +102,18 @@ STANDARD_PRESET = Preset(
 FAST_PRESET = Preset(
     key="fast",
     mode_flag="fast",
-    title="Fast (Dynamic k=0.70)",
-    menu_name="快速模式 · 动态路由（质量达标推荐）",
-    summary="Dynamic k in {2,3,4,6} (avg_k~3.84, ΔNLL +1.15%, 100% num fidelity).  通过全部质量门槛的高速模式，提速约 +35%~+45%，SSD 读量减半。",
-    detail_line="dyn_k=0.70 (avg~3.84)   ·   ~2.67 tok/s   ·   0.37 GB/tok SSD   ·   Engram ON",
+    title="Fast V12 (Deterministic)",
+    menu_name="Layer-wise deterministic routing (Recommended)",
+    summary="V12 layer-wise deterministic routing (k>=3, L35-39=k4) + Smart A55 gate. Holdout dNLL +0.90% (beats V11 +2.06%).",
+    detail_line="V12-det (avg_k~3.40)   ·   ~2.96 tok/s   ·   0.29 GB/tok SSD   ·   Deterministic",
     decode_top_k=6,
-    decode_dyn_k=0.70,
+    decode_dyn_k=0.0,
     cache_policy="lrfu",
     pipe_hmx_mqa=True,
     a55_min_k=3,
+    a55_smart=2,
+    dyn_k_min=3,
+    layer_dyn_k="default=0.68,0-4=k3,5-9=0.66,15-19=k3,25-34=k3,35-39=k4",
 )
 
 MENU_PRESETS: Tuple[Preset, ...] = (
@@ -115,36 +123,69 @@ MENU_PRESETS: Tuple[Preset, ...] = (
 
 CLI_PRESETS: Tuple[Preset, ...] = (
     Preset(
+        key="fast-cold4",
+        mode_flag="fast-cold4",
+        title="Fast-Cold4 (3+ tok/s, Cache-Aware)",
+        menu_name="V12 cache-aware 3+ tok/s (Non-deterministic)",
+        summary="V12 layer-wise routing + cold-4th relax=0.08 on L5-14,20-24 (3.07 tok/s, holdout dNLL +1.28%; cache-state dependent).",
+        detail_line="V12-cold4 (avg_k~3.35)   ·   ~3.07 tok/s   ·   0.27 GB/tok SSD   ·   Cache-Aware",
+        decode_top_k=6,
+        decode_dyn_k=0.0,
+        cache_policy="lrfu",
+        pipe_hmx_mqa=True,
+        a55_min_k=3,
+        a55_smart=2,
+        dyn_k_min=3,
+        layer_dyn_k="default=0.68,0-4=k3,15-19=k3,25-34=k3,35-39=k4",
+        cold4_relax=0.08,
+        cold4_layers="5-14,20-24",
+    ),
+    Preset(
+        key="fast-v11",
+        mode_flag="fast-v11",
+        title="Fast V11 (Global dyn 0.70 Rollback)",
+        menu_name="V11 global dynamic routing (Rollback reference)",
+        summary="V11 global dynamic k=0.70 (k in {2,3,4,6}, avg_k~3.82, ~2.67-2.78 tok/s; rollback reference).",
+        detail_line="V11 dyn_k=0.70   ·   ~2.70 tok/s   ·   0.33-0.37 GB/tok SSD   ·   Rollback ref",
+        decode_top_k=6,
+        decode_dyn_k=0.70,
+        cache_policy="lrfu",
+        pipe_hmx_mqa=True,
+        a55_min_k=3,
+    ),
+    Preset(
         key="fast-k4",
         mode_flag="fast-k4",
         title="Fast Fixed k=4",
-        menu_name="固定 4 专家快速模式",
-        summary="Fixed k=4 decode after k=6 prefill (ΔNLL +1.46%, ~2.60-2.78 tok/s, 0.40 GB/tok SSD).",
-        detail_line="fixed k=4   ·   ~2.65 tok/s   ·   0.40 GB/tok SSD   ·   Engram ON",
+        menu_name="Fixed 4-expert decode",
+        summary="Fixed k=4 decode after k=6 prefill (~2.69 tok/s, 0.36 GB/tok SSD).",
+        detail_line="fixed k=4   ·   ~2.69 tok/s   ·   0.36 GB/tok SSD   ·   Engram ON",
         decode_top_k=4,
         decode_dyn_k=0.0,
         cache_policy="lrfu",
         pipe_hmx_mqa=True,
         a55_min_k=3,
+        a55_smart=2,
     ),
     Preset(
         key="turbo-k3",
         mode_flag="turbo-k3",
         title="Turbo Fixed k=3 (Speed Priority)",
-        menu_name="极速 3 专家模式（速度优先）",
-        summary="Fixed k=3 decode for peak speed (~3.00-3.11 tok/s, 0.28 GB/tok SSD; ΔNLL +2.62%, above 2% gate).",
-        detail_line="fixed k=3   ·   ~3.03 tok/s   ·   0.28 GB/tok SSD   ·   Speed priority",
+        menu_name="Fixed 3-expert peak speed",
+        summary="Fixed k=3 decode for peak speed (~3.18 tok/s, 0.24 GB/tok SSD; holdout dNLL +4.62%).",
+        detail_line="fixed k=3   ·   ~3.18 tok/s   ·   0.24 GB/tok SSD   ·   Speed priority",
         decode_top_k=3,
         decode_dyn_k=0.0,
         cache_policy="lrfu",
         pipe_hmx_mqa=True,
         a55_min_k=3,
+        a55_smart=2,
     ),
     Preset(
         key="v8d-baseline",
         mode_flag="v8d-baseline",
         title="V8d Baseline (Rollback Reference)",
-        menu_name="V8d 冻结基线回退模式",
+        menu_name="V8d frozen Anchor+LRU baseline",
         summary="Exact V8d Anchor+LRU k=6 flags without Ghost-LRFU or pipelined HMX MQA (rollback / A-B testing).",
         detail_line="k=6 Anchor+LRU   ·   ~1.84 tok/s   ·   0.78 GB/tok SSD   ·   V8d baseline",
         decode_top_k=6,
@@ -330,8 +371,16 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
         "--cache-policy", p.cache_policy,
         "--pipe-hmx-mqa" if p.pipe_hmx_mqa else "--no-pipe-hmx-mqa",
         "--a55-min-k", str(p.a55_min_k),
+        "--a55-smart", str(p.a55_smart),
+        "--dyn-k-min", str(p.dyn_k_min),
         "--lookahead", str(p.lookahead),
     ]
+    if p.layer_dyn_k:
+        cmd += ["--layer-dyn-k", p.layer_dyn_k]
+    if p.cold4_relax > 0.0:
+        cmd += ["--cold4-relax", f"{p.cold4_relax:.2f}"]
+        if p.cold4_layers:
+            cmd += ["--cold4-layers", p.cold4_layers]
     if p.decode_dyn_k > 0.0:
         cmd += ["--decode-dyn-k", f"{p.decode_dyn_k:.2f}"]
     elif p.decode_top_k != 6:
@@ -410,7 +459,7 @@ def render_tui(cfg: LaunchConfig, errs: List[str], notice: str, tty_mode: bool) 
         f"  Weights  {cfg.model_dir}",
         f"  Engine   {cfg.bin_dir}",
         "",
-        clr("  Choose a mode   选择运行模式", C.BOLD),
+        clr("  Choose a mode", C.BOLD),
     ]
     for key, preset in MENU_KEYS.items():
         selected = cfg.preset is preset and not errs
@@ -449,7 +498,7 @@ def run_interactive_menu(cfg: LaunchConfig) -> bool:
             render_tui(cfg, errs, notice, tty_mode)
             notice = ""
             if tty_mode:
-                print("\n  1–2 or ↑/↓ to select   ·   Enter to start   选择后按回车启动", flush=True)
+                print("\n  1-2 or Up/Down to select   ·   Enter to start", flush=True)
                 key = read_key()
                 if len(key) == 1:
                     key = key.lower()
@@ -539,7 +588,7 @@ def wait_and_print_ready(cfg: LaunchConfig, stop_ev: threading.Event) -> None:
                     print(
                         f"    curl -s http://127.0.0.1:{cfg.port}/v1/chat/completions "
                         f"-H 'Content-Type: application/json' "
-                        f"-d '{{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{{\"role\":\"user\",\"content\":\"用两句话介绍 Hexagon HVX。\"}}],\"max_tokens\":64}}'"
+                        f"-d '{{\"model\":\"deepseek-v4.1-flash\",\"messages\":[{{\"role\":\"user\",\"content\":\"Explain Hexagon HVX in two concise sentences.\"}}],\"max_tokens\":64}}'"
                     )
                     print(clr("  Press Ctrl+C to stop gracefully and release Hexagon NPU resources.", C.DIM))
                     print(clr("========================================================================", C.GREEN))
@@ -603,7 +652,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     )
     ap.add_argument("--menu", action="store_true", help="Open interactive mode selector (Standard / Fast)")
     ap.add_argument("--preset", choices=list(PRESET_BY_KEY.keys()),
-                    help="Launch directly in a mode: standard, fast, fast-k4, turbo-k3, v8d-baseline")
+                    help="Launch directly in a mode: standard, fast, fast-cold4, fast-v11, fast-k4, turbo-k3, v8d-baseline")
     ap.add_argument("--list", action="store_true", help="List menu modes and additional command-line presets")
     ap.add_argument("--dir", dest="model_dir", help="Model directory containing GGUF shards + ds41_dense_t32.bin")
     ap.add_argument("--bin-dir", dest="bin_dir", help="Directory containing ds41_ventuno and libqwen4_skel.so")

@@ -1,0 +1,88 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM, HMX_FP16=ON
+[NPU] Allocated 20.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfc000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 16.67 s (top_k=6, dec_k=6, dyn_k=0.00, cache=lrfu, a55_min_k=3, a55_max=1, fast_iq=0, la_gate=0, engram=ON, hmx_dec_mqa=1)
+
+[PROMPT] 300 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Write clean, self-contained Python 3 implementations (standard library only, no explanations outside comments) of the following three functions inside a single ```python code block:
+1. `lru_evict(capacity: int, ops: list[tuple[str, int, int]]) -> list[int]`: simulates an LRU cache of given capacity. Each op is ('get', key, 0) returning the value or -1 (marking key most-recently used if hit) or ('put', key, val) inserting/updating key and evicting the least-recently used key if over capacity. Return the list of all 'get' results.
+2. `sort_semver(versions: list[str]) -> list[str]`: sorts semantic version strings of the form 'MAJOR.MINOR.PATCH' numerically ascending (e.g. ['1.10.0', '1.2.9', '1.2.10'] -> ['1.2.9', '1.2.10', '1.10.0']).
+3. `topo_sort(n: int, edges: list[tuple[int, int]]) -> list[int]`: returns the lexicographically smallest topological ordering of nodes 0..n-1 for directed edges (u, v) meaning u before v, or [] if a cycle exists.
+After the code block, briefly state the time complexity of each function."
+[PROMPT_IDS] 0 128803 21750 6219 14 2280 112803 15255 223 21 50132 343 32574 11202 1353 14 1119 31714 5854 8785 11 294 270 2502 ...
+[OUTPUT] 
+[PREFILL-MACRO] M_cap=300 HMX=1 | uniq_cold=7233 NPU_exp=1509 A55_exp=416 | dense=2749.8 attn=675.5 mhc=1420.0 eng=382.9 rtr=622.7 shexp=574.2 hit=0.0 cold=16493.7 io_wait=253.0 npu_wait=473.2 a55_wait=25.1 npu_cp=410.5 npu_hmx=16367.9 head=12.0 ms
+```python
+from collections import OrderedDict, defaultdict
+import heapq
+
+
+def lru_eict(capacity: int, ops: list[tuple[str, int, int]]) -> list[int]:
+    cache: "OrderedDict[int, int]" = OrderedDict()
+    results: list[int] = []
+    for op, key, val in ops:
+        if op == "get":
+            if key in cache:
+                cache.move_to_end(key)
+                results.append(cache[key])
+            else:
+                results.append(-1)
+        elif op == "put":
+            if key in cache:
+                cache.move_to_end(key)
+                cache[key] = val
+            else:
+                cache[key] = val
+                if len(cache) > capacity:
+                    cache.popitem(last=False)
+    return results
+
+
+def sort_semver(versions: list[str]) -> list[str]:
+    def key(v: str) -> tuple[int, int, int]:
+        parts = v.split(".")
+        return (int(parts[0]), int(parts[1]), int(parts[2]))
+    return sorted(versions, key=key)
+
+
+def topo_sort(n: int, edges: list[tuple[int, int]]) -> list[int]:
+    adj: dict[int, list[int]] = defaultdict(list)
+    indeg = [0] * n
+    for u, v in edges:
+        adj[u].append(v)
+        indeg[v] += 1
+    heap = [i for i in range(n) if indeg[i] == 0]
+    heapq.heapify(heap)
+    order: list[int] = []
+    while heap:
+        u = heapq.heappop(heap)
+        order.append(u)
+        for v in adj[u]:
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                heapq.heappush(heap, v)
+    return order if len(order) == n else []
+```
+
+Complexities:
+- `lru_eict`: O(k) expected time where k = number of ops (each op O(1) amortized with OrderedDict), O(min(capacity, distinct keys)) space.
+- `sort_semver`: O(m log m) time where m = number of versions, O(m) space.
+- `topo_sort`: O((n + e) log n) time with the heap (e = number of edges), O(n + e) space.<｜end▁of▁sentence｜>
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (300 tok, B=4): 24276.9 ms (12.36 tok/s) | Cache hit=0.0% | SSD=62.07 GB
+  Decode  (507 tok, 506 steps): 339.5 ms/tok -> 2.95 tok/s | Cache hit=72.5% (50116/69079) | SSD=0.32 GB/tok
+  Breakdown (ms/tok): dense=65.0  attn=24.4  pref=0.0  mhc=10.8  engram=4.0  router=7.2  io_sub=1.9  q8x=0.1  moe_hit=134.0  miss_comp=50.1  io_wait=29.5  het_wait=0.1  head=11.9  misc=0.1
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=3.7/tok | NPU_exp=0.0/tok | a55_wait=0.1 npu_wait=0.0 merge=0.0 | dense_npu=5.0 dense_cpu=6.3
+  DynK stats: thresh=0.00 layer_dyn=1 avg_k=3.413 | k2=0.0% k3=58.9% k4=41.0% k6=0.1% | cold4_drop=0 kept_hot=0
+  DynK layers: L0=3.00 L1=3.00 L2=3.00 L3=3.00 L4=3.00 L5=3.87 L6=3.67 L7=3.75 L8=3.67 L9=3.59 L10=3.92 L11=3.92 L12=3.92 L13=3.93 L14=3.87 L15=3.00 L16=3.00 L17=3.00 L18=3.00 L19=3.00 L20=3.64 L21=3.77 L22=3.71 L23=3.58 L24=3.71 L25=3.00 L26=3.00 L27=3.00 L28=3.00 L29=3.00 L30=3.00 L31=3.00 L32=3.00 L33=3.00 L34=3.00 L35=4.00 L36=4.00 L37=4.00 L38=4.00 L39=4.00
+  Extra stats: PeakRSS=9530.9 MiB | P50=335.2 P95=383.3 ms/tok | ssd_bytes=164148252672 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+  ColdPipe/V12: cold_pipe=0 det_merge=0 a55_smart=2 | blocked_overlap=0.01 ms/tok (events=18)

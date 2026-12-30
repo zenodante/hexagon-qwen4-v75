@@ -1,0 +1,8 @@
+Field Commissioning Report — Autonomous Ferry Controller AF-420 (Route North-3)
+Propulsion Pack: Twin 185 kW permanent-magnet azimuth thrusters, 680 V DC bus, 420 kWh LFP battery bank (14 modules x 30 kWh).
+Compute Bay: Redundant dual-module ARM64 safety computer (8 cores at 2.20 GHz, 32 GiB LPDDR5, dual 1 TB industrial NVMe RAID-1).
+Sensor Suite: 2x 128-beam LiDAR (20 Hz, 180 m range), 6x 5.4 MP global-shutter cameras (30 fps), 77 GHz marine radar (1.5 km range).
+Sea Trial Summary: 14.5 nautical miles over 78 minutes at 11.2 knots average speed (peak 14.8 knots), wave height 0.85 m, crosswind 16.4 knots.
+Energy Consumption: Total draw 168.4 kWh (11.61 kWh/nm), state-of-charge dropped from 94.5% to 54.4%, regen recovery 3.2 kWh.
+Control Loop Telemetry: Perception latency P50 18.4 ms, P95 24.7 ms, P99 31.2 ms; planner cycle 10.0 ms (0 deadline misses out of 468,000 ticks).
+Thermal Envelope: Inverter coolant 41.2 C, battery hottest cell 33.8 C, compute enclosure 47.6 C at 19.5 C ambient air.

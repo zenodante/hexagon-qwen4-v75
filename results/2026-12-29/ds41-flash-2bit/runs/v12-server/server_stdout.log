@@ -1,0 +1,94 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM, HMX_FP16=ON
+[NPU] Allocated 20.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfc000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 11.76 s (top_k=6, dec_k=6, dyn_k=0.00, cache=lrfu, a55_min_k=3, a55_max=1, fast_iq=0, la_gate=0, engram=ON, hmx_dec_mqa=1)
+
+[DS41-SRV] Listening on http://127.0.0.1:8765 (mode=fast, dec_k=6, dyn_k=0.00, cache=lrfu, pipe_hmx=1, a55_min_k=3, engram=ON, ctx=4096)
+[DS41-SRV] Web UI: http://127.0.0.1:8765/  |  OpenAI API: http://127.0.0.1:8765/v1
+
+[PREFILL-MACRO] M_cap=18 HMX=1 | uniq_cold=2181 NPU_exp=120 A55_exp=172 | dense=468.6 attn=40.2 mhc=119.8 eng=38.8 rtr=56.0 shexp=120.4 hit=0.0 cold=3916.4 io_wait=417.8 npu_wait=98.8 a55_wait=13.6 npu_cp=304.4 npu_hmx=885.3 head=12.2 ms
+[DS41-SRV] req#1 mode=fast prompt=18(cached=0,empty_kv) gen=24 | TTFT=5485.0ms PF=5484.9ms | Dec=2.89 tok/s | hit=65.6% | SSD=0.40 GB/t | avg_k=3.38
+
+[PREFILL-MACRO] M_cap=54 HMX=1 | uniq_cold=3008 NPU_exp=405 A55_exp=398 | dense=845.6 attn=112.2 mhc=354.1 eng=79.2 rtr=159.2 shexp=215.9 hit=2558.8 cold=5342.3 io_wait=5.3 npu_wait=41.2 a55_wait=29.9 npu_cp=500.6 npu_hmx=3514.4 head=12.0 ms
+[DS41-SRV] req#2 mode=standard prompt=54(cached=0,mode_mismatch) gen=14 | TTFT=9936.6ms PF=9936.4ms | Dec=2.21 tok/s | hit=60.7% | SSD=0.81 GB/t | avg_k=6.00
+[DS41-SRV] req#3 mode=standard prompt=78(cached=68,exact_prefix) gen=24 | TTFT=3991.3ms PF=3991.1ms | Dec=2.19 tok/s | hit=60.9% | SSD=0.81 GB/t | avg_k=6.00
+[DS41-SRV] req#4 mode=fast-cold4 prompt=112(cached=101,exact_prefix) gen=24 | TTFT=4439.0ms PF=4438.8ms | Dec=2.84 tok/s | hit=67.2% | SSD=0.38 GB/t | avg_k=3.33
+
+[PREFILL-MACRO] M_cap=144 HMX=1 | uniq_cold=4713 NPU_exp=1557 A55_exp=217 | dense=2004.6 attn=328.1 mhc=888.5 eng=206.4 rtr=390.7 shexp=476.8 hit=5508.0 cold=8028.9 io_wait=6003.0 npu_wait=323.7 a55_wait=0.0 npu_cp=2579.9 npu_hmx=12859.0 head=12.0 ms
+[DS41-SRV] req#5 mode=standard prompt=144(cached=0,mode_mismatch) gen=16 | TTFT=24445.0ms PF=24444.8ms | Dec=1.86 tok/s | hit=55.9% | SSD=0.91 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=98 HMX=1 | uniq_cold=3717 NPU_exp=1016 A55_exp=201 | dense=1557.9 attn=218.3 mhc=641.6 eng=143.2 rtr=286.2 shexp=340.8 hit=2396.5 cold=6463.5 io_wait=13100.3 npu_wait=243.4 a55_wait=0.0 npu_cp=1578.3 npu_hmx=8589.4 head=12.0 ms
+[DS41-SRV] req#6 mode=standard prompt=98(cached=0,empty_kv) gen=8 | TTFT=25695.8ms PF=25694.7ms | Dec=2.00 tok/s | hit=63.3% | SSD=0.76 GB/t | avg_k=6.00
+[DS41-SRV] req#7 mode=standard prompt=117(cached=105,exact_prefix) gen=4 | TTFT=5724.6ms PF=5723.6ms | Dec=1.92 tok/s | hit=59.7% | SSD=0.84 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=98 HMX=1 | uniq_cold=3607 NPU_exp=1000 A55_exp=237 | dense=1538.5 attn=217.9 mhc=641.6 eng=143.1 rtr=286.2 shexp=351.0 hit=3095.1 cold=6053.3 io_wait=4289.9 npu_wait=255.9 a55_wait=0.0 npu_cp=1697.2 npu_hmx=8567.9 head=12.0 ms
+[DS41-SRV] req#8 mode=standard prompt=98(cached=0,empty_kv) gen=8 | TTFT=17125.8ms PF=17124.7ms | Dec=2.22 tok/s | hit=71.9% | SSD=0.58 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=117 HMX=1 | uniq_cold=4041 NPU_exp=1208 A55_exp=247 | dense=1728.3 attn=271.0 mhc=759.9 eng=167.8 rtr=337.7 shexp=384.4 hit=4945.3 cold=6642.8 io_wait=5109.7 npu_wait=257.1 a55_wait=0.0 npu_cp=1931.5 npu_hmx=10200.1 head=12.0 ms
+[DS41-SRV] req#9 mode=standard prompt=117(cached=0,delta_too_large) gen=4 | TTFT=20888.3ms PF=20887.3ms | Dec=1.81 tok/s | hit=53.9% | SSD=0.96 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=98 HMX=1 | uniq_cold=3541 NPU_exp=1031 A55_exp=212 | dense=1560.7 attn=221.7 mhc=638.0 eng=143.5 rtr=287.6 shexp=346.7 hit=3768.9 cold=5612.5 io_wait=13015.2 npu_wait=230.4 a55_wait=0.0 npu_cp=1501.2 npu_hmx=8697.5 head=12.0 ms
+[DS41-SRV] req#10 mode=standard prompt=98(cached=0,empty_kv) gen=8 | TTFT=26065.9ms PF=26064.9ms | Dec=2.25 tok/s | hit=73.4% | SSD=0.55 GB/t | avg_k=6.00
+[DS41-SRV] req#11 mode=standard prompt=159(cached=105,exact_prefix) gen=4 | TTFT=22746.4ms PF=22745.0ms | Dec=1.90 tok/s | hit=58.8% | SSD=0.86 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=98 HMX=1 | uniq_cold=3625 NPU_exp=1084 A55_exp=215 | dense=1552.0 attn=223.7 mhc=639.4 eng=142.7 rtr=285.5 shexp=342.1 hit=3183.4 cold=5722.1 io_wait=13933.1 npu_wait=275.6 a55_wait=0.0 npu_cp=1815.7 npu_hmx=8961.1 head=12.0 ms
+[DS41-SRV] req#12 mode=standard prompt=98(cached=0,empty_kv) gen=8 | TTFT=26547.8ms PF=26546.7ms | Dec=2.15 tok/s | hit=68.7% | SSD=0.65 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=159 HMX=1 | uniq_cold=4698 NPU_exp=1422 A55_exp=275 | dense=2035.0 attn=365.6 mhc=944.2 eng=222.8 rtr=415.3 shexp=489.6 hit=5272.9 cold=8072.3 io_wait=5959.0 npu_wait=307.3 a55_wait=0.0 npu_cp=2348.8 npu_hmx=12201.9 head=13.9 ms
+[DS41-SRV] req#13 mode=standard prompt=159(cached=0,delta_too_large) gen=4 | TTFT=24409.3ms PF=24407.9ms | Dec=1.96 tok/s | hit=60.3% | SSD=0.82 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=98 HMX=1 | uniq_cold=3561 NPU_exp=1015 A55_exp=230 | dense=1548.2 attn=217.5 mhc=638.2 eng=141.5 rtr=287.9 shexp=355.2 hit=3574.4 cold=5921.7 io_wait=4168.3 npu_wait=251.2 a55_wait=0.0 npu_cp=1613.3 npu_hmx=8670.4 head=12.0 ms
+[DS41-SRV] req#14 mode=standard prompt=98(cached=0,empty_kv) gen=8 | TTFT=17422.0ms PF=17421.0ms | Dec=2.28 tok/s | hit=73.4% | SSD=0.55 GB/t | avg_k=6.00
+[DS41-SRV] req#15 mode=standard prompt=183(cached=105,exact_prefix) gen=4 | TTFT=41636.4ms PF=41635.0ms | Dec=1.85 tok/s | hit=56.7% | SSD=0.90 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=98 HMX=1 | uniq_cold=3652 NPU_exp=1080 A55_exp=222 | dense=1552.4 attn=219.3 mhc=638.3 eng=143.4 rtr=285.7 shexp=339.9 hit=2983.2 cold=5922.4 io_wait=14144.8 npu_wait=224.8 a55_wait=0.0 npu_cp=1721.7 npu_hmx=8972.8 head=12.0 ms
+[DS41-SRV] req#16 mode=standard prompt=98(cached=0,empty_kv) gen=8 | TTFT=26724.9ms PF=26723.8ms | Dec=2.15 tok/s | hit=68.5% | SSD=0.66 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=183 HMX=1 | uniq_cold=4881 NPU_exp=1501 A55_exp=300 | dense=2105.7 attn=424.7 mhc=1015.5 eng=223.0 rtr=452.0 shexp=542.5 hit=5627.2 cold=8837.4 io_wait=5751.9 npu_wait=255.2 a55_wait=0.0 npu_cp=2522.7 npu_hmx=12842.8 head=11.7 ms
+[DS41-SRV] req#17 mode=standard prompt=183(cached=0,delta_too_large) gen=4 | TTFT=25631.9ms PF=25630.4ms | Dec=1.89 tok/s | hit=59.0% | SSD=0.85 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=98 HMX=1 | uniq_cold=3583 NPU_exp=1030 A55_exp=219 | dense=1562.5 attn=218.8 mhc=639.8 eng=144.3 rtr=286.3 shexp=350.7 hit=3806.4 cold=5830.5 io_wait=4347.7 npu_wait=271.4 a55_wait=0.0 npu_cp=1642.7 npu_hmx=8771.0 head=12.0 ms
+[DS41-SRV] req#18 mode=standard prompt=98(cached=0,empty_kv) gen=8 | TTFT=17688.7ms PF=17687.7ms | Dec=2.29 tok/s | hit=74.0% | SSD=0.54 GB/t | avg_k=6.00
+[DS41-SRV] req#19 mode=standard prompt=267(cached=105,exact_prefix) gen=4 | TTFT=84630.2ms PF=84628.5ms | Dec=1.87 tok/s | hit=55.8% | SSD=0.92 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=98 HMX=1 | uniq_cold=3677 NPU_exp=1008 A55_exp=231 | dense=1567.6 attn=242.9 mhc=642.1 eng=145.3 rtr=285.7 shexp=335.5 hit=2578.9 cold=6406.7 io_wait=4315.3 npu_wait=332.1 a55_wait=0.0 npu_cp=1683.1 npu_hmx=8655.7 head=12.0 ms
+[DS41-SRV] req#20 mode=standard prompt=98(cached=0,empty_kv) gen=8 | TTFT=17161.3ms PF=17160.3ms | Dec=2.13 tok/s | hit=67.1% | SSD=0.68 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=267 HMX=1 | uniq_cold=4590 NPU_exp=1377 A55_exp=325 | dense=2544.2 attn=601.8 mhc=1307.1 eng=291.2 rtr=576.1 shexp=588.8 hit=5888.3 cold=9635.7 io_wait=4083.8 npu_wait=331.2 a55_wait=0.0 npu_cp=2035.3 npu_hmx=13314.1 head=11.9 ms
+[DS41-SRV] req#21 mode=standard prompt=267(cached=0,delta_too_large) gen=4 | TTFT=26256.8ms PF=26255.1ms | Dec=1.92 tok/s | hit=58.5% | SSD=0.86 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=98 HMX=1 | uniq_cold=3633 NPU_exp=1038 A55_exp=226 | dense=1531.8 attn=219.1 mhc=637.9 eng=140.6 rtr=286.7 shexp=345.0 hit=3473.2 cold=6092.1 io_wait=4318.9 npu_wait=313.5 a55_wait=0.0 npu_cp=1733.6 npu_hmx=8831.7 head=12.0 ms
+[DS41-SRV] req#22 mode=standard prompt=98(cached=0,empty_kv) gen=8 | TTFT=17640.0ms PF=17639.0ms | Dec=2.20 tok/s | hit=70.2% | SSD=0.62 GB/t | avg_k=6.00
+[DS41-SRV] req#23 mode=standard prompt=435(cached=105,exact_prefix) gen=4 | TTFT=162580.6ms PF=162578.3ms | Dec=1.83 tok/s | hit=54.7% | SSD=0.94 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=98 HMX=1 | uniq_cold=3697 NPU_exp=995 A55_exp=227 | dense=1553.6 attn=218.4 mhc=639.8 eng=141.2 rtr=285.6 shexp=364.3 hit=2177.9 cold=6651.4 io_wait=4388.4 npu_wait=340.5 a55_wait=0.0 npu_cp=1713.2 npu_hmx=8644.7 head=12.2 ms
+[DS41-SRV] req#24 mode=standard prompt=98(cached=0,empty_kv) gen=8 | TTFT=17066.0ms PF=17065.0ms | Dec=2.10 tok/s | hit=66.8% | SSD=0.69 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=435 HMX=1 | uniq_cold=4902 NPU_exp=1411 A55_exp=333 | dense=3200.6 attn=975.1 mhc=1869.1 eng=413.9 rtr=820.6 shexp=682.8 hit=7401.0 cold=12195.0 io_wait=2961.2 npu_wait=306.4 a55_wait=10.0 npu_cp=1600.8 npu_hmx=16372.8 head=11.9 ms
+[DS41-SRV] req#25 mode=standard prompt=435(cached=0,delta_too_large) gen=4 | TTFT=31367.0ms PF=31364.9ms | Dec=1.68 tok/s | hit=53.2% | SSD=0.97 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=98 HMX=1 | uniq_cold=3628 NPU_exp=1038 A55_exp=221 | dense=1564.2 attn=217.5 mhc=639.3 eng=143.2 rtr=285.8 shexp=341.1 hit=3386.7 cold=6011.0 io_wait=4401.1 npu_wait=311.6 a55_wait=0.0 npu_cp=1789.7 npu_hmx=8719.4 head=12.0 ms
+[DS41-SRV] req#26 mode=standard prompt=98(cached=0,empty_kv) gen=8 | TTFT=17551.1ms PF=17550.1ms | Dec=2.18 tok/s | hit=69.6% | SSD=0.63 GB/t | avg_k=6.00
+[DS41-SRV] req#27 mode=standard prompt=460(cached=105,exact_prefix) gen=4 | TTFT=171601.6ms PF=171599.3ms | Dec=1.88 tok/s | hit=57.4% | SSD=0.88 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=98 HMX=1 | uniq_cold=3680 NPU_exp=992 A55_exp=231 | dense=1542.3 attn=219.9 mhc=638.0 eng=139.8 rtr=286.2 shexp=353.9 hit=2416.7 cold=6578.3 io_wait=4342.6 npu_wait=303.5 a55_wait=0.0 npu_cp=1707.0 npu_hmx=8573.7 head=12.0 ms
+[DS41-SRV] req#28 mode=standard prompt=98(cached=0,empty_kv) gen=8 | TTFT=17136.2ms PF=17135.2ms | Dec=2.12 tok/s | hit=66.7% | SSD=0.69 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=460 HMX=1 | uniq_cold=5050 NPU_exp=1451 A55_exp=331 | dense=3368.6 attn=1026.8 mhc=1964.8 eng=432.0 rtr=855.7 shexp=718.9 hit=7733.4 cold=12507.2 io_wait=3098.8 npu_wait=335.8 a55_wait=0.0 npu_cp=1784.3 npu_hmx=17007.3 head=12.0 ms
+[DS41-SRV] req#29 mode=standard prompt=460(cached=0,delta_too_large) gen=4 | TTFT=32566.5ms PF=32564.2ms | Dec=1.94 tok/s | hit=59.0% | SSD=0.85 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=98 HMX=1 | uniq_cold=3605 NPU_exp=1046 A55_exp=227 | dense=1547.6 attn=218.0 mhc=638.8 eng=140.5 rtr=286.1 shexp=341.4 hit=3497.7 cold=5921.9 io_wait=4359.4 npu_wait=311.9 a55_wait=0.0 npu_cp=1763.7 npu_hmx=8894.2 head=12.0 ms
+[DS41-SRV] req#30 mode=standard prompt=98(cached=0,empty_kv) gen=8 | TTFT=17533.7ms PF=17532.6ms | Dec=2.22 tok/s | hit=71.2% | SSD=0.60 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=159 HMX=1 | uniq_cold=4643 NPU_exp=1431 A55_exp=276 | dense=2028.6 attn=369.5 mhc=938.7 eng=220.8 rtr=415.1 shexp=481.2 hit=5208.2 cold=7933.3 io_wait=5858.5 npu_wait=316.3 a55_wait=0.0 npu_cp=2380.6 npu_hmx=12192.1 head=12.0 ms
+[DS41-SRV] req#31 mode=standard prompt=159(cached=0,delta_too_large) gen=4 | TTFT=24097.5ms PF=24096.1ms | Dec=1.84 tok/s | hit=56.0% | SSD=0.91 GB/t | avg_k=6.00
+[DS41-SRV] Server stopped cleanly.

@@ -1,0 +1,56 @@
+import heapq
+from typing import Dict, Iterable, List, Tuple
+
+
+def dijkstra_with_path(
+    n: int,
+    edges: Iterable[Tuple[int, int, float]],
+    src: int,
+    dst: int,
+) -> Tuple[float, List[int]]:
+    adj: List[List[Tuple[int, float]]] = [[] for _ in range(n)]
+    for u, v, w in edges:
+        if w < 0.0:
+            raise ValueError("negative edge weight")
+        adj[u].append((v, w))
+
+    dist = [float("inf")] * n
+    parent = [-1] * n
+    dist[src] = 0.0
+    pq: List[Tuple[float, int]] = [(0.0, src)]
+
+    while pq:
+        d, u = heapq.heappop(pq)
+        if d > dist[u]:
+            continue
+        if u == dst:
+            break
+        for v, w in adj[u]:
+            nd = d + w
+            if nd < dist[v]:
+                dist[v] = nd
+                parent[v] = u
+                heapq.heappush(pq, (nd, v))
+
+    if dist[dst] == float("inf"):
+        return -1.0, []
+    path: List[int] = []
+    cur = dst
+    while cur != -1:
+        path.append(cur)
+        cur = parent[cur]
+    path.reverse()
+    return dist[dst], path
+
+
+def prefix_sum_2d(grid: List[List[int]]) -> List[List[int]]:
+    if not grid or not grid[0]:
+        return []
+    r, c = len(grid), len(grid[0])
+    ps = [[0] * (c + 1) for _ in range(r + 1)]
+    for i in range(r):
+        row_acc = 0
+        for j in range(c):
+            row_acc += grid[i][j]
+            ps[i + 1][j + 1] = ps[i][j + 1] + row_acc
+    return ps

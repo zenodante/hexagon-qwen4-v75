@@ -1,0 +1,44 @@
+=== 1. Initial /v1/status ===
+{
+  "status": "ok",
+  "loaded": true,
+  "busy": false,
+  "model": "deepseek-v4.1-flash",
+  "mode": "fast",
+  "top_k": 6,
+  "decode_top_k": 6,
+  "decode_dyn_k": 0.7,
+  "cache_policy": "lrfu",
+  "pipe_hmx_mqa": true,
+  "a55_min_k": 3,
+  "engram": true,
+  "hmx_fp16": true,
+  "npu_layers": 37,
+  "slots_per_layer": 26,
+  "max_ctx": 4096,
+  "pos": 0,
+  "live_strict_k6": false,
+  "incr_prefill_max": 64,
+  "last_tok_s": 0.0,
+  "last_prefill_ms": 0.0,
+  "last_ttft_ms": 0.0,
+  "last_cached_tokens": 0,
+  "last_reuse_reason": "none",
+  "last_hit_rate": 0.0,
+  "last_ssd_gb_tok": 0.0,
+  "peak_rss_mb": 9275.8,
+  "bind": "127.0.0.1",
+  "port": 8088
+}
+
+=== 2. Mode-Aware Prefix Reuse Verification (Fast -> Standard -> Standard) ===
+  Turn 1 (fast):     wall=14183.9ms ttft=5690.8ms pf=5690.6ms cached=0 reason=empty_kv dec=2.71 tok/s
+  Turn 2 (std<-fast):wall=18325.7ms ttft=11459.3ms pf=11459.0ms cached=0 reason=mode_mismatch dec=1.89 tok/s
+  Turn 3 (std<-std): wall=28235.1ms ttft=16605.5ms pf=16605.0ms cached=0 reason=prefix_diverged dec=1.98 tok/s
+Traceback (most recent call last):
+  File "/home/arduino/ventuno-q-qwen4/experiments/ds41-flash-2bit/v10-exp/test_v12_serve.py", line 148, in <module>
+    main()
+  File "/home/arduino/ventuno-q-qwen4/experiments/ds41-flash-2bit/v10-exp/test_v12_serve.py", line 80, in main
+    assert t3["cached_tokens"] > 0 and t3["reuse_reason"] == "exact_prefix", f"Expected exact_prefix, got {t3}"
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Expected exact_prefix, got {'mode': 'standard', 'avg_k': 6.0, 'tok_s': 1.98, 'ttft_ms': 16605.5, 'prefill_ms': 16605.0, 'decode_ms': 11628.2, 'hit_rate': 62.8, 'ssd_gb_tok': 0.768, 'cached_tokens': 0, 'reuse_reason': 'prefix_diverged'}

@@ -1,0 +1,38 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM, HMX_FP16=ON
+[NPU] Allocated 20.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfc000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 12.13 s (top_k=6, dec_k=6, dyn_k=0.00, cache=lrfu, a55_min_k=3, a55_max=1, fast_iq=0, la_gate=0, engram=ON, hmx_dec_mqa=1)
+
+[PROMPT] 309 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Summarize the following hardware validation report in five concise numbered sections, preserving EVERY exact number, unit, and component name, and include a final verification checklist repeating the key measurements:
+Project Helios-7 Edge Node uses a 12-core heterogeneous SoC with 4 Cortex-X4 cores at 2850 MHz, 4 Cortex-A720 cores at 2150 MHz, and 4 Cortex-A520 cores at 1650 MHz paired with a 48 TOPS INT8 NPU containing 12 MiB of on-chip SRAM. System memory consists of 24 GB LPDDR5X-8533 delivering 58.4 GB/s measured stream bandwidth, coupled to a 2 TB PCIe Gen4 x4 NVMe drive sustaining 3120 MB/s sequential reads and 2480 MB/s QD16 random 128 KiB O_DIRECT reads. Under a 15-minute steady-state inference stress test running a 48-layer MoE model with 256 experts (Top-8 active, hidden size 4096, intermediate size 1536), average board power was 18.7 W, peak junction temperature reached 64.5 C, expert cache hit rate was 68.4% across 1440 cached slots (11.25 GiB), prefill throughput hit 31.8 tok/s at 2048 tokens, and single-stream decode achieved 4.62 tok/s with P50 latency 214.0 ms and P95 latency 268.5 ms."
+[PROMPT_IDS] 0 128803 101859 1387 270 2502 17491 22891 2446 295 3818 47468 50645 13750 14 36506 89955 6319 1167 14 4761 14 305 7552 ...
+[OUTPUT] 
+[PREFILL-MACRO] M_cap=309 HMX=1 | uniq_cold=6167 NPU_exp=1205 A55_exp=331 | dense=2654.0 attn=686.6 mhc=1457.3 eng=397.1 rtr=633.1 shexp=580.1 hit=0.0 cold=14702.5 io_wait=274.4 npu_wait=557.5 a55_wait=24.3 npu_cp=407.9 npu_hmx=14604.2 head=13.1 ms
+1. **SoC and NPU configuration:** Project Helios-7 Edge Node uses a 12-core heterogeneous SoC with 4 Cortex-X4 cores at 2850 MHz, 4 Cortex-A720 cores at 2150 MHz, and 4 Cortex-A520 cores at 1650 MHz, paired with a 48 TOPI INT8 NPU containing 12 MiB of on-chip SRAM.
+
+2. **Memory and storage:** System memory is 24 GB LPDPR5X-8533 delivering 58.4 GB/s measured stream bandwidth, coupled to a 2 TB PCIe Gen4 x4 NVMe drive sustaining 3120 MB/s sequential reads and 2480 MB/s QD16 random 128 KiB O_DIRECT reads.
+
+3. **Stress-test workload:** A 15-minute steady-state inference stress test ran a 48-layer MoE model with 256 experts (Top-8 active, hidden size 4096, intermediate size 1536).
+
+4. **Power and thermal results:** Average board power was 18.7 W and peak junction temperature reached 64.5 C.
+
+5. **Cache and throughput results:** Expert cache hit rate was 68.4% across 1440 cached slots
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (309 tok, B=4): 22542.3 ms (13.71 tok/s) | Cache hit=0.0% | SSD=52.90 GB
+  Decode  (256 tok, 255 steps): 355.9 ms/tok -> 2.81 tok/s | Cache hit=69.6% (24473/35148) | SSD=0.36 GB/tok
+  Breakdown (ms/tok): dense=72.4  attn=21.9  pref=0.0  mhc=10.5  engram=4.4  router=7.2  io_sub=2.7  q8x=0.1  moe_hit=130.4  miss_comp=56.1  io_wait=36.6  het_wait=0.0  head=13.0  misc=0.1
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=4.4/tok | NPU_exp=0.0/tok | a55_wait=0.0 npu_wait=0.0 merge=0.0 | dense_npu=5.6 dense_cpu=6.4
+  DynK stats: thresh=0.00 layer_dyn=1 avg_k=3.446 | k2=0.0% k3=55.9% k4=43.9% k6=0.2% | cold4_drop=0 kept_hot=0
+  DynK layers: L0=3.00 L1=3.00 L2=3.00 L3=3.00 L4=3.00 L5=3.92 L6=3.87 L7=3.57 L8=3.50 L9=3.80 L10=3.98 L11=3.93 L12=3.98 L13=3.94 L14=3.95 L15=3.00 L16=3.00 L17=3.00 L18=3.00 L19=3.00 L20=3.87 L21=3.95 L22=3.95 L23=3.76 L24=3.87 L25=3.00 L26=3.00 L27=3.00 L28=3.00 L29=3.00 L30=3.00 L31=3.00 L32=3.00 L33=3.00 L34=3.00 L35=4.00 L36=4.00 L37=4.00 L38=4.00 L39=4.00
+  Extra stats: PeakRSS=9532.6 MiB | P50=352.5 P95=393.2 ms/tok | ssd_bytes=92405612544 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+  ColdPipe/V12: cold_pipe=0 det_merge=0 a55_smart=2 | blocked_overlap=0.01 ms/tok (events=2)

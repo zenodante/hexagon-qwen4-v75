@@ -1546,6 +1546,186 @@ static void run_bench_mix(ds41_gguf_index_t *idx, int nthreads) {
     a78_pool_destroy(&pool);
 }
 
+/* ============================================================================
+ * SUBTEST 7 (V12 Sec 3): Pure LPDDR5 Streaming Read BW vs Cold IQ Expert Scaling (1T/2T/4T)
+ * Directly tests whether 8.62 MB / 1.228 ms = 7.0 GB/s is LPDDR5-bound or IQ unpack/compute-bound!
+ * ============================================================================ */
+typedef struct {
+    const uint8_t *buf;
+    size_t len;
+    uint64_t sink[8];
+} bw_stream_ctx_t;
+
+static void *bw_stream_worker(void *arg) {
+    (void)arg;
+    return NULL;
+}
+
+typedef struct {
+    pthread_t th;
+    int cpu_id;
+    const uint8_t *src;
+    size_t len;
+    int iters;
+    uint64_t sink;
+    volatile int *go;
+    volatile int *done;
+} bw_thr_t;
+
+static void *bw_read_thr_fn(void *arg) {
+    bw_thr_t *t = (bw_thr_t *)arg;
+    pin_cpu_mask(t->cpu_id, t->cpu_id);
+    while (!__atomic_load_n(t->go, __ATOMIC_ACQUIRE)) __asm__ volatile("yield" ::: "memory");
+#if defined(__ARM_NEON)
+    uint8x16_t a0 = vdupq_n_u8(0), a1 = vdupq_n_u8(0), a2 = vdupq_n_u8(0), a3 = vdupq_n_u8(0);
+    for (int it = 0; it < t->iters; it++) {
+        const uint8_t *p = t->src;
+        const uint8_t *end = p + (t->len & ~(size_t)63u);
+        for (; p < end; p += 64) {
+            a0 = veorq_u8(a0, vld1q_u8(p));
+            a1 = veorq_u8(a1, vld1q_u8(p + 16));
+            a2 = veorq_u8(a2, vld1q_u8(p + 32));
+            a3 = veorq_u8(a3, vld1q_u8(p + 48));
+        }
+    }
+    uint8x16_t tot = veorq_u8(veorq_u8(a0, a1), veorq_u8(a2, a3));
+    uint64_t tmp[2];
+    vst1q_u8((uint8_t *)tmp, tot);
+    t->sink = tmp[0] ^ tmp[1];
+#else
+    uint64_t s = 0;
+    for (int it = 0; it < t->iters; it++) {
+        const uint64_t *p = (const uint64_t *)t->src;
+        size_t n64 = t->len / 8;
+        for (size_t i = 0; i < n64; i++) s ^= p[i];
+    }
+    t->sink = s;
+#endif
+    __atomic_fetch_add(t->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static double measure_pure_dram_bw(const uint8_t *buf, size_t total_len, int cpu_base, int nt, int iters) {
+    bw_thr_t ths[8];
+    volatile int go = 0, done = 0;
+    size_t chunk = (total_len / (size_t)nt) & ~(size_t)4095u;
+    for (int i = 0; i < nt; i++) {
+        memset(&ths[i], 0, sizeof(ths[i]));
+        ths[i].cpu_id = cpu_base + i;
+        ths[i].src    = buf + (size_t)i * chunk;
+        ths[i].len    = chunk;
+        ths[i].iters  = iters;
+        ths[i].go     = &go;
+        ths[i].done   = &done;
+        pthread_create(&ths[i].th, NULL, bw_read_thr_fn, &ths[i]);
+    }
+    usleep(5000);
+    double t0 = now_us();
+    __atomic_store_n(&go, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&done, __ATOMIC_ACQUIRE) < nt) __asm__ volatile("yield" ::: "memory");
+    double dt_s = (now_us() - t0) / 1e6;
+    volatile uint64_t sink = 0;
+    for (int i = 0; i < nt; i++) { pthread_join(ths[i].th, NULL); sink ^= ths[i].sink; }
+    (void)sink;
+    return ((double)(chunk * (size_t)nt) * (double)iters / 1e9) / dt_s;
+}
+
+static void run_bench_bw(ds41_gguf_index_t *idx) {
+    (void)bw_stream_worker;
+    pin_cpu_mask(7, 7); /* keep main spin-waiter on A55 CPU 7 so 4T A78C workers on CPUs 0..3 have 0 contention! */
+    printf("\n=== [EXP 7 - V12] Pure LPDDR5 Read BW vs Cold-Ring IQ Expert Scaling (1T / 2T / 4T) ===\n");
+    const size_t buf_sz = 128u * 1024u * 1024u;
+    uint8_t *buf = (uint8_t *)alloc_4k(buf_sz);
+    memset(buf, 0x5A, buf_sz);
+
+    /* Warmup */
+    (void)measure_pure_dram_bw(buf, buf_sz, 0, 4, 2);
+    const int nts[3] = { 1, 2, 4 };
+    double bw_a78[3] = {0};
+    for (int k = 0; k < 3; k++) {
+        bw_a78[k] = measure_pure_dram_bw(buf, buf_sz, 0, nts[k], 8);
+        printf("  Pure LPDDR5 streaming read (%dT A78C, 128 MB x 8): %6.2f GB/s  (8.62 MB floor = %.3f ms)\n",
+               nts[k], bw_a78[k], 8.62 / bw_a78[k]);
+    }
+    double bw_a55 = measure_pure_dram_bw(buf, buf_sz, 4, 4, 4);
+    printf("  Pure LPDDR5 streaming read (4T A55,  128 MB x 4): %6.2f GB/s  (8.62 MB floor = %.3f ms)\n",
+           bw_a55, 8.62 / bw_a55);
+    free(buf);
+
+    /* Now benchmark a 16-expert (~138 MB, strictly > LLC/SLC!) cold ring of REAL IQ2_XXS & IQ1_M experts across 1T, 2T, 4T A78C! */
+    const int qlist[2] = { DS41_TYPE_IQ2_XXS, DS41_TYPE_IQ1_M };
+    const char *qnames[2] = { "IQ2_XXS (2.06bpw)", "IQ1_M (1.75bpw)" };
+    float *x_in = (float *)alloc_4k(DS41_H * sizeof(float));
+    float *y_g  = (float *)alloc_4k(DS41_MOE_INTER * sizeof(float));
+    float *y_u  = (float *)alloc_4k(DS41_MOE_INTER * sizeof(float));
+    float *y_d  = (float *)alloc_4k(DS41_H * sizeof(float));
+    ds41_block_q8_k_t *xq_in  = (ds41_block_q8_k_t *)alloc_4k((DS41_H / DS41_QK_K) * sizeof(ds41_block_q8_k_t));
+    ds41_block_q8_k_t *xq_mid = (ds41_block_q8_k_t *)alloc_4k((DS41_MOE_INTER / DS41_QK_K) * sizeof(ds41_block_q8_k_t));
+    for (int i = 0; i < DS41_H; i++) x_in[i] = sinf((float)(i * 19 + 7) * 0.013f) * 0.5f;
+    ds41_quantize_q8_k(x_in, xq_in, DS41_H);
+
+    for (int qi = 0; qi < 2; qi++) {
+        int qt = qlist[qi];
+        size_t sz_gu = ds41_type_row_bytes(qt, DS41_H) * DS41_MOE_INTER;
+        size_t sz_dn = ds41_type_row_bytes(qt, DS41_MOE_INTER) * DS41_H;
+        const double exp_mb = (double)(sz_gu * 2 + sz_dn) / 1e6;
+        const int n_ring = 16; /* ~120-138 MB: guarantees true LPDDR5 cold access every step! */
+        uint8_t *rg[16], *ru[16], *rd[16];
+        int found_l = -1;
+        for (int l = 0; l < DS41_N_LAYERS; l++) {
+            if (idx->exp_banks[l][0].shard_idx >= 0 && (int)idx->exp_banks[l][0].qtype == qt &&
+                (int)idx->exp_banks[l][2].qtype == qt) { found_l = l; break; }
+        }
+        for (int r = 0; r < n_ring; r++) {
+            rg[r] = (uint8_t *)alloc_4k(sz_gu);
+            ru[r] = (uint8_t *)alloc_4k(sz_gu);
+            rd[r] = (uint8_t *)alloc_4k(sz_dn);
+            if (found_l >= 0) {
+                ds41_exp_bank_t *eg = &idx->exp_banks[found_l][0];
+                ds41_exp_bank_t *eu = &idx->exp_banks[found_l][1];
+                ds41_exp_bank_t *ed = &idx->exp_banks[found_l][2];
+                read_exact_at(idx->fds_buf[eg->shard_idx], rg[r], sz_gu, eg->base_offset + (uint64_t)r * eg->exp_stride);
+                read_exact_at(idx->fds_buf[eu->shard_idx], ru[r], sz_gu, eu->base_offset + (uint64_t)r * eu->exp_stride);
+                read_exact_at(idx->fds_buf[ed->shard_idx], rd[r], sz_dn, ed->base_offset + (uint64_t)r * ed->exp_stride);
+            } else {
+                memset(rg[r], 0x33 + r, sz_gu); memset(ru[r], 0x44 + r, sz_gu); memset(rd[r], 0x55 + r, sz_dn);
+            }
+        }
+        printf("\n  [%s] Cold 16-expert ring (%.1f MB total, %.2f MB/exp, src=L%d):\n",
+               qnames[qi], exp_mb * n_ring, exp_mb, found_l);
+        double ms_1t = 0.0;
+        for (int k = 0; k < 3; k++) {
+            int nt = nts[k];
+            a78_pool_t pool;
+            a78_pool_init(&pool, nt);
+            /* Warmup 1 pass */
+            for (int r = 0; r < 2; r++) {
+                mat_job_t jf = { .qtype = qt, .W = rg[r], .M = DS41_MOE_INTER, .K = DS41_H, .B = 1, .xqs = {xq_in}, .ys = {y_g, y_u}, .kind = 1, .qtype2 = qt, .W2 = ru[r], .xq_mid = xq_mid };
+                mat_job_t jd = { .qtype = qt, .W = rd[r], .M = DS41_H, .K = DS41_MOE_INTER, .B = 1, .xqs = {xq_mid}, .ys = {y_d}, .kind = 0 };
+                a78_pool_run(&pool, &jf); a78_pool_run(&pool, &jd);
+            }
+            const int passes = 3;
+            double t0 = now_us();
+            for (int p = 0; p < passes; p++) {
+                for (int r = 0; r < n_ring; r++) {
+                    mat_job_t jf = { .qtype = qt, .W = rg[r], .M = DS41_MOE_INTER, .K = DS41_H, .B = 1, .xqs = {xq_in}, .ys = {y_g, y_u}, .kind = 1, .qtype2 = qt, .W2 = ru[r], .xq_mid = xq_mid };
+                    mat_job_t jd = { .qtype = qt, .W = rd[r], .M = DS41_H, .K = DS41_MOE_INTER, .B = 1, .xqs = {xq_mid}, .ys = {y_d}, .kind = 0 };
+                    a78_pool_run(&pool, &jf); a78_pool_run(&pool, &jd);
+                }
+            }
+            double ms = (now_us() - t0) / ((double)(passes * n_ring) * 1000.0);
+            if (k == 0) ms_1t = ms;
+            double eff_bw = exp_mb / ms;
+            double dram_floor_ms = exp_mb / bw_a78[k];
+            printf("    %dT A78C: %.3f ms/exp | scale=%.2fx | eff_BW=%5.2f / %5.2f GB/s (%.0f%% DRAM util, unpack+compute overhead=%.2fx)\n",
+                   nt, ms, ms_1t / ms, eff_bw, bw_a78[k], 100.0 * eff_bw / bw_a78[k], ms / dram_floor_ms);
+            a78_pool_destroy(&pool);
+        }
+        for (int r = 0; r < n_ring; r++) { free(rg[r]); free(ru[r]); free(rd[r]); }
+    }
+    free(x_in); free(y_g); free(y_u); free(y_d); free(xq_in); free(xq_mid);
+}
+
 int main(int argc, char **argv) {
     const char *dir = NULL;
     const char *only = "all";
@@ -1587,6 +1767,7 @@ int main(int argc, char **argv) {
     if (do_all || strcmp(only, "npu") == 0)     run_bench_npu();
     if (do_all || strcmp(only, "npu_iq") == 0)  run_bench_npu_iq(&idx);
     if (strcmp(only, "mix") == 0)              run_bench_mix(&idx, nthreads);
+    if (strcmp(only, "bw") == 0)               run_bench_bw(&idx);
 
     ds41_gguf_close(&idx);
     printf("\n[DONE] ds41_microbench complete.\n");

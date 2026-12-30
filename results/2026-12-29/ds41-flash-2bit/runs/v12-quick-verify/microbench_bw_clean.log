@@ -1,0 +1,22 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 2-bit Microbenchmark Suite
+===========================================================================
+GGUF Index (/home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS): 5 shards, 1042 tensors, 40/40 routed-expert layers, Engram=OPEN (132.3 ms)
+
+=== [EXP 7 - V12] Pure LPDDR5 Read BW vs Cold-Ring IQ Expert Scaling (1T / 2T / 4T) ===
+  Pure LPDDR5 streaming read (1T A78C, 128 MB x 8):  16.13 GB/s  (8.62 MB floor = 0.534 ms)
+  Pure LPDDR5 streaming read (2T A78C, 128 MB x 8):  22.99 GB/s  (8.62 MB floor = 0.375 ms)
+  Pure LPDDR5 streaming read (4T A78C, 128 MB x 8):  25.73 GB/s  (8.62 MB floor = 0.335 ms)
+  Pure LPDDR5 streaming read (4T A55,  128 MB x 4):   4.98 GB/s  (8.62 MB floor = 1.732 ms)
+
+  [IQ2_XXS (2.06bpw)] Cold 16-expert ring (146.0 MB total, 9.12 MB/exp, src=L9):
+    1T A78C: 5.158 ms/exp | scale=1.00x | eff_BW= 1.77 / 16.13 GB/s (11% DRAM util, unpack+compute overhead=9.12x)
+    2T A78C: 2.739 ms/exp | scale=1.88x | eff_BW= 3.33 / 22.99 GB/s (14% DRAM util, unpack+compute overhead=6.90x)
+    4T A78C: 1.379 ms/exp | scale=3.74x | eff_BW= 6.62 / 25.73 GB/s (26% DRAM util, unpack+compute overhead=3.89x)
+
+  [IQ1_M (1.75bpw)] Cold 16-expert ring (123.9 MB total, 7.74 MB/exp, src=L0):
+    1T A78C: 5.480 ms/exp | scale=1.00x | eff_BW= 1.41 / 16.13 GB/s (9% DRAM util, unpack+compute overhead=11.42x)
+    2T A78C: 2.943 ms/exp | scale=1.86x | eff_BW= 2.63 / 22.99 GB/s (11% DRAM util, unpack+compute overhead=8.74x)
+    4T A78C: 1.475 ms/exp | scale=3.71x | eff_BW= 5.25 / 25.73 GB/s (20% DRAM util, unpack+compute overhead=4.90x)
+
+[DONE] ds41_microbench complete.

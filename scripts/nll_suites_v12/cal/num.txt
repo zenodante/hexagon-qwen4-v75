@@ -1,0 +1,9 @@
+Quarterly Reliability & Telemetry Digest — Cluster Borealis-9 (Q4 2026)
+Node Count: 64 dual-socket servers (8,192 physical cores at 3.15 GHz base, 3.85 GHz all-core turbo).
+Memory Pool: 512 GiB DDR5-5600 ECC per node (32.0 TiB aggregate), measured STREAM Triad 342.6 GB/s per node.
+Storage Tier: 4x 7.68 TB PCIe Gen5 x4 NVMe drives per node (1.966 PB raw), sustaining 13,450 MB/s read and 9,820 MB/s write at QD32.
+Network Fabric: Dual-port 400 GbE RoCEv2 links (800 Gbps bidirectional), median rack-to-rack RTT 2.48 us, P99 RTT 6.92 us.
+Workload Window: 72-hour continuous serving trace (418,920 requests, mean prompt 1,842 tokens, mean output 386 tokens).
+Latency Metrics: TTFT P50 184.5 ms, TTFT P95 412.8 ms, TPOT P50 24.6 ms (40.65 tok/s), TPOT P99 38.9 ms.
+Thermal & Power: Rack average draw 39.4 kW (615.6 W/node), inlet air 21.8 C, peak CPU die 76.2 C, peak NVMe composite 54.0 C.
+Error Budget: 0 uncorrectable ECC events, 14 corrected single-bit scrubs, 0 NVMe media errors, uptime 99.998%.

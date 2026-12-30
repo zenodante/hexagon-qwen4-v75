@@ -1,0 +1,50 @@
+from collections import deque
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+
+@dataclass
+class CacheEntry:
+    key: int
+    score: float
+    last_step: int
+
+
+class DecayingFrequencyCache:
+    def __init__(self, capacity: int, decay: float = 0.98) -> None:
+        if capacity <= 0:
+            raise ValueError("capacity must be positive")
+        self.capacity = capacity
+        self.decay = decay
+        self.step = 0
+        self.resident: Dict[int, CacheEntry] = {}
+        self.ghost_score: Dict[int, float] = {}
+
+    def _decay_all(self) -> None:
+        for k in list(self.ghost_score.keys()):
+            self.ghost_score[k] *= self.decay
+        for entry in self.resident.values():
+            entry.score *= self.decay
+
+    def access(self, keys: List[int]) -> Tuple[int, int]:
+        self.step += 1
+        self._decay_all()
+        hits = 0
+        misses = 0
+        active = set(keys)
+        for k in keys:
+            self.ghost_score[k] = self.ghost_score.get(k, 0.0) + 1.0
+            if k in self.resident:
+                hits += 1
+                self.resident[k].score = self.ghost_score[k]
+                self.resident[k].last_step = self.step
+            else:
+                misses += 1
+                if len(self.resident) >= self.capacity:
+                    victim = min(
+                        (e for e in self.resident.values() if e.key not in active),
+                        key=lambda e: (e.score, e.last_step),
+                    )
+                    del self.resident[victim.key]
+                self.resident[k] = CacheEntry(k, self.ghost_score[k], self.step)
+        return hits, misses

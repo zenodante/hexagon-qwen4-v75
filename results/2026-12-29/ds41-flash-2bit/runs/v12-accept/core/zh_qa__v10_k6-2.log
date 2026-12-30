@@ -1,0 +1,34 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM, HMX_FP16=ON
+[NPU] Allocated 20.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfc000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 12.15 s (top_k=6, dec_k=6, dyn_k=0.00, cache=lrfu, a55_min_k=5, a55_max=1, fast_iq=0, la_gate=0, engram=ON, hmx_dec_mqa=1)
+
+[PROMPT] 144 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "请系统分析在 16GB 内存的嵌入式边缘 SoC 上部署超大规模稀疏混合专家（MoE）语言模型时，如何协同优化 NVMe PCIe Gen4 异步直读（io_uring O_DIRECT）、大核/小核异构调度以及专家 RAM 缓存淘汰策略。请分四个小节展开：1）冷专家流式读取与计算重叠的关键瓶颈；2）大核与小核同时执行专家时的内存带宽竞争与负载均衡；3）为什么纯 LRU 缓存容易被长尾专家污染以及频次感知淘汰的优势；4）在保证数值精度前提下降低尾延迟（P95）的工程方法。"
+[PROMPT_IDS] 0 128803 2788 2971 3803 445 223 926 8948 223 26127 301 105375 23854 3016 37 223 63311 10100 125344 9048 89722 14769 10756 ...
+[OUTPUT] 
+[PREFILL-MACRO] M_cap=144 HMX=1 | uniq_cold=5258 NPU_exp=1006 A55_exp=355 | dense=2116.1 attn=327.1 mhc=914.7 eng=215.6 rtr=388.8 shexp=460.7 hit=0.0 cold=11076.8 io_wait=350.3 npu_wait=502.9 a55_wait=6.1 npu_cp=622.8 npu_hmx=10521.1 head=13.1 ms
+下面按四个小节系统分析。先给出一个总体约束画像：16GB RAM 的嵌入式边缘 SoC 上部署超大稀疏 MoE，典型瓶颈不是 FLOPs，而是**专家权重流式读取的 PCIe/NVMe 带宽、RAM 缓存命中率、异构核之间的内存带宽争用，以及长尾专家的尾延迟**。协同优化的核心是把“读—算—缓存—调度”做成一个闭环：io_uring O_DIRECT 负责低开销异步直读，大小核分工负责算力与带宽匹配，频次感知缓存负责把有限 RAM 留给高价值专家，尾延迟工程负责把 P95 压住。
+
+---
+
+## 1）冷专家流式读取与计算重叠的关键瓶颈
+
+### 1.1 数据通路与量级
+MoE 每 token 只激活少量专家（top-k），但专家集合巨大，冷专家权重按需从 NVMe 读取。典型专家权重为数十 MB 到数百 MB（FP16/INT8 量化后差异大）。PCIe Gen4 x4 理论约 8 GB/s，实际有效带宽常 3–6 GB/s；NVMe 随机读 4K–
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (144 tok, B=4): 16872.5 ms (8.53 tok/s) | Cache hit=0.0% | SSD=45.22 GB
+  Decode  (256 tok, 255 steps): 447.3 ms/tok -> 2.24 tok/s | Cache hit=70.3% (43024/61200) | SSD=0.61 GB/tok
+  Breakdown (ms/tok): dense=73.0  attn=18.8  pref=0.0  mhc=10.4  engram=4.4  router=7.2  io_sub=0.8  q8x=0.1  moe_hit=192.5  miss_comp=96.5  io_wait=29.8  het_wait=0.1  head=13.1  misc=0.2
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=38.7/tok | NPU_exp=0.0/tok | a55_wait=0.1 npu_wait=0.0 merge=0.1 | dense_npu=5.5 dense_cpu=6.4
+  Extra stats: PeakRSS=9505.1 MiB | P50=440.1 P95=512.5 ms/tok | ssd_bytes=156317696000 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+  ColdPipe/V12: cold_pipe=0 det_merge=0 a55_smart=0 | blocked_overlap=0.02 ms/tok (events=171)

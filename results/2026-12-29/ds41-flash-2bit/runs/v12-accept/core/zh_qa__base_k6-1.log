@@ -1,0 +1,33 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM, HMX_FP16=ON
+[NPU] Allocated 20.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfc000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 11.93 s (top_k=6, engram=ON)
+
+[PROMPT] 144 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "请系统分析在 16GB 内存的嵌入式边缘 SoC 上部署超大规模稀疏混合专家（MoE）语言模型时，如何协同优化 NVMe PCIe Gen4 异步直读（io_uring O_DIRECT）、大核/小核异构调度以及专家 RAM 缓存淘汰策略。请分四个小节展开：1）冷专家流式读取与计算重叠的关键瓶颈；2）大核与小核同时执行专家时的内存带宽竞争与负载均衡；3）为什么纯 LRU 缓存容易被长尾专家污染以及频次感知淘汰的优势；4）在保证数值精度前提下降低尾延迟（P95）的工程方法。"
+[PROMPT_IDS] 0 128803 2788 2971 3803 445 223 926 8948 223 26127 301 105375 23854 3016 37 223 63311 10100 125344 9048 89722 14769 10756 ...
+[OUTPUT] 
+[PREFILL-MACRO] M_cap=144 HMX=1 | uniq_cold=5276 NPU_exp=1083 A55_exp=377 | dense=2007.8 attn=328.6 mhc=890.1 eng=209.9 rtr=390.7 shexp=491.1 hit=0.0 cold=9507.0 io_wait=243.1 npu_wait=589.5 a55_wait=9.5 npu_cp=473.2 npu_hmx=11251.1 head=13.1 ms
+下面按四个小节系统分析。先给出一个总体约束画像：16GB RAM 的嵌入式边缘 SoC 上部署超大稀疏 MoE，模型权重远超内存，专家按需从 NVMe 流式加载；PCIe Gen4 x4 理论带宽约 8GB/s、实际顺序读约 5–7GB/s，随机 4K–64K 读受队列深度和 NVMe 内部并行度限制；SoC 的异构核（大核性能核 + 小核能效核）共享 LLC/内存控制器，NUMA 通常不存在但带宽是全局共享资源。核心矛盾是：**专家加载的 I/O 延迟、异构核的带宽竞争、缓存污染、以及尾延迟**四者耦合。
+
+---
+
+## 1）冷专家流式读取与计算重叠的关键瓶颈
+
+**瓶颈定位**
+
+- **单次专家加载的延迟链**：`io_uring` 提交 → NVMe 队列 → DMA → 页缓存/用户缓冲 → 计算。O_DIRECT 绕过页缓存，避免双拷贝和缓存污染，但每次读都是冷 I/O；单专家若为 50–200MB（典型 MoE 专家 FF
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (144 tok, B=4): 17094.5 ms (8.42 tok/s) | Cache hit=0.0% | SSD=45.36 GB
+  Decode  (256 tok, 255 steps): 463.6 ms/tok -> 2.16 tok/s | Cache hit=67.8% (41521/61200) | SSD=0.66 GB/tok
+  Breakdown (ms/tok): dense=72.9  attn=18.9  pref=0.0  mhc=10.4  engram=4.5  router=7.3  io_sub=1.5  q8x=0.1  moe_hit=186.7  miss_comp=104.6  io_wait=42.3  het_wait=0.5  head=13.2  misc=0.1
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=37.9/tok | NPU_exp=0.0/tok

@@ -1,0 +1,44 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM, HMX_FP16=ON
+[NPU] Allocated 20.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfc000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 11.95 s (top_k=6, dec_k=6, dyn_k=0.00, cache=lrfu, a55_min_k=3, a55_max=1, fast_iq=0, la_gate=0, engram=ON, hmx_dec_mqa=1)
+
+[PROMPT] 107 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Provide a thorough technical comparison of sliding-window attention with compressed long-range KV memory versus standard full-context paged KV caches for single-stream autoregressive decoding on memory-constrained edge SoCs. Structure your answer into four clear sections: (1) memory footprint scaling from 512 to 32768 tokens, (2) arithmetic intensity and LPDDR5 bandwidth utilization, (3) impact on speculative verification rollback, and (4) practical failure modes when compression ratios exceed 2x."
+[PROMPT_IDS] 0 128803 86148 260 15146 10021 10870 294 38400 89573 4016 89 5671 418 41761 1606 42487 126664 6464 14842 5103 3530 13745 3405 ...
+[OUTPUT] 
+[PREFILL-MACRO] M_cap=107 HMX=1 | uniq_cold=5260 NPU_exp=1045 A55_exp=377 | dense=1628.9 attn=243.1 mhc=720.5 eng=151.7 rtr=311.9 shexp=363.2 hit=0.0 cold=10281.7 io_wait=572.1 npu_wait=562.1 a55_wait=12.8 npu_cp=796.7 npu_hmx=9923.3 head=13.0 ms
+# Technical Comparison: Sliding-Window Attention with Compressed Long-Range KV Memory vs. Full-Context Paged KV Cache
+
+**Scope:** single-stream autoregressive decoding on memory-constrained edge SoCs (e.g., mobile-class NPU/GPU with 4–16 GB LPDR5-class DRAM, 1–4 MB on-chip SRAM, limited L2). Baseline: standard paged KV cache with full context retention.
+
+---
+
+## 1. Memory Footprint Scaling (512 → 32,768 tokens)
+
+Let `L` = layers, `H_kv` = KV heads, `d_h` = head dim, `b` = bytes/element (FP16 = 2, INT8 = 1). Full paged KV per token = `2 · L · H_kv · d_h · b`.
+
+**Baseline (full paged KV), representative config** (L=32, H_kv=8, d_h=128, FP16 → 64 KB/token; INT8 → 32 KB/token):
+
+| Context | FP16 full KV | INT8 full KV |
+|---|---|---|
+| 512 | 32 MB | 16 MB |
+| 2,048 | 128
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (107 tok, B=4): 15339.2 ms (6.98 tok/s) | Cache hit=0.0% | SSD=45.26 GB
+  Decode  (256 tok, 255 steps): 349.1 ms/tok -> 2.86 tok/s | Cache hit=72.6% (24989/34434) | SSD=0.32 GB/tok
+  Breakdown (ms/tok): dense=72.9  attn=18.3  pref=0.0  mhc=10.7  engram=4.4  router=7.1  io_sub=2.4  q8x=0.1  moe_hit=133.0  miss_comp=49.5  io_wait=37.2  het_wait=0.0  head=13.0  misc=0.2
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=3.4/tok | NPU_exp=0.0/tok | a55_wait=0.0 npu_wait=0.0 merge=0.0 | dense_npu=5.4 dense_cpu=6.4
+  DynK stats: thresh=0.00 layer_dyn=1 avg_k=3.376 | k2=0.0% k3=62.8% k4=37.0% k6=0.2% | cold4_drop=675 kept_hot=1271
+  DynK layers: L0=3.00 L1=3.00 L2=3.00 L3=3.00 L4=3.00 L5=3.61 L6=3.81 L7=3.64 L8=3.53 L9=3.69 L10=3.70 L11=3.70 L12=3.73 L13=3.74 L14=3.82 L15=3.00 L16=3.00 L17=3.00 L18=3.00 L19=3.00 L20=3.64 L21=3.60 L22=3.70 L23=3.37 L24=3.75 L25=3.00 L26=3.00 L27=3.00 L28=3.00 L29=3.00 L30=3.00 L31=3.00 L32=3.00 L33=3.00 L34=3.00 L35=4.00 L36=4.00 L37=4.00 L38=4.00 L39=4.00
+  Extra stats: PeakRSS=9492.0 MiB | P50=345.1 P95=395.6 ms/tok | ssd_bytes=81931726848 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+  ColdPipe/V12: cold_pipe=0 det_merge=0 a55_smart=2 | blocked_overlap=0.01 ms/tok (events=3)

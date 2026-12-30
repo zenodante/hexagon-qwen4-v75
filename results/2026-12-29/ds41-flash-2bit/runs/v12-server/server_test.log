@@ -1,0 +1,97 @@
+=== 1. Initial /v1/status & /v1/models ===
+{
+  "status": "ok",
+  "loaded": true,
+  "busy": false,
+  "model": "deepseek-v4.1-flash",
+  "mode": "fast",
+  "deterministic": true,
+  "top_k": 6,
+  "decode_top_k": 6,
+  "decode_dyn_k": 0.0,
+  "dyn_k_min": 3,
+  "layer_dyn_k": "default=0.68,0-4=k3,5-9=0.66,15-19=k3,25-34=k3,35-39=k4",
+  "cold4_relax": 0.0,
+  "cache_policy": "lrfu",
+  "pipe_hmx_mqa": true,
+  "a55_min_k": 3,
+  "a55_smart": 2,
+  "engram": true,
+  "hmx_fp16": true,
+  "npu_layers": 37,
+  "slots_per_layer": 26,
+  "max_ctx": 4096,
+  "pos": 0,
+  "live_strict_k6": false,
+  "incr_prefill_max": 48,
+  "last_tok_s": 0.0,
+  "last_prefill_ms": 0.0,
+  "last_ttft_ms": 0.0,
+  "last_cached_tokens": 0,
+  "last_reuse_reason": "none",
+  "last_hit_rate": 0.0,
+  "last_ssd_gb_tok": 0.0,
+  "peak_rss_mb": 9276.0,
+  "bind": "127.0.0.1",
+  "port": 8765
+}
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "deepseek-v4.1-flash",
+      "object": "model",
+      "owned_by": "ventuno-q",
+      "active_mode": "fast"
+    },
+    {
+      "id": "deepseek-v4.1-flash-standard",
+      "object": "model",
+      "owned_by": "ventuno-q",
+      "mode": "standard"
+    },
+    {
+      "id": "deepseek-v4.1-flash-fast",
+      "object": "model",
+      "owned_by": "ventuno-q",
+      "mode": "fast"
+    },
+    {
+      "id": "deepseek-v4.1-flash-fast-cold4",
+      "object": "model",
+      "owned_by": "ventuno-q",
+      "mode": "fast-cold4",
+      "deterministic": false
+    },
+    {
+      "id": "deepseek-v4.1-flash-fast-v11",
+      "object": "model",
+      "owned_by": "ventuno-q",
+      "mode": "fast-v11"
+    }
+  ]
+}
+
+=== 2. Mode-Aware Prefix Reuse Verification (Fast V12 -> Std -> Std -> Fast -> Fast-Cold4 -> Std) ===
+  Turn 1 (fast V12):       wall=13439.5ms ttft=5485.0ms pf=5484.9ms cached=0 reason=empty_kv avg_k=3.38 dec=2.89 tok/s
+  Turn 2 (std<-fast):      wall=16284.0ms ttft=9936.6ms pf=9936.4ms cached=0 reason=mode_mismatch avg_k=6.00 dec=2.21 tok/s
+  Turn 3 (std<-std):       wall=14484.9ms ttft=3991.3ms pf=3991.1ms cached=68 reason=exact_prefix avg_k=6.00 dec=2.19 tok/s
+  Turn 4 (cold4<-std):     wall=12530.8ms ttft=4439.0ms pf=4438.8ms cached=101 reason=exact_prefix avg_k=3.33 dec=2.84 tok/s
+  Turn 5 (std<-cold4):     wall=32498.7ms ttft=24445.0ms pf=24444.8ms cached=0 reason=mode_mismatch avg_k=6.00 dec=1.86 tok/s
+
+=== 3. Incremental B<=4 vs Macro Prefill Crossover Sweep (delta ~ 16, 48, 64, 128, 256, 257 tok) ===
+Case         Path       PromptTok  Cached  Delta     PF_ms   TTFT_ms  NVMe_C Reason          
+----------------------------------------------------------------------------------------------
+delta_16     incr_B4          117     105     12    5723.6    5724.6    80.8 exact_prefix    
+delta_16     macro            117       0     11   20887.3   20888.3    81.8 delta_too_large 
+delta_44     incr_B4          159     105     54   22745.0   22746.4    81.8 exact_prefix    
+delta_44     macro            159       0     53   24407.9   24409.3    80.8 delta_too_large 
+delta_64     incr_B4          183     105     78   41635.0   41636.4    81.8 exact_prefix    
+delta_64     macro            183       0     77   25630.4   25631.9    80.8 delta_too_large 
+delta_128    incr_B4          267     105    162   84628.5   84630.2    79.8 exact_prefix    
+delta_128    macro            267       0    161   26255.1   26256.8    80.8 delta_too_large 
+delta_256    incr_B4          435     105    330  162578.3  162580.6    79.8 exact_prefix    
+delta_256    macro            435       0    329   31364.9   31367.0    79.8 delta_too_large 
+delta_257    incr_B4          460     105    355  171599.3  171601.6    78.8 exact_prefix    
+delta_257    macro            460       0    354   32564.2   32566.5    79.8 delta_too_large 
+  Default incr_max=48 check (auto_d44): cached=0 pf=24096.1ms reason=delta_too_large

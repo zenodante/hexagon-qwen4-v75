@@ -1,0 +1,25 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM, HMX_FP16=ON
+[NPU] Allocated 20.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfc000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 12.47 s (top_k=6, engram=ON)
+
+[PROMPT] 2048 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "<synthetic prefill-bench>"
+[PROMPT_IDS] 0 128803 53091 10478 77 13582 22 16 19 7505 64528 15 8245 22 6623 223 1484 50594 10192 39 14177 418 14414 16444 ...
+[OUTPUT] 
+[PREFILL-MACRO] M_cap=2048 HMX=1 | uniq_cold=7372 NPU_exp=1648 A55_exp=218 | dense=10160.4 attn=8590.8 mhc=7339.5 eng=2529.3 rtr=3149.0 shexp=1946.1 hit=0.0 cold=45455.1 io_wait=309.4 npu_wait=712.1 a55_wait=0.0 npu_cp=386.7 npu_hmx=48056.4 head=12.0 ms
+DeepSeek-V4.1-Flash-1214 is a sparse Mo
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (2048 tok, B=4): 84337.1 ms (24.28 tok/s) | Cache hit=0.0% | SSD=63.66 GB
+  Decode  (16 tok, 15 steps): 457.7 ms/tok -> 2.18 tok/s | Cache hit=64.6% (2324/3600) | SSD=0.73 GB/tok
+  Breakdown (ms/tok): dense=61.9  attn=35.2  pref=0.0  mhc=10.5  engram=4.0  router=7.2  io_sub=1.0  q8x=0.2  moe_hit=181.7  miss_comp=117.9  io_wait=25.5  het_wait=0.1  head=11.9  misc=0.1
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=37.4/tok | NPU_exp=0.0/tok

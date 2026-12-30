@@ -31,32 +31,76 @@
 /* ---------------- Mode Definitions ---------------- */
 
 typedef struct {
-    char  name[24];       /* "standard", "fast", "fast-k4", "turbo-k3", "custom" */
-    int   decode_top_k;   /* 6, 4, 3, ... */
-    float decode_dyn_k;   /* 0.0f or 0.70f */
-    int   a55_min_k;      /* 5 for standard, 3 for fast */
-    int   cache_policy;   /* 0=alru, 1=lrfu */
-    int   pipe_hmx_mqa;   /* 0 or 1 */
-    int   lookahead;      /* 0 default */
+    char  name[24];          /* "standard", "fast", "fast-cold4", "fast-v11", "fast-k4", "turbo-k3", "v8d-baseline", "custom" */
+    int   decode_top_k;      /* 6, 4, 3, ... */
+    float decode_dyn_k;      /* 0.0f or 0.70f (V11 global dyn-k) */
+    int   a55_min_k;         /* 5 for standard, 3 for fast */
+    int   a55_smart;         /* 0=all misses, 2=A55 only when n_miss_new>=2 */
+    int   dyn_k_min;         /* 2 (V11) or 3 (V12 no-k2 floor) */
+    char  layer_dyn_k[96];   /* "" or V12 layer-wise routing spec */
+    float cold4_relax;       /* 0.0f (strictly deterministic) or 0.08f (cache-aware) */
+    char  cold4_layers[48];  /* "" or "5-14,20-24" */
+    int   cache_policy;      /* 0=alru, 1=lrfu */
+    int   pipe_hmx_mqa;      /* 0 or 1 */
+    int   lookahead;         /* 0 default */
 } ds41_mode_cfg_t;
 
 static int ds41_parse_mode_preset(const char *name, ds41_mode_cfg_t *out) {
     if (!name || !name[0]) return -1;
+    memset(out, 0, sizeof(*out));
+    out->dyn_k_min = 2;
     if (strcmp(name, "standard") == 0 || strcmp(name, "std") == 0 || strcmp(name, "k6") == 0) {
         snprintf(out->name, sizeof(out->name), "standard");
         out->decode_top_k = 6;
         out->decode_dyn_k = 0.0f;
         out->a55_min_k    = 5;
+        out->a55_smart    = 0;
         out->cache_policy = 1;
         out->pipe_hmx_mqa = 1;
         out->lookahead    = 0;
         return 0;
     }
-    if (strcmp(name, "fast") == 0 || strcmp(name, "dyn070") == 0) {
+    /* V12 Strictly Deterministic Fast (2.96 tok/s, +0.90% holdout NLL, 56.5% Top-1) */
+    if (strcmp(name, "fast") == 0 || strcmp(name, "v12") == 0 || strcmp(name, "v12-det") == 0 || strcmp(name, "fast-v12") == 0) {
         snprintf(out->name, sizeof(out->name), "fast");
+        out->decode_top_k = 6;
+        out->decode_dyn_k = 0.0f;
+        out->a55_min_k    = 3;
+        out->a55_smart    = 2;
+        out->dyn_k_min    = 3;
+        snprintf(out->layer_dyn_k, sizeof(out->layer_dyn_k),
+                 "default=0.68,0-4=k3,5-9=0.66,15-19=k3,25-34=k3,35-39=k4");
+        out->cold4_relax  = 0.0f;
+        out->cache_policy = 1;
+        out->pipe_hmx_mqa = 1;
+        out->lookahead    = 0;
+        return 0;
+    }
+    /* V12 Cache-Aware Fast (3.07 tok/s, +1.28% holdout NLL, NON-DETERMINISTIC across cache state!) */
+    if (strcmp(name, "fast-cold4") == 0 || strcmp(name, "fast_cold4") == 0 || strcmp(name, "fast-3tps") == 0 || strcmp(name, "cold4") == 0) {
+        snprintf(out->name, sizeof(out->name), "fast-cold4");
+        out->decode_top_k = 6;
+        out->decode_dyn_k = 0.0f;
+        out->a55_min_k    = 3;
+        out->a55_smart    = 2;
+        out->dyn_k_min    = 3;
+        snprintf(out->layer_dyn_k, sizeof(out->layer_dyn_k),
+                 "default=0.68,0-4=k3,15-19=k3,25-34=k3,35-39=k4");
+        out->cold4_relax  = 0.08f;
+        snprintf(out->cold4_layers, sizeof(out->cold4_layers), "5-14,20-24");
+        out->cache_policy = 1;
+        out->pipe_hmx_mqa = 1;
+        out->lookahead    = 0;
+        return 0;
+    }
+    /* V11 Global Dynamic k=0.70 Rollback Reference */
+    if (strcmp(name, "fast-v11") == 0 || strcmp(name, "fast_v11") == 0 || strcmp(name, "dyn070") == 0 || strcmp(name, "v11") == 0) {
+        snprintf(out->name, sizeof(out->name), "fast-v11");
         out->decode_top_k = 6;
         out->decode_dyn_k = 0.70f;
         out->a55_min_k    = 3;
+        out->a55_smart    = 0;
+        out->dyn_k_min    = 2;
         out->cache_policy = 1;
         out->pipe_hmx_mqa = 1;
         out->lookahead    = 0;
@@ -67,6 +111,7 @@ static int ds41_parse_mode_preset(const char *name, ds41_mode_cfg_t *out) {
         out->decode_top_k = 4;
         out->decode_dyn_k = 0.0f;
         out->a55_min_k    = 3;
+        out->a55_smart    = 2;
         out->cache_policy = 1;
         out->pipe_hmx_mqa = 1;
         out->lookahead    = 0;
@@ -77,6 +122,7 @@ static int ds41_parse_mode_preset(const char *name, ds41_mode_cfg_t *out) {
         out->decode_top_k = 3;
         out->decode_dyn_k = 0.0f;
         out->a55_min_k    = 3;
+        out->a55_smart    = 2;
         out->cache_policy = 1;
         out->pipe_hmx_mqa = 1;
         out->lookahead    = 0;
@@ -87,6 +133,7 @@ static int ds41_parse_mode_preset(const char *name, ds41_mode_cfg_t *out) {
         out->decode_top_k = 6;
         out->decode_dyn_k = 0.0f;
         out->a55_min_k    = 5;
+        out->a55_smart    = 0;
         out->cache_policy = 0;
         out->pipe_hmx_mqa = 0;
         out->lookahead    = 0;
@@ -124,10 +171,19 @@ typedef struct {
     int             busy;
     ds41_mode_cfg_t mode;
 
-    /* Live KV history for automatic multi-turn prefix reuse */
+    /* Live KV history for automatic multi-turn prefix reuse (mode-aware!) */
     int32_t        *live_ids;
     int             live_n;
+    int             live_strict_k6; /* 1 iff all live KV tokens used full k=6 routing */
+    char            live_mode[24];
+    int             incr_prefill_max; /* max delta tokens for B<=4 incremental prefill (default 64) */
     int             max_ctx;
+    /* Exact token-ID memo for recent non-thinking assistant replies (prevents BPE re-encode mismatch across multi-turn!) */
+    char           *memo_text[16];
+    size_t          memo_tlen[16];
+    int32_t        *memo_ids[16];
+    int             memo_n[16];
+    int             memo_cnt;
 
     /* Special token IDs cached once at startup */
     int32_t         id_sys;
@@ -139,10 +195,13 @@ typedef struct {
     /* Last request telemetry */
     double          last_tok_s;
     double          last_prefill_ms;
+    double          last_ttft_ms;
     double          last_decode_ms;
     double          last_hit_rate;
     double          last_ssd_gb_tok;
     double          last_avg_k;
+    int             last_cached_tokens;
+    char            last_reuse_reason[32];
     char            last_mode[24];
     uint64_t        req_counter;
 
@@ -749,8 +808,23 @@ static int ds41_build_chat_prompt(const ds41_server_t *S, const char *body,
                     } else {
                         if (S->id_asst >= 0 && n < max_ids - 8) out_ids[n++] = S->id_asst;
                         if (S->id_thk_of >= 0 && n < max_ids - 8) out_ids[n++] = S->id_thk_of;
-                        if (csb.buf && csb.len > 0)
+                        int matched_memo = -1;
+                        if (csb.buf && csb.len > 0) {
+                            for (int mi = S->memo_cnt - 1; mi >= 0; mi--) {
+                                if (S->memo_text[mi] && S->memo_n[mi] > 0 &&
+                                    S->memo_tlen[mi] == csb.len &&
+                                    memcmp(S->memo_text[mi], csb.buf, csb.len) == 0) {
+                                    matched_memo = mi;
+                                    break;
+                                }
+                            }
+                        }
+                        if (matched_memo >= 0 && n + S->memo_n[matched_memo] < max_ids - 8) {
+                            memcpy(out_ids + n, S->memo_ids[matched_memo], (size_t)S->memo_n[matched_memo] * sizeof(int32_t));
+                            n += S->memo_n[matched_memo];
+                        } else if (csb.buf && csb.len > 0) {
                             n += ds41_tok_encode(meta, csb.buf, out_ids + n, max_ids - n - 8);
+                        }
                         if (n < max_ids - 4) out_ids[n++] = (int32_t)meta->eos_id;
                     }
                     ds41_sb_free(&csb);
@@ -777,7 +851,7 @@ static int ds41_build_chat_prompt(const ds41_server_t *S, const char *body,
 
 static const char DS41_WEB_UI_HTML[] =
 "<!DOCTYPE html>\n"
-"<html lang=\"zh-CN\">\n"
+"<html lang=\"en\">\n"
 "<head>\n"
 "<meta charset=\"utf-8\">\n"
 "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
@@ -810,24 +884,26 @@ static const char DS41_WEB_UI_HTML[] =
 "<header>\n"
 "  <div class=\"brand\"><h1>VENTUNO Q · DeepSeek-V4.1-Flash (2-bit)</h1><span id=\"modeBadge\" class=\"badge\">loading...</span></div>\n"
 "  <div class=\"controls\">\n"
-"    <label>模式 <select id=\"modeSel\">\n"
-"      <option value=\"standard\">Standard 标准模式 (k=6 无损)</option>\n"
-"      <option value=\"fast\">Fast 快速模式 (Dyn-k 0.70, 质量达标)</option>\n"
-"      <option value=\"fast-k4\">Fast-k4 固定4专家</option>\n"
-"      <option value=\"turbo-k3\">Turbo-k3 极速优先</option>\n"
+"    <label>Mode <select id=\"modeSel\">\n"
+"      <option value=\"standard\">Standard (k=6 lossless)</option>\n"
+"      <option value=\"fast\">Fast V12 (Deterministic, layer-wise)</option>\n"
+"      <option value=\"fast-cold4\">Fast-Cold4 (3+ tok/s, cache-aware)</option>\n"
+"      <option value=\"fast-v11\">Fast-V11 (Rollback dyn 0.70)</option>\n"
+"      <option value=\"fast-k4\">Fast-k4 (Fixed k=4)</option>\n"
+"      <option value=\"turbo-k3\">Turbo-k3 (Peak speed)</option>\n"
 "    </select></label>\n"
-"    <label><input type=\"checkbox\" id=\"thinkChk\"> 思考</label>\n"
+"    <label><input type=\"checkbox\" id=\"thinkChk\"> Think</label>\n"
 "    <label>Max <input type=\"number\" id=\"maxTok\" value=\"512\" min=\"16\" max=\"3072\" style=\"width:68px\"></label>\n"
 "    <label>Temp <input type=\"number\" id=\"tempInp\" value=\"0.0\" step=\"0.1\" min=\"0\" max=\"2\" style=\"width:56px\"></label>\n"
-"    <button id=\"resetBtn\">清空对话</button>\n"
+"    <button id=\"resetBtn\">Reset Chat</button>\n"
 "  </div>\n"
 "</header>\n"
-"<div id=\"stats\"><span>状态: <b id=\"stState\">连接中</b></span><span>速度: <b id=\"stTps\">-</b></span><span>缓存命中: <b id=\"stHit\">-</b></span><span>SSD: <b id=\"stSsd\">-</b></span><span>RSS: <b id=\"stRss\">-</b></span><span>NPU: <b id=\"stNpu\">-</b></span></div>\n"
+"<div id=\"stats\"><span>Status: <b id=\"stState\">Connecting</b></span><span>Speed: <b id=\"stTps\">-</b></span><span>Cache Hit: <b id=\"stHit\">-</b></span><span>SSD: <b id=\"stSsd\">-</b></span><span>RSS: <b id=\"stRss\">-</b></span><span>NPU: <b id=\"stNpu\">-</b></span></div>\n"
 "<main id=\"chat\"></main>\n"
 "<footer><div class=\"composer\">\n"
-"  <textarea id=\"inp\" placeholder=\"输入问题，Enter 发送，Shift+Enter 换行...\"></textarea>\n"
-"  <button id=\"sendBtn\" class=\"primary\">发送</button>\n"
-"  <button id=\"stopBtn\" class=\"danger\" style=\"display:none\">停止</button>\n"
+"  <textarea id=\"inp\" placeholder=\"Type a message (Enter to send, Shift+Enter for newline)...\"></textarea>\n"
+"  <button id=\"sendBtn\" class=\"primary\">Send</button>\n"
+"  <button id=\"stopBtn\" class=\"danger\" style=\"display:none\">Stop</button>\n"
 "</div></footer>\n"
 "<script>\n"
 "const chat=document.getElementById('chat'),inp=document.getElementById('inp'),modeSel=document.getElementById('modeSel'),\n"
@@ -837,19 +913,19 @@ static const char DS41_WEB_UI_HTML[] =
 "async function refreshStatus(){\n"
 "  try{\n"
 "    const r=await fetch('/v1/status'),d=await r.json();\n"
-"    document.getElementById('modeBadge').textContent=d.mode+(d.decode_dyn_k>0?(' (dyn '+d.decode_dyn_k.toFixed(2)+')'):(' (k='+d.decode_top_k+')'));\n"
+"    document.getElementById('modeBadge').textContent=d.mode+(d.cold4_relax>0?' (cache-aware)':(d.layer_dyn_k?' (V12-det)':(d.decode_dyn_k>0?(' (dyn '+d.decode_dyn_k.toFixed(2)+')'):(' (k='+d.decode_top_k+')'))));\n"
 "    if([...modeSel.options].some(o=>o.value===d.mode))modeSel.value=d.mode;\n"
-"    document.getElementById('stState').textContent=d.busy?'生成中...':'就绪 (Engram '+(d.engram?'ON':'OFF')+')';\n"
+"    document.getElementById('stState').textContent=d.busy?'Generating...':'Ready (Engram '+(d.engram?'ON':'OFF')+')';\n"
 "    document.getElementById('stTps').textContent=d.last_tok_s>0?(d.last_tok_s.toFixed(2)+' tok/s'):'-';\n"
 "    document.getElementById('stHit').textContent=d.last_hit_rate>0?(d.last_hit_rate.toFixed(1)+'%'):'-';\n"
 "    document.getElementById('stSsd').textContent=d.last_ssd_gb_tok>0?(d.last_ssd_gb_tok.toFixed(2)+' GB/tok'):'-';\n"
 "    document.getElementById('stRss').textContent=d.peak_rss_mb.toFixed(0)+' MiB';\n"
 "    document.getElementById('stNpu').textContent=d.npu_layers+'/40L HMX';\n"
-"  }catch(e){document.getElementById('stState').textContent='离线';}\n"
+"  }catch(e){document.getElementById('stState').textContent='Offline';}\n"
 "}\n"
 "modeSel.onchange=async()=>{\n"
 "  const r=await fetch('/v1/mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:modeSel.value})});\n"
-"  if(!r.ok)alert('当前正在生成中，请先停止再切换模式');\n"
+"  if(!r.ok)alert('Engine is currently generating; please stop generation before switching modes.');\n"
 "  refreshStatus();\n"
 "};\n"
 "resetBtn.onclick=async()=>{\n"
@@ -890,7 +966,7 @@ static const char DS41_WEB_UI_HTML[] =
 "        const j=JSON.parse(payload),d=j.choices&&j.choices[0]&&j.choices[0].delta;\n"
 "        if(d&&d.reasoning_content){thAcc+=d.reasoning_content;a.th.style.display='block';a.th.textContent=thAcc;}\n"
 "        if(d&&d.content){acc+=d.content;a.bd.textContent=acc;}\n"
-"        if(j.timings){const t=j.timings;a.meta.textContent=t.mode+' · '+t.tok_s.toFixed(2)+' tok/s · PF '+(t.prefill_ms/1000).toFixed(1)+'s · hit '+t.hit_rate.toFixed(1)+'% · '+t.ssd_gb_tok.toFixed(2)+' GB/t';}\n"
+"        if(j.timings){const t=j.timings;a.meta.textContent=t.mode+' · '+t.tok_s.toFixed(2)+' tok/s · TTFT '+(t.ttft_ms/1000).toFixed(1)+'s · KV '+t.cached_tokens+'('+t.reuse_reason+') · hit '+t.hit_rate.toFixed(1)+'% · '+t.ssd_gb_tok.toFixed(2)+' GB/t';}\n"
 "        chat.scrollTop=chat.scrollHeight;\n"
 "      }\n"
 "    }\n"
@@ -933,6 +1009,10 @@ static void ds41_handle_chat_completions(int cfd, const char *body, size_t body_
         /* use explicit per-request mode */
     } else if (strstr(req_model, "-standard") != NULL) {
         ds41_parse_mode_preset("standard", &req_mode);
+    } else if (strstr(req_model, "-fast-cold4") != NULL || strstr(req_model, "-fast-3tps") != NULL) {
+        ds41_parse_mode_preset("fast-cold4", &req_mode);
+    } else if (strstr(req_model, "-fast-v11") != NULL) {
+        ds41_parse_mode_preset("fast-v11", &req_mode);
     } else if (strstr(req_model, "-fast-k4") != NULL) {
         ds41_parse_mode_preset("fast-k4", &req_mode);
     } else if (strstr(req_model, "-turbo-k3") != NULL) {
@@ -958,9 +1038,11 @@ static void ds41_handle_chat_completions(int cfd, const char *body, size_t body_
     pthread_mutex_unlock(&S->mu);
 
     /* Pin inference thread to CPU 3 (2.36 GHz big A78C core, matching CLI speed!) & wake worker pools */
+    double t_req0 = now_us();
     pin_cpu(3);
     ds41_engine_t *E = S->E;
     ds41_set_pools_idle(E, 0);
+    E->io_fatal_error = 0;
 
     int32_t *hist = (int32_t *)calloc((size_t)S->max_ctx, sizeof(int32_t));
     int n_prompt = ds41_build_chat_prompt(S, body, enable_thinking, hist, S->max_ctx - 8);
@@ -987,23 +1069,39 @@ static void ds41_handle_chat_completions(int cfd, const char *body, size_t body_
         if (ds41_send_sse_headers(cfd) != 0) sse_ok = 0;
     }
 
-    /* Check exact KV prefix reuse (multi-turn append with identical prefix!) */
+    /* Check mode-aware exact KV prefix reuse (Fast->Standard invalidates so Standard always gets strict k=6 KV!) */
     int cached_tokens = 0;
     int reuse_prefix = 0;
-    if (S->live_n > 0 && n_prompt > S->live_n &&
-        (n_prompt - S->live_n) <= 256 &&
-        memcmp(hist, S->live_ids, (size_t)S->live_n * sizeof(int32_t)) == 0) {
+    const char *reuse_reason = "empty_kv";
+    const int req_is_strict_k6 = (req_mode.decode_top_k == 6 && req_mode.decode_dyn_k == 0.0f &&
+                                  req_mode.layer_dyn_k[0] == '\0' && req_mode.cold4_relax == 0.0f);
+    const int req_incr_max = ds41_json_get_int(body, "incr_prefill_max", S->incr_prefill_max);
+    if (S->live_n <= 0) {
+        reuse_reason = "empty_kv";
+    } else if (req_is_strict_k6 && !S->live_strict_k6) {
+        reuse_reason = "mode_mismatch";
+    } else if (n_prompt <= S->live_n) {
+        reuse_reason = "prompt_shorter";
+    } else if ((n_prompt - S->live_n) > req_incr_max) {
+        reuse_reason = "delta_too_large";
+    } else if (memcmp(hist, S->live_ids, (size_t)S->live_n * sizeof(int32_t)) != 0) {
+        reuse_reason = "prefix_diverged";
+    } else {
         cached_tokens = S->live_n;
         reuse_prefix = 1;
+        reuse_reason = "exact_prefix";
     }
 
     /* Always prefill with full k=6! */
-    E->in_decode_phase = 0;
-    E->top_k           = 6;
-    E->decode_dyn_k    = 0.0f;
-    E->cache.policy    = req_mode.cache_policy;
-    E->pipe_hmx_mqa    = req_mode.pipe_hmx_mqa;
-    E->lookahead       = req_mode.lookahead;
+    E->in_decode_phase  = 0;
+    E->top_k            = 6;
+    E->decode_dyn_k     = 0.0f;
+    E->has_layer_dyn_k  = 0;
+    E->cold4_relax      = 0.0f;
+    E->cold4_layer_mask = 0ULL;
+    E->cache.policy     = req_mode.cache_policy;
+    E->pipe_hmx_mqa     = req_mode.pipe_hmx_mqa;
+    E->lookahead        = req_mode.lookahead;
     E->want_full_logits = 0;
 
     double t_pf0 = now_us();
@@ -1051,15 +1149,39 @@ static void ds41_handle_chat_completions(int cfd, const char *body, size_t body_
         }
     }
     double prefill_ms = (now_us() - t_pf0) / 1000.0;
+    double ttft_ms = (now_us() - t_req0) / 1000.0;
 
-    /* Transition strictly from prefill (k=6) -> decode mode (standard / fast / fast-k4 / turbo-k3) */
+    if (E->io_fatal_error) {
+        S->live_n = 0;
+        S->live_strict_k6 = 0;
+        if (!stream) ds41_send_json(cfd, 500, "{\"error\":{\"message\":\"Fatal SSD short read during prefill\",\"type\":\"io_error\"}}");
+        free(hist);
+        ds41_set_pools_idle(E, 1);
+        pthread_mutex_lock(&S->mu);
+        S->busy = 0;
+        pthread_mutex_unlock(&S->mu);
+        return;
+    }
+
+    /* Transition strictly from prefill (k=6) -> decode mode (standard / fast / fast-cold4 / fast-v11 / fast-k4 / turbo-k3) */
     if (E->cache.policy == 1 && (!reuse_prefix || !E->cache.lrfu_ready)) {
         exp_cache_lrfu_init_from_prefill(&E->cache);
     }
-    E->in_decode_phase = 1;
-    E->top_k           = req_mode.decode_top_k;
-    E->decode_dyn_k    = req_mode.decode_dyn_k;
-    E->a55_min_k       = req_mode.a55_min_k;
+    E->in_decode_phase  = 1;
+    E->top_k            = req_mode.decode_top_k;
+    E->decode_dyn_k     = req_mode.decode_dyn_k;
+    E->a55_min_k        = req_mode.a55_min_k;
+    E->a55_smart        = req_mode.a55_smart;
+    E->dyn_k_min        = (req_mode.dyn_k_min >= 3) ? 3 : 2;
+    E->cold4_relax      = req_mode.cold4_relax;
+    E->cold4_layer_mask = req_mode.cold4_layers[0] ? parse_layer_mask_spec(req_mode.cold4_layers) : 0ULL;
+    if (req_mode.layer_dyn_k[0]) {
+        parse_layer_dyn_k_spec(req_mode.layer_dyn_k, E->layer_dyn_k, &E->has_layer_dyn_k);
+    } else {
+        E->has_layer_dyn_k = 0;
+    }
+    E->cold4_dropped_cold = 0;
+    E->cold4_kept_hot     = 0;
     memset(E->dyn_k_hist, 0, sizeof(E->dyn_k_hist));
     E->cache.total_lookups = E->cache.total_hits = E->cache.total_ssd_bytes = 0;
     E->io_short_reads = 0;
@@ -1101,7 +1223,7 @@ static void ds41_handle_chat_completions(int cfd, const char *body, size_t body_
         } \
     } while (0)
 
-    while (generated < max_tokens && cur_pos < S->max_ctx - 2 && !atomic_load(&S->abort_gen)) {
+    while (generated < max_tokens && cur_pos < S->max_ctx - 2 && !atomic_load(&S->abort_gen) && !E->io_fatal_error) {
         int32_t tok = next_tok;
         if (tok == (int32_t)E->meta.eos_id) {
             hit_eos = 1;
@@ -1148,6 +1270,7 @@ static void ds41_handle_chat_completions(int cfd, const char *body, size_t body_
         }
 
         ds41_forward_token(E, hist, cur_pos, 0, 1);
+        if (E->io_fatal_error) break;
         cur_pos++;
         next_tok = ds41_sample_top48(last_top, temperature, top_p, recent, n_recent);
     }
@@ -1160,64 +1283,92 @@ static void ds41_handle_chat_completions(int cfd, const char *body, size_t body_
     double hit_pct = E->cache.total_lookups ? (100.0 * E->cache.total_hits / E->cache.total_lookups) : 0.0;
     double ssd_gb_tok = (n_dec_steps > 0) ? ((double)E->cache.total_ssd_bytes / 1e9 / n_dec_steps) : 0.0;
     double avg_k = (double)req_mode.decode_top_k;
-    if (req_mode.decode_dyn_k > 0.0f) {
+    if (req_mode.decode_dyn_k > 0.0f || req_mode.layer_dyn_k[0] != '\0' || req_mode.cold4_relax > 0.0f) {
         uint64_t dk[4] = {0, 0, 0, 0};
         for (int l = 0; l < DS41_N_LAYERS; l++) for (int j = 0; j < 4; j++) dk[j] += E->dyn_k_hist[l][j];
         uint64_t dtot = dk[0] + dk[1] + dk[2] + dk[3];
         if (dtot > 0) avg_k = (2.0 * dk[0] + 3.0 * dk[1] + 4.0 * dk[2] + 6.0 * dk[3]) / (double)dtot;
     }
 
-    /* Record exact forwarded token prefix [0 .. cur_pos - 1] for future turn KV reuse */
-    if (!atomic_load(&S->abort_gen) && cur_pos > 0 && cur_pos <= S->max_ctx) {
+    /* Record exact forwarded token prefix [0 .. cur_pos - 1] + routing strictness for future KV reuse */
+    if (!atomic_load(&S->abort_gen) && !E->io_fatal_error && cur_pos > 0 && cur_pos <= S->max_ctx) {
         memcpy(S->live_ids, hist, (size_t)cur_pos * sizeof(int32_t));
         S->live_n = cur_pos;
+        /* Only strict k=6 if both reused prefix (if any) and all new decode tokens used k=6 */
+        S->live_strict_k6 = (reuse_prefix ? S->live_strict_k6 : 1) && (n_dec_steps == 0 || req_is_strict_k6);
+        snprintf(S->live_mode, sizeof(S->live_mode), "%s", req_mode.name);
+        if (think_sb.len == 0 && content_sb.buf && content_sb.len > 0 && generated > 0) {
+            if (S->memo_cnt >= 16) {
+                free(S->memo_text[0]); free(S->memo_ids[0]);
+                for (int mi = 1; mi < 16; mi++) {
+                    S->memo_text[mi - 1] = S->memo_text[mi];
+                    S->memo_tlen[mi - 1] = S->memo_tlen[mi];
+                    S->memo_ids[mi - 1]  = S->memo_ids[mi];
+                    S->memo_n[mi - 1]    = S->memo_n[mi];
+                }
+                S->memo_cnt = 15;
+            }
+            int slot = S->memo_cnt;
+            S->memo_text[slot] = (char *)malloc(content_sb.len + 1u);
+            S->memo_ids[slot]  = (int32_t *)malloc((size_t)generated * sizeof(int32_t));
+            if (S->memo_text[slot] && S->memo_ids[slot]) {
+                memcpy(S->memo_text[slot], content_sb.buf, content_sb.len + 1u);
+                S->memo_tlen[slot] = content_sb.len;
+                memcpy(S->memo_ids[slot], hist + n_prompt, (size_t)generated * sizeof(int32_t));
+                S->memo_n[slot] = generated;
+                S->memo_cnt++;
+            } else {
+                free(S->memo_text[slot]); free(S->memo_ids[slot]);
+                S->memo_text[slot] = NULL; S->memo_ids[slot] = NULL;
+            }
+        }
     } else {
         S->live_n = 0;
+        S->live_strict_k6 = 0;
+        S->live_mode[0] = '\0';
     }
 
-    const char *finish_reason = hit_length ? "length" : "stop";
+    const char *finish_reason = E->io_fatal_error ? "io_error" : (hit_length ? "length" : "stop");
     char usage_js[192];
     snprintf(usage_js, sizeof(usage_js),
         "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
         "\"prompt_tokens_details\":{\"cached_tokens\":%d}}",
         n_prompt, generated, n_prompt + generated, cached_tokens);
-    char timings_js[256];
+    char timings_js[384];
     snprintf(timings_js, sizeof(timings_js),
-        "{\"mode\":\"%s\",\"avg_k\":%.2f,\"tok_s\":%.2f,\"prefill_ms\":%.1f,"
-        "\"decode_ms\":%.1f,\"hit_rate\":%.1f,\"ssd_gb_tok\":%.3f}",
-        req_mode.name, avg_k, tok_s, prefill_ms, decode_ms, hit_pct, ssd_gb_tok);
+        "{\"mode\":\"%s\",\"avg_k\":%.2f,\"tok_s\":%.2f,\"ttft_ms\":%.1f,\"prefill_ms\":%.1f,"
+        "\"decode_ms\":%.1f,\"hit_rate\":%.1f,\"ssd_gb_tok\":%.3f,\"cached_tokens\":%d,\"reuse_reason\":\"%s\"}",
+        req_mode.name, avg_k, tok_s, ttft_ms, prefill_ms, decode_ms, hit_pct, ssd_gb_tok,
+        cached_tokens, reuse_reason);
 
-    if (stream) {
-        if (sse_ok) ds41_sse_send_finish(cfd, cmpl_id, created_ts, req_model, finish_reason, usage_js, timings_js);
-    } else {
-        ds41_sb_t resp;
-        ds41_sb_init(&resp, content_sb.len + think_sb.len + 1024);
+    ds41_sb_t resp_out;
+    memset(&resp_out, 0, sizeof(resp_out));
+    if (!stream) {
+        ds41_sb_init(&resp_out, content_sb.len + think_sb.len + 1024);
         char head[256];
         int hl = snprintf(head, sizeof(head),
             "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":",
             cmpl_id, created_ts);
-        ds41_sb_append(&resp, head, (size_t)hl);
-        ds41_sb_append_json_str(&resp, (const uint8_t *)req_model, strlen(req_model));
-        ds41_sb_appends(&resp, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-        ds41_sb_append_json_str(&resp, (const uint8_t *)(content_sb.buf ? content_sb.buf : ""), content_sb.len);
+        ds41_sb_append(&resp_out, head, (size_t)hl);
+        ds41_sb_append_json_str(&resp_out, (const uint8_t *)req_model, strlen(req_model));
+        ds41_sb_appends(&resp_out, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+        ds41_sb_append_json_str(&resp_out, (const uint8_t *)(content_sb.buf ? content_sb.buf : ""), content_sb.len);
         if (think_sb.len > 0) {
-            ds41_sb_appends(&resp, ",\"reasoning_content\":");
-            ds41_sb_append_json_str(&resp, (const uint8_t *)think_sb.buf, think_sb.len);
+            ds41_sb_appends(&resp_out, ",\"reasoning_content\":");
+            ds41_sb_append_json_str(&resp_out, (const uint8_t *)think_sb.buf, think_sb.len);
         }
-        ds41_sb_appends(&resp, "},\"finish_reason\":");
-        ds41_sb_append_json_str(&resp, (const uint8_t *)finish_reason, strlen(finish_reason));
-        ds41_sb_appends(&resp, "}],\"usage\":");
-        ds41_sb_appends(&resp, usage_js);
-        ds41_sb_appends(&resp, ",\"timings\":");
-        ds41_sb_appends(&resp, timings_js);
-        ds41_sb_appends(&resp, "}");
-        if (resp.buf) ds41_send_json(cfd, 200, resp.buf);
-        ds41_sb_free(&resp);
+        ds41_sb_appends(&resp_out, "},\"finish_reason\":");
+        ds41_sb_append_json_str(&resp_out, (const uint8_t *)finish_reason, strlen(finish_reason));
+        ds41_sb_appends(&resp_out, "}],\"usage\":");
+        ds41_sb_appends(&resp_out, usage_js);
+        ds41_sb_appends(&resp_out, ",\"timings\":");
+        ds41_sb_appends(&resp_out, timings_js);
+        ds41_sb_appends(&resp_out, "}");
     }
 
-    printf("[DS41-SRV] req#%llu mode=%s prompt=%d(cached=%d) gen=%d | PF=%.1fms | Dec=%.2f tok/s | hit=%.1f%% | SSD=%.2f GB/t | avg_k=%.2f\n",
-           (unsigned long long)req_id, req_mode.name, n_prompt, cached_tokens, generated,
-           prefill_ms, tok_s, hit_pct, ssd_gb_tok, avg_k);
+    printf("[DS41-SRV] req#%llu mode=%s prompt=%d(cached=%d,%s) gen=%d | TTFT=%.1fms PF=%.1fms | Dec=%.2f tok/s | hit=%.1f%% | SSD=%.2f GB/t | avg_k=%.2f\n",
+           (unsigned long long)req_id, req_mode.name, n_prompt, cached_tokens, reuse_reason, generated,
+           ttft_ms, prefill_ms, tok_s, hit_pct, ssd_gb_tok, avg_k);
     fflush(stdout);
 
     ds41_sb_free(&content_sb);
@@ -1226,15 +1377,25 @@ static void ds41_handle_chat_completions(int cfd, const char *body, size_t body_
     ds41_set_pools_idle(E, 1);
 
     pthread_mutex_lock(&S->mu);
-    S->last_tok_s      = tok_s;
-    S->last_prefill_ms = prefill_ms;
-    S->last_decode_ms  = decode_ms;
-    S->last_hit_rate   = hit_pct;
-    S->last_ssd_gb_tok = ssd_gb_tok;
-    S->last_avg_k      = avg_k;
+    S->last_tok_s         = tok_s;
+    S->last_prefill_ms    = prefill_ms;
+    S->last_ttft_ms       = ttft_ms;
+    S->last_decode_ms     = decode_ms;
+    S->last_hit_rate      = hit_pct;
+    S->last_ssd_gb_tok    = ssd_gb_tok;
+    S->last_avg_k         = avg_k;
+    S->last_cached_tokens = cached_tokens;
+    snprintf(S->last_reuse_reason, sizeof(S->last_reuse_reason), "%s", reuse_reason);
     snprintf(S->last_mode, sizeof(S->last_mode), "%s", req_mode.name);
     S->busy = 0;
     pthread_mutex_unlock(&S->mu);
+
+    if (stream) {
+        if (sse_ok) ds41_sse_send_finish(cfd, cmpl_id, created_ts, req_model, finish_reason, usage_js, timings_js);
+    } else if (resp_out.buf) {
+        ds41_send_json(cfd, 200, resp_out.buf);
+    }
+    ds41_sb_free(&resp_out);
 }
 
 /* ---------------- HTTP Connection Router ---------------- */
@@ -1264,7 +1425,9 @@ static void *ds41_client_thread(void *arg) {
             "{\"object\":\"list\",\"data\":["
             "{\"id\":\"deepseek-v4.1-flash\",\"object\":\"model\",\"owned_by\":\"ventuno-q\",\"active_mode\":\"%s\"},"
             "{\"id\":\"deepseek-v4.1-flash-standard\",\"object\":\"model\",\"owned_by\":\"ventuno-q\",\"mode\":\"standard\"},"
-            "{\"id\":\"deepseek-v4.1-flash-fast\",\"object\":\"model\",\"owned_by\":\"ventuno-q\",\"mode\":\"fast\"}"
+            "{\"id\":\"deepseek-v4.1-flash-fast\",\"object\":\"model\",\"owned_by\":\"ventuno-q\",\"mode\":\"fast\"},"
+            "{\"id\":\"deepseek-v4.1-flash-fast-cold4\",\"object\":\"model\",\"owned_by\":\"ventuno-q\",\"mode\":\"fast-cold4\",\"deterministic\":false},"
+            "{\"id\":\"deepseek-v4.1-flash-fast-v11\",\"object\":\"model\",\"owned_by\":\"ventuno-q\",\"mode\":\"fast-v11\"}"
             "]}", cur_mode);
         ds41_send_json(cfd, 200, js);
     } else if (strncmp(req, "GET /v1/status", 14) == 0 || strncmp(req, "GET /health", 11) == 0) {
@@ -1272,24 +1435,35 @@ static void *ds41_client_thread(void *arg) {
         int busy = S->busy;
         ds41_mode_cfg_t md = S->mode;
         int pos = S->live_n;
-        double lts = S->last_tok_s, lpf = S->last_prefill_ms, lhit = S->last_hit_rate, lssd = S->last_ssd_gb_tok;
+        int lcached = S->last_cached_tokens;
+        int lstrict = S->live_strict_k6;
+        int incr_max = S->incr_prefill_max;
+        char lrr[64];
+        snprintf(lrr, sizeof(lrr), "%.31s", S->last_reuse_reason[0] ? S->last_reuse_reason : "none");
+        double lts = S->last_tok_s, lpf = S->last_prefill_ms, lttft = S->last_ttft_ms;
+        double lhit = S->last_hit_rate, lssd = S->last_ssd_gb_tok;
         pthread_mutex_unlock(&S->mu);
         int npu_l = 0;
         for (int l = 0; l < DS41_N_LAYERS; l++) if (S->E->W.L[l].on_npu) npu_l++;
-        char js[768];
+        char js[2048];
         snprintf(js, sizeof(js),
             "{\"status\":\"ok\",\"loaded\":true,\"busy\":%s,\"model\":\"deepseek-v4.1-flash\","
-            "\"mode\":\"%s\",\"top_k\":6,\"decode_top_k\":%d,\"decode_dyn_k\":%.2f,"
-            "\"cache_policy\":\"%s\",\"pipe_hmx_mqa\":%s,\"a55_min_k\":%d,"
+            "\"mode\":\"%s\",\"deterministic\":%s,\"top_k\":6,\"decode_top_k\":%d,\"decode_dyn_k\":%.2f,"
+            "\"dyn_k_min\":%d,\"layer_dyn_k\":\"%s\",\"cold4_relax\":%.2f,"
+            "\"cache_policy\":\"%s\",\"pipe_hmx_mqa\":%s,\"a55_min_k\":%d,\"a55_smart\":%d,"
             "\"engram\":%s,\"hmx_fp16\":%s,\"npu_layers\":%d,\"slots_per_layer\":%d,"
-            "\"max_ctx\":%d,\"pos\":%d,\"last_tok_s\":%.2f,\"last_prefill_ms\":%.1f,"
+            "\"max_ctx\":%d,\"pos\":%d,\"live_strict_k6\":%s,\"incr_prefill_max\":%d,"
+            "\"last_tok_s\":%.2f,\"last_prefill_ms\":%.1f,\"last_ttft_ms\":%.1f,"
+            "\"last_cached_tokens\":%d,\"last_reuse_reason\":\"%s\","
             "\"last_hit_rate\":%.1f,\"last_ssd_gb_tok\":%.3f,\"peak_rss_mb\":%.1f,"
             "\"bind\":\"%s\",\"port\":%d}",
-            busy ? "true" : "false", md.name, md.decode_top_k, md.decode_dyn_k,
-            md.cache_policy ? "lrfu" : "alru", md.pipe_hmx_mqa ? "true" : "false", md.a55_min_k,
+            busy ? "true" : "false", md.name, (md.cold4_relax > 0.0f) ? "false" : "true",
+            md.decode_top_k, md.decode_dyn_k, md.dyn_k_min, md.layer_dyn_k, md.cold4_relax,
+            md.cache_policy ? "lrfu" : "alru", md.pipe_hmx_mqa ? "true" : "false", md.a55_min_k, md.a55_smart,
             S->E->use_engram ? "true" : "false", S->E->npu.hmx_fp16 ? "true" : "false",
             npu_l, S->E->cache.slots_per_layer, S->max_ctx, pos,
-            lts, lpf, lhit, lssd, ds41_peak_rss_mb(), S->bind_addr, S->port);
+            lstrict ? "true" : "false", incr_max,
+            lts, lpf, lttft, lcached, lrr, lhit, lssd, ds41_peak_rss_mb(), S->bind_addr, S->port);
         ds41_send_json(cfd, 200, js);
     } else if (strncmp(req, "POST /v1/stop", 13) == 0) {
         atomic_store(&S->abort_gen, 1);
@@ -1300,6 +1474,14 @@ static void *ds41_client_thread(void *arg) {
         if (!S->busy) {
             ds41_kv_reset(&S->E->kv);
             S->live_n = 0;
+            S->live_strict_k6 = 0;
+            S->live_mode[0] = '\0';
+            for (int mi = 0; mi < S->memo_cnt; mi++) {
+                free(S->memo_text[mi]); S->memo_text[mi] = NULL;
+                free(S->memo_ids[mi]);  S->memo_ids[mi]  = NULL;
+                S->memo_tlen[mi] = 0; S->memo_n[mi] = 0;
+            }
+            S->memo_cnt = 0;
         }
         pthread_mutex_unlock(&S->mu);
         ds41_send_json(cfd, 200, "{\"reset\":true}");
@@ -1308,7 +1490,7 @@ static void *ds41_client_thread(void *arg) {
         ds41_mode_cfg_t nm;
         if (!ds41_json_get_str(body, "mode", mname, sizeof(mname)) ||
             ds41_parse_mode_preset(mname, &nm) != 0) {
-            ds41_send_json(cfd, 400, "{\"error\":\"Invalid mode; expected standard, fast, fast-k4, turbo-k3, or v8d-baseline\"}");
+            ds41_send_json(cfd, 400, "{\"error\":\"Invalid mode; expected standard, fast, fast-cold4, fast-v11, fast-k4, turbo-k3, or v8d-baseline\"}");
         } else {
             pthread_mutex_lock(&S->mu);
             if (S->busy) {
@@ -1317,14 +1499,16 @@ static void *ds41_client_thread(void *arg) {
             } else {
                 S->mode = nm;
                 pthread_mutex_unlock(&S->mu);
-                printf("[DS41-SRV] Switched active mode -> %s (dec_k=%d, dyn_k=%.2f, cache=%s, pipe_hmx=%d, a55_min_k=%d)\n",
-                       nm.name, nm.decode_top_k, nm.decode_dyn_k,
+                printf("[DS41-SRV] Switched active mode -> %s (dec_k=%d, dyn_k=%.2f, a55_smart=%d, cold4=%.2f, cache=%s, pipe_hmx=%d, a55_min_k=%d)\n",
+                       nm.name, nm.decode_top_k, nm.decode_dyn_k, nm.a55_smart, nm.cold4_relax,
                        nm.cache_policy ? "lrfu" : "alru", nm.pipe_hmx_mqa, nm.a55_min_k);
                 fflush(stdout);
-                char js[256];
+                char js[384];
                 snprintf(js, sizeof(js),
-                    "{\"mode\":\"%s\",\"decode_top_k\":%d,\"decode_dyn_k\":%.2f,\"cache_policy\":\"%s\",\"a55_min_k\":%d}",
-                    nm.name, nm.decode_top_k, nm.decode_dyn_k,
+                    "{\"mode\":\"%s\",\"deterministic\":%s,\"decode_top_k\":%d,\"decode_dyn_k\":%.2f,"
+                    "\"a55_smart\":%d,\"cold4_relax\":%.2f,\"cache_policy\":\"%s\",\"a55_min_k\":%d}",
+                    nm.name, (nm.cold4_relax > 0.0f) ? "false" : "true",
+                    nm.decode_top_k, nm.decode_dyn_k, nm.a55_smart, nm.cold4_relax,
                     nm.cache_policy ? "lrfu" : "alru", nm.a55_min_k);
                 ds41_send_json(cfd, 200, js);
             }
@@ -1342,7 +1526,7 @@ static void *ds41_client_thread(void *arg) {
 
 static int ds41_run_http_server(ds41_engine_t *E, int port, const char *bind_addr,
                                 int max_ctx, int prefill_macro, int prefill_batch,
-                                const ds41_mode_cfg_t *init_mode) {
+                                int incr_prefill_max, const ds41_mode_cfg_t *init_mode) {
     signal(SIGPIPE, SIG_IGN);
     srand((unsigned)time(NULL));
     memset(&g_ds41_srv, 0, sizeof(g_ds41_srv));
@@ -1350,8 +1534,9 @@ static int ds41_run_http_server(ds41_engine_t *E, int port, const char *bind_add
     g_ds41_srv.port          = port;
     g_ds41_srv.prefill_macro = prefill_macro;
     g_ds41_srv.prefill_batch = prefill_batch;
-    g_ds41_srv.max_ctx       = max_ctx;
-    g_ds41_srv.mode          = *init_mode;
+    g_ds41_srv.max_ctx          = max_ctx;
+    g_ds41_srv.incr_prefill_max = (incr_prefill_max >= 0) ? incr_prefill_max : 48;
+    g_ds41_srv.mode             = *init_mode;
     g_ds41_srv.sfd           = -1;
     snprintf(g_ds41_srv.bind_addr, sizeof(g_ds41_srv.bind_addr), "%s",
              (bind_addr && bind_addr[0]) ? bind_addr : "127.0.0.1");
@@ -1432,6 +1617,10 @@ static int ds41_run_http_server(ds41_engine_t *E, int port, const char *bind_add
     ds41_set_pools_idle(E, 0);
     free(g_ds41_srv.live_ids);
     g_ds41_srv.live_ids = NULL;
+    for (int mi = 0; mi < g_ds41_srv.memo_cnt; mi++) {
+        free(g_ds41_srv.memo_text[mi]); free(g_ds41_srv.memo_ids[mi]);
+    }
+    g_ds41_srv.memo_cnt = 0;
     printf("[DS41-SRV] Server stopped cleanly.\n");
     return 0;
 }

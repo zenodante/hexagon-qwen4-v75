@@ -1,0 +1,13 @@
+case,mode,out_tok,tok_s,gb_tok,avg_k,score_ok,score_tot,score_pct,detail
+num_summary,v10_k6,512,2.0496,0.69856,6.0,24,25,96.0,failed=['dram_spec']
+num_summary,v11_dyn070,512,2.62605,0.39465,3.9433,24,25,96.0,failed=['npu_tops']
+num_summary,v12_det,512,2.91545,0.3276,3.45,24,25,96.0,failed=['npu_tops']
+num_summary,v12_cold4,512,2.87439,0.31358,3.39956,24,25,96.0,failed=['dram_spec']
+code_gen,v10_k6,512,2.0,0.72808,6.0,2,3,66.66667,"CODE_TESTS_PASSED=2/3 |   merge_intervals: FAIL (NameError(""name 'intervalIs' is not defined"")) |   eval_rpn: PASS (ok) |   shortest_path: PASS (ok)"
+code_gen,v11_dyn070,512,2.67594,0.37034,3.81683,3,3,100.0,CODE_TESTS_PASSED=3/3 |   merge_intervals: PASS (ok) |   eval_rpn: PASS (ok) |   shortest_path: PASS (ok)
+code_gen,v12_det,512,2.87604,0.32219,3.39868,3,3,100.0,CODE_TESTS_PASSED=3/3 |   merge_intervals: PASS (ok) |   eval_rpn: PASS (ok) |   shortest_path: PASS (ok)
+code_gen,v12_cold4,511,2.98864,0.29718,3.34029,3,3,100.0,CODE_TESTS_PASSED=3/3 |   merge_intervals: PASS (ok) |   eval_rpn: PASS (ok) |   shortest_path: PASS (ok)
+code_sys,v10_k6,475,1.09649,0.72531,6.0,2,3,66.66667,"CODE_TESTS_PASSED=2/3 |   lru_evict: FAIL (NameError(""name 'lru_evict' is not defined"")) |   sort_semver: PASS (ok) |   topo_sort: PASS (ok)"
+code_sys,v11_dyn070,482,2.73523,0.37192,3.82682,2,3,66.66667,"CODE_TESTS_PASSED=2/3 |   lru_evict: FAIL (NameError(""name 'lru_evict' is not defined"")) |   sort_semver: PASS (ok) |   topo_sort: PASS (ok)"
+code_sys,v12_det,507,2.94551,0.3244,3.41299,2,3,66.66667,"CODE_TESTS_PASSED=2/3 |   lru_evict: FAIL (NameError(""name 'lru_evict' is not defined"")) |   sort_semver: PASS (ok) |   topo_sort: PASS (ok)"
+code_sys,v12_cold4,496,2.96209,0.30747,3.35126,2,3,66.66667,"CODE_TESTS_PASSED=2/3 |   lru_evict: FAIL (NameError(""name 'lru_evict' is not defined"")) |   sort_semver: PASS (ok) |   topo_sort: PASS (ok)"

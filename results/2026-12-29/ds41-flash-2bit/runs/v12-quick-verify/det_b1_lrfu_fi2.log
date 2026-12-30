@@ -1,0 +1,31 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM, HMX_FP16=ON
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.84 GiB IOVA in 23 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=1 spec=0(max=3,n>=3)
+[INIT] Ready in 11.77 s (top_k=6, dec_k=6, dyn_k=0.00, cache=lrfu, a55_min_k=5, a55_max=1, fast_iq=0, la_gate=0, engram=ON, hmx_dec_mqa=1)
+
+[PROMPT] 18 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "Explain why FlashAttention reduces HBM memory traffic in two bullet points."
+[PROMPT_IDS] 0 128803 65106 3939 32958 108558 18749 45936 47 6464 11843 295 1234 37561 4365 16 128804 128822
+[OUTPUT] -[IO-FAULT] Injected short read L0 e278 s0: res=2580480 (expected=2584576, perm=0)
+[IO-WARN] Short/error CQE L0 e278 s0: got=2580480 expected=2584576 off=2965295104 -> retrying O_DIRECT pread
+[IO-RETRY-OK] Recovered L0 e278 s0 on attempt 1 (2584576 bytes)
+[IO-FAULT] Injected short read L0 e278 s1: res=2580480 (expected=2584576, perm=0)
+[IO-WARN] Short/error CQE L0 e278 s1: got=2580480 expected=2584576 off=3968262144 -> retrying O_DIRECT pread
+[IO-RETRY-OK] Recovered L0 e278 s1 on attempt 1 (2584576 bytes)
+ **F[LOGITS-DUMP] pos=20 x_norm_rms=0.170620 x0=-0.086624 x1=-0.236593 | top8: (6497:28.18038) (9297:26.75786) (6279:24.97375) (3103:24.71872) (4079:23.87078) (1303:19.16648) (3174:17.58830) (35130:17.33516) | margin01=1.42252
+used, tiled computation keeps intermediates on-chip:** FlashAttention processes Q/K/V in small tiles that fit in SRAM/registers, computing
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (18 tok, B=1): 9547.7 ms (1.89 tok/s) | Cache hit=44.6% | SSD=20.57 GB
+  Decode  (32 tok, 31 steps): 466.8 ms/tok -> 2.14 tok/s | Cache hit=61.1% (4548/7440) | SSD=0.80 GB/tok
+  Breakdown (ms/tok): dense=73.0  attn=15.7  pref=0.0  mhc=10.1  engram=4.4  router=7.1  io_sub=2.0  q8x=0.2  moe_hit=172.3  miss_comp=127.5  io_wait=40.3  het_wait=0.0  head=13.2  misc=0.2
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=37.1/tok | NPU_exp=0.0/tok | a55_wait=0.0 npu_wait=0.0 merge=0.5 | dense_npu=5.5 dense_cpu=6.4
+  Extra stats: PeakRSS=9279.6 MiB | P50=467.1 P95=512.3 ms/tok | ssd_bytes=24855445504 | pref_iss_bytes=0 | short_reads=2 retried_ok=2 io_fatal=0
+  ColdPipe/V12: cold_pipe=0 det_merge=1 a55_smart=0 | blocked_overlap=0.04 ms/tok (events=38)

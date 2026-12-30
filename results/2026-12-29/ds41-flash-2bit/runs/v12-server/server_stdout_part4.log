@@ -1,0 +1,51 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM, HMX_FP16=ON
+[NPU] Allocated 20.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfc000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 12.04 s (top_k=6, dec_k=6, dyn_k=0.00, cache=lrfu, a55_min_k=3, a55_max=1, fast_iq=0, la_gate=0, engram=ON, hmx_dec_mqa=1)
+
+[DS41-SRV] Listening on http://127.0.0.1:8765 (mode=fast, dec_k=6, dyn_k=0.00, cache=lrfu, pipe_hmx=1, a55_min_k=3, engram=ON, ctx=4096)
+[DS41-SRV] Web UI: http://127.0.0.1:8765/  |  OpenAI API: http://127.0.0.1:8765/v1
+
+[PREFILL-MACRO] M_cap=71 HMX=1 | uniq_cold=3623 NPU_exp=715 A55_exp=281 | dense=1136.9 attn=151.5 mhc=465.9 eng=106.9 rtr=209.2 shexp=263.1 hit=0.0 cold=7126.8 io_wait=321.7 npu_wait=617.0 a55_wait=1.1 npu_cp=751.6 npu_hmx=6704.5 head=12.3 ms
+[DS41-SRV] req#1 mode=standard prompt=71(cached=0,empty_kv) gen=8 | TTFT=10831.3ms PF=10830.6ms | Dec=2.06 tok/s | hit=53.5% | SSD=0.96 GB/t | avg_k=6.00
+[DS41-SRV] req#2 mode=standard prompt=90(cached=78,exact_prefix) gen=4 | TTFT=4701.6ms PF=4700.9ms | Dec=2.23 tok/s | hit=65.6% | SSD=0.71 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=71 HMX=1 | uniq_cold=3031 NPU_exp=725 A55_exp=279 | dense=1132.5 attn=150.2 mhc=470.3 eng=102.8 rtr=222.9 shexp=272.9 hit=1749.1 cold=5243.2 io_wait=783.6 npu_wait=493.8 a55_wait=0.8 npu_cp=516.4 npu_hmx=6748.9 head=12.0 ms
+[DS41-SRV] req#3 mode=standard prompt=71(cached=0,empty_kv) gen=8 | TTFT=10854.4ms PF=10853.7ms | Dec=1.86 tok/s | hit=61.0% | SSD=0.81 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=156 HMX=1 | uniq_cold=4729 NPU_exp=1359 A55_exp=291 | dense=2031.1 attn=362.1 mhc=928.9 eng=199.6 rtr=408.3 shexp=484.2 hit=4172.5 cold=8660.6 io_wait=5563.9 npu_wait=279.0 a55_wait=0.0 npu_cp=2243.6 npu_hmx=11810.5 head=12.0 ms
+[DS41-SRV] req#4 mode=standard prompt=156(cached=0,delta_too_large) gen=4 | TTFT=23415.5ms PF=23414.4ms | Dec=1.56 tok/s | hit=41.0% | SSD=1.22 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=54 HMX=1 | uniq_cold=3040 NPU_exp=505 A55_exp=149 | dense=855.7 attn=114.9 mhc=355.7 eng=220.1 rtr=157.9 shexp=223.6 hit=1346.7 cold=5335.5 io_wait=13543.7 npu_wait=109.9 a55_wait=0.0 npu_cp=799.2 npu_hmx=4154.6 head=12.1 ms
+[DS41-SRV] req#5 mode=standard prompt=54(cached=0,empty_kv) gen=128 | TTFT=22474.2ms PF=22473.5ms | Dec=2.07 tok/s | hit=66.2% | SSD=0.70 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=54 HMX=1 | uniq_cold=3044 NPU_exp=487 A55_exp=157 | dense=865.1 attn=115.1 mhc=361.0 eng=80.6 rtr=158.5 shexp=213.6 hit=1477.4 cold=5369.6 io_wait=13953.2 npu_wait=143.8 a55_wait=0.0 npu_cp=696.2 npu_hmx=4063.1 head=12.1 ms
+[DS41-SRV] req#6 mode=fast-v11 prompt=54(cached=0,empty_kv) gen=128 | TTFT=22944.0ms PF=22943.3ms | Dec=2.69 tok/s | hit=69.7% | SSD=0.40 GB/t | avg_k=3.80
+
+[PREFILL-MACRO] M_cap=54 HMX=1 | uniq_cold=3033 NPU_exp=481 A55_exp=177 | dense=842.7 attn=117.4 mhc=354.5 eng=82.0 rtr=158.7 shexp=215.0 hit=1593.8 cold=5455.1 io_wait=3448.6 npu_wait=129.2 a55_wait=0.0 npu_cp=719.1 npu_hmx=4068.6 head=13.3 ms
+[DS41-SRV] req#7 mode=fast prompt=54(cached=0,empty_kv) gen=128 | TTFT=12610.8ms PF=12610.2ms | Dec=2.83 tok/s | hit=68.7% | SSD=0.37 GB/t | avg_k=3.41
+
+[PREFILL-MACRO] M_cap=54 HMX=1 | uniq_cold=3100 NPU_exp=483 A55_exp=164 | dense=842.2 attn=114.0 mhc=354.5 eng=78.6 rtr=158.1 shexp=216.9 hit=1465.1 cold=5608.5 io_wait=3629.7 npu_wait=158.8 a55_wait=0.0 npu_cp=788.4 npu_hmx=4056.6 head=12.0 ms
+[DS41-SRV] req#8 mode=fast-cold4 prompt=54(cached=0,empty_kv) gen=128 | TTFT=12848.4ms PF=12847.8ms | Dec=2.93 tok/s | hit=71.7% | SSD=0.33 GB/t | avg_k=3.35
+
+[PREFILL-MACRO] M_cap=54 HMX=1 | uniq_cold=3014 NPU_exp=474 A55_exp=185 | dense=861.2 attn=114.9 mhc=354.2 eng=80.5 rtr=157.8 shexp=218.0 hit=1583.9 cold=5489.1 io_wait=3339.3 npu_wait=139.9 a55_wait=0.0 npu_cp=696.1 npu_hmx=3998.8 head=12.5 ms
+[DS41-SRV] req#9 mode=fast-cold4 prompt=54(cached=0,empty_kv) gen=128 | TTFT=12546.4ms PF=12545.7ms | Dec=2.91 tok/s | hit=70.8% | SSD=0.34 GB/t | avg_k=3.35
+
+[PREFILL-MACRO] M_cap=54 HMX=1 | uniq_cold=3043 NPU_exp=474 A55_exp=181 | dense=834.7 attn=114.4 mhc=354.1 eng=80.5 rtr=158.5 shexp=216.8 hit=1517.1 cold=5543.5 io_wait=3461.0 npu_wait=173.5 a55_wait=0.0 npu_cp=748.7 npu_hmx=4017.1 head=14.0 ms
+[DS41-SRV] req#10 mode=fast prompt=54(cached=0,empty_kv) gen=128 | TTFT=12671.1ms PF=12670.5ms | Dec=2.87 tok/s | hit=70.4% | SSD=0.35 GB/t | avg_k=3.41
+
+[PREFILL-MACRO] M_cap=54 HMX=1 | uniq_cold=3097 NPU_exp=484 A55_exp=166 | dense=845.3 attn=115.9 mhc=354.6 eng=80.9 rtr=158.1 shexp=226.8 hit=1431.8 cold=5626.5 io_wait=3632.1 npu_wait=178.8 a55_wait=0.0 npu_cp=783.7 npu_hmx=4052.4 head=13.8 ms
+[DS41-SRV] req#11 mode=fast-v11 prompt=54(cached=0,empty_kv) gen=128 | TTFT=12875.9ms PF=12875.2ms | Dec=2.69 tok/s | hit=70.0% | SSD=0.39 GB/t | avg_k=3.80
+
+[PREFILL-MACRO] M_cap=54 HMX=1 | uniq_cold=3067 NPU_exp=491 A55_exp=180 | dense=845.6 attn=115.4 mhc=353.9 eng=81.2 rtr=157.7 shexp=211.6 hit=1471.8 cold=5572.4 io_wait=3533.1 npu_wait=161.3 a55_wait=0.0 npu_cp=803.9 npu_hmx=4074.8 head=12.8 ms
+[DS41-SRV] req#12 mode=standard prompt=54(cached=0,empty_kv) gen=128 | TTFT=12738.6ms PF=12738.0ms | Dec=2.09 tok/s | hit=66.8% | SSD=0.69 GB/t | avg_k=6.00
+[DS41-SRV] Server stopped cleanly.

@@ -1,0 +1,30 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM, HMX_FP16=ON
+[NPU] Allocated 20.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfc000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 13.75 s (top_k=6, dec_k=6, dyn_k=0.70, cache=lrfu, a55_min_k=3, a55_max=1, fast_iq=0, la_gate=0, engram=ON, hmx_dec_mqa=1)
+
+[PROMPT] 2048 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "<synthetic prefill-bench>"
+[PROMPT_IDS] 0 128803 53091 10478 77 13582 22 16 19 7505 64528 15 8245 22 6623 223 1484 50594 10192 39 14177 418 14414 16444 ...
+[OUTPUT] 
+[PREFILL-MACRO] M_cap=2048 HMX=1 | uniq_cold=7370 NPU_exp=1558 A55_exp=207 | dense=10184.4 attn=8599.1 mhc=7380.5 eng=2528.8 rtr=3262.3 shexp=1917.9 hit=0.0 cold=48579.3 io_wait=316.4 npu_wait=638.9 a55_wait=6.1 npu_cp=627.4 npu_hmx=46977.5 head=13.0 ms
+[PREFILL-DETAIL] qd=6 rq_empty=114 io_sub=611.8ms | A78_cold: Te=1:1528(2597.9ms) Te=2..3:1335(3873.5ms) Te>=4:2742(42107.9ms)
+DeepSeek-V
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (2048 tok, B=4): 84345.1 ms (24.28 tok/s) | Cache hit=0.0% | SSD=63.63 GB
+  Decode  (4 tok, 3 steps): 398.8 ms/tok -> 2.51 tok/s | Cache hit=57.4% (261/455) | SSD=0.56 GB/tok
+  Breakdown (ms/tok): dense=69.5  attn=33.4  pref=0.0  mhc=10.8  engram=4.4  router=7.1  io_sub=5.0  q8x=0.1  moe_hit=102.8  miss_comp=89.1  io_wait=51.6  het_wait=11.2  head=13.0  misc=0.2
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=22.0/tok | NPU_exp=0.0/tok | a55_wait=11.2 npu_wait=0.0 merge=0.1 | dense_npu=5.5 dense_cpu=6.4
+  DynK stats: thresh=0.70 layer_dyn=0 avg_k=3.792 | k2=5.0% k3=20.8% k4=69.2% k6=5.0% | cold4_drop=0 kept_hot=0
+  DynK layers: L0=4.00 L1=4.67 L2=4.00 L3=4.67 L4=4.00 L5=4.00 L6=3.67 L7=4.00 L8=3.67 L9=3.67 L10=3.67 L11=4.00 L12=4.67 L13=3.67 L14=4.33 L15=4.00 L16=4.33 L17=4.00 L18=3.67 L19=3.67 L20=3.67 L21=4.00 L22=4.00 L23=3.67 L24=4.00 L25=3.33 L26=3.33 L27=3.33 L28=3.00 L29=3.33 L30=3.33 L31=3.33 L32=4.00 L33=4.33 L34=3.00 L35=4.00 L36=3.33 L37=3.67 L38=3.67 L39=3.00
+  Extra stats: PeakRSS=9844.8 MiB | P50=402.4 P95=402.4 ms/tok | ssd_bytes=1673318400 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+  ColdPipe/V12: cold_pipe=0 det_merge=0 a55_smart=0 | blocked_overlap=0.00 ms/tok (events=1)

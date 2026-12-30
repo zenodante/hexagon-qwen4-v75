@@ -1,0 +1,22 @@
+=== 1. Web UI English Check: len=9210 bytes, CJK chars=0 ===
+  Default incr_max=48 (auto_d12): prompt=90 cached=78 pf=4700.9ms reason=exact_prefix
+  Default incr_max=48 (auto_d78): prompt=156 cached=0 pf=23414.4ms reason=delta_too_large
+
+=== 2. Persistent Server Steady-State Decode Benchmark (128 tok, forward + reverse balanced) ===
+  [1/8] standard   : prompt=54 gen=128 | TTFT=22474.2ms PF=22473.5ms | Decode=2.07 tok/s (61385.9ms) | avg_k=6.00 hit=66.2% SSD=0.699GB/t NVMe=81.8C
+  [2/8] fast-v11   : prompt=54 gen=128 | TTFT=22944.0ms PF=22943.3ms | Decode=2.69 tok/s (47274.1ms) | avg_k=3.80 hit=69.7% SSD=0.396GB/t NVMe=81.8C
+  [3/8] fast       : prompt=54 gen=128 | TTFT=12610.8ms PF=12610.2ms | Decode=2.83 tok/s (44840.9ms) | avg_k=3.41 hit=68.7% SSD=0.370GB/t NVMe=78.8C
+  [4/8] fast-cold4 : prompt=54 gen=128 | TTFT=12848.4ms PF=12847.8ms | Decode=2.93 tok/s (43404.6ms) | avg_k=3.35 hit=71.7% SSD=0.327GB/t NVMe=79.8C
+  [5/8] fast-cold4 : prompt=54 gen=128 | TTFT=12546.4ms PF=12545.7ms | Decode=2.91 tok/s (43644.4ms) | avg_k=3.35 hit=70.8% SSD=0.339GB/t NVMe=78.8C
+  [6/8] fast       : prompt=54 gen=128 | TTFT=12671.1ms PF=12670.5ms | Decode=2.87 tok/s (44190.2ms) | avg_k=3.41 hit=70.4% SSD=0.349GB/t NVMe=78.8C
+  [7/8] fast-v11   : prompt=54 gen=128 | TTFT=12875.9ms PF=12875.2ms | Decode=2.69 tok/s (47254.1ms) | avg_k=3.80 hit=70.0% SSD=0.393GB/t NVMe=79.8C
+  [8/8] standard   : prompt=54 gen=128 | TTFT=12738.6ms PF=12738.0ms | Decode=2.09 tok/s (60893.1ms) | avg_k=6.00 hit=66.8% SSD=0.686GB/t NVMe=79.8C
+
+  --- Persistent Server Balanced 2-Rep Summary (128 tok, 254 timed steps/mode) ---
+  Mode         AvgNVMeC  AvgPF_ms AvgTTFT_ms  Dec_tok_s  Dec_ms/t   Avg_k   Hit%  SSD_GB/t
+  standard         80.8   17605.8    17606.4      2.077    481.41    6.00   66.5     0.693
+  fast-v11         80.8   17909.2    17910.0      2.687    372.16    3.80   69.8     0.395
+  fast             78.8   12640.4    12641.0      2.853    350.52    3.41   69.6     0.359
+  fast-cold4       79.3   12696.8    12697.4      2.918    342.71    3.35   71.2     0.333
+
+[SERVER-PART4-PASS] All checks passed!

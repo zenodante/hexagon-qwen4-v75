@@ -769,12 +769,14 @@ static void proj_macro_q4_t32_2mat(ds41_engine_t *E, int on_npu,
     }
 }
 
-/* Compute one routed expert for T_e tokens on 4xA78C (L2-hot waves <=64 tokens, 8-tok NEON chunks!) */
+/* Compute one routed expert for T_e tokens on 4xA78C (L2-hot waves <=64 tokens, 8-tok NEON chunks!)
+ * When flush_ring_moe != 0, CPU 3 executes ds41_uring_submit(&E->ring_moe, 0) in parallel with CPUs 0..2! */
 static void run_macro_expert_a78(ds41_engine_t *E, int qt_g, int qt_u, int qt_d,
                                  const uint8_t *wg, const uint8_t *wu, const uint8_t *wd,
                                  int T_e, const int *toks, const float *ws,
                                  const ds41_block_q8_k_t *xq_h_m, float *delta_m,
-                                 float *g_buf, float *u_buf, float *d_buf, ds41_block_q8_k_t *xq_mid) {
+                                 float *g_buf, float *u_buf, float *d_buf, ds41_block_q8_k_t *xq_mid,
+                                 int flush_ring_moe) {
     const int nblk_h = DS41_H / DS41_QK_K;
     const int nblk_m = DS41_MOE_INTER / DS41_QK_K;
     const ds41_block_q8_k_t *xqs_h[64], *xqs_m[64];
@@ -790,7 +792,13 @@ static void run_macro_expert_a78(ds41_engine_t *E, int qt_g, int qt_u, int qt_d,
             gj.xq_h = xq_h_m + (size_t)tm * (size_t)nblk_h;
             gj.g_buf = g_buf; gj.u_buf = u_buf; gj.xq_mid = xq_mid;
             cpu_job_t jgu = { CJOB_IQ_GU_SILU, 0, &gj, NULL, NULL, DS41_MOE_INTER, DS41_H };
-            a78_pool_run(&E->pool, &jgu);
+            if (t0 == 0 && flush_ring_moe) {
+                a78_pool_launch_async(&E->pool, &jgu);
+                ds41_uring_submit(&E->ring_moe, 0u);
+                a78_pool_join(&E->pool);
+            } else {
+                a78_pool_run(&E->pool, &jgu);
+            }
             cpu_job_t jd = { CJOB_IQ, qt_d, wd, xq_mid, d_buf, DS41_H, DS41_MOE_INTER };
             a78_pool_run(&E->pool, &jd);
             vec_axpy_f32(delta_m + (size_t)tm * DS41_H, d_buf, ws[t0], DS41_H);
@@ -805,7 +813,13 @@ static void run_macro_expert_a78(ds41_engine_t *E, int qt_g, int qt_u, int qt_d,
         }
         iq_macro_job_t jg = { qt_g, cw, wg, xqs_h, ys_g, DS41_MOE_INTER, DS41_H };
         cpu_job_t cg = { CJOB_IQ_MACRO, 0, &jg, NULL, NULL, 0, 0 };
-        a78_pool_run(&E->pool, &cg);
+        if (t0 == 0 && flush_ring_moe) {
+            a78_pool_launch_async(&E->pool, &cg);
+            ds41_uring_submit(&E->ring_moe, 0u);
+            a78_pool_join(&E->pool);
+        } else {
+            a78_pool_run(&E->pool, &cg);
+        }
 
         iq_macro_job_t ju = { qt_u, cw, wu, xqs_h, ys_u, DS41_MOE_INTER, DS41_H };
         cpu_job_t cu = { CJOB_IQ_MACRO, 0, &ju, NULL, NULL, 0, 0 };
@@ -1143,8 +1157,9 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
     int *tok_eids = (int *)malloc((size_t)M_cap * (size_t)E->top_k * sizeof(int));
     float *tok_ews = (float *)malloc((size_t)M_cap * (size_t)E->top_k * sizeof(float));
 
-    /* 12-slot Double-Buffered Cold Expert Streaming Pool (~102 MiB, QD=6 for wide max-Te/min-Te dispatch!) */
-    enum { COLD_SLOTS = 12, COLD_QD = 6 };
+    /* 16-slot Double-Buffered Cold Expert Streaming Pool (~136 MiB, configurable QD=4..10, default 6!) */
+    enum { COLD_SLOTS = 16 };
+    const int cold_qd = (E->prefill_qd >= 2 && E->prefill_qd <= 10) ? E->prefill_qd : 6;
     size_t max_sl_cap[3] = {0, 0, 0};
     for (int l = 0; l < DS41_N_LAYERS; l++)
         for (int s = 0; s < 3; s++)
@@ -1157,7 +1172,10 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
     /* Prefill stage telemetry */
     double pf_dense = 0, pf_attn = 0, pf_mhc = 0, pf_eng = 0, pf_rtr = 0, pf_shexp = 0;
     double pf_moe_hit = 0, pf_moe_cold = 0, pf_io_wait = 0, pf_npu_wait = 0, pf_a55_wait = 0, pf_head = 0;
-    uint64_t pf_uniq_cold = 0, pf_a55_exps = 0;
+    double pf_io_sub = 0;
+    uint64_t pf_uniq_cold = 0, pf_a55_exps = 0, pf_rq_empty = 0;
+    uint64_t pf_a78_b1 = 0, pf_a78_b23 = 0, pf_a78_b4p = 0;
+    double pf_a78_b1_ms = 0, pf_a78_b23_ms = 0, pf_a78_b4p_ms = 0;
 
     const int use_hmx_moe = (E->npu.hmx_fp16 && E->use_hmx_prefill && E->npu.exp_buf != NULL && E->npu.exp_va != 0u);
     macro_hmx_drv_t hmx_drv;
@@ -1720,7 +1738,19 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
             const int hmx_layer_ok = use_hmx_moe &&
                 ds41_qtype_to_hmx_wbits(qt_g) && ds41_qtype_to_hmx_wbits(qt_u) && ds41_qtype_to_hmx_wbits(qt_d) &&
                 ((size_t)off_d + sz_d + 4096u <= E->npu.exp_sz);
-            const int hmx_min_te = (M_act >= 128) ? 4 : 6;
+            int hmx_min_te = (M_act >= 128) ? 4 : 6;
+            if (E->prefill_hmx_qfix && n_cold > 8) {
+                /* Dynamic Top-25% heavy-expert cutoff per layer: reserves HMX strictly for true heavy experts! */
+                int cnts[DS41_N_EXPERTS];
+                for (int ci = 0; ci < n_cold; ci++) cnts[ci] = cold[ci].cnt;
+                qsort(cnts, (size_t)n_cold, sizeof(int), cmp_int_asc);
+                int q75 = cnts[(n_cold * 3) / 4];
+                int lo = (M_act >= 64) ? 4 : 6;
+                int hi = (M_act >= 200) ? 14 : 8;
+                if (q75 < lo) q75 = lo;
+                if (q75 > hi) q75 = hi;
+                hmx_min_te = q75;
+            }
 
             if (hmx_layer_ok) {
                 hmx_drv.layer      = l;
@@ -1739,8 +1769,11 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
             int pool_mask[COLD_SLOTS]  = {0};
             uint8_t *pool_ptr[COLD_SLOTS][3];
             uint32_t pool_lead[COLD_SLOTS][3];
+            int      pool_fd[COLD_SLOTS][3];
+            uint64_t pool_off[COLD_SLOTS][3];
+            uint32_t pool_len[COLD_SLOTS][3];
             int ready_q[16], rq_head = 0, rq_tail = 0;
-            int next_cold = 0, inflight_exp = 0;
+            int next_cold = 0, inflight_exp = 0, inflight_cqe = 0, pending_sqes = 0;
 
             int a55_busy = 0, a55_eid = -1, a55_pool_p = -1, a55_cnt = 0;
 
@@ -1755,10 +1788,10 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
                 } \
             } while (0)
 
-            #define SUBMIT_COLD_UPTO_QD() do { \
+            #define SUBMIT_COLD_UPTO_QD(DO_FLUSH) do { \
                 RECLAIM_NPU_POOLS(); \
-                int _submitted = 0; \
-                while (inflight_exp < COLD_QD && next_cold < n_cold) { \
+                double _tsub0 = E->profile_prefill ? now_us() : 0.0; \
+                while (inflight_exp < cold_qd && next_cold < n_cold) { \
                     int _p = -1; \
                     for (int _k = 0; _k < COLD_SLOTS; _k++) if (pool_state[_k] == 0) { _p = _k; break; } \
                     if (_p < 0) break; \
@@ -1777,21 +1810,37 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
                         uint8_t *_dst = (_psl >= 0) ? l_slots[_psl].buf[_s] : cold_pool[_p][_s]; \
                         pool_ptr[_p][_s]  = _dst; \
                         pool_lead[_p][_s] = _ld; \
+                        pool_fd[_p][_s]   = E->gguf.fds_direct[_eb->shard_idx]; \
+                        pool_off[_p][_s]  = _al; \
+                        pool_len[_p][_s]  = _len; \
                         if (_psl >= 0) l_slots[_psl].lead[_s] = _ld; \
                         E->cache.total_ssd_bytes += _len; \
                         ds41_uring_prep_read(&E->ring_moe, E->gguf.fds_direct[_eb->shard_idx], \
                                              _dst, _len, _al, (uint64_t)((_p << 2) | _s)); \
                     } \
                     inflight_exp++; \
-                    _submitted++; \
+                    inflight_cqe += 3; \
+                    pending_sqes += 3; \
                 } \
-                if (_submitted > 0) ds41_uring_submit(&E->ring_moe, 0u); \
+                if (pending_sqes > 0 && ((DO_FLUSH) || !E->prefill_hmx_qfix)) { \
+                    ds41_uring_submit(&E->ring_moe, 0u); \
+                    pending_sqes = 0; \
+                    if (E->profile_prefill) pf_io_sub += (now_us() - _tsub0) / 1000.0; \
+                } \
             } while (0)
 
             #define DRAIN_CQES_NB() do { \
                 uint64_t _ud = 0; int32_t _res = 0; \
                 while (ds41_uring_peek_cqe(&E->ring_moe, &_ud, &_res)) { \
+                    inflight_cqe--; \
                     int _p = (int)(_ud >> 2), _s = (int)(_ud & 3u); \
+                    if (E->io_fatal_error) continue; \
+                    if (ds41_verify_or_retry_cqe(E, pool_fd[_p][_s], pool_ptr[_p][_s], \
+                                                 pool_len[_p][_s], pool_off[_p][_s], _res, l, cold[pool_ci[_p]].eid, _s) != 0) { \
+                        int _ci = pool_ci[_p]; \
+                        if (cold[_ci].promote_slot >= 0) l_slots[cold[_ci].promote_slot].exp_id = -1; \
+                        continue; \
+                    } \
                     pool_mask[_p] |= (1 << _s); \
                     if (pool_mask[_p] == 7) { \
                         pool_state[_p] = 2; \
@@ -1829,13 +1878,13 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
             } while (0)
 
             /* Kick off first QD=6 offset-sorted cold experts BEFORE computing RAM hits! */
-            SUBMIT_COLD_UPTO_QD();
+            SUBMIT_COLD_UPTO_QD(1);
 
             /* RAM hits: push heavy hits to async Hexagon v75 HMX queue, small hits to 4xA55, rest to 4xA78C! */
             double thit0 = now_us();
             for (int hi = 0; hi < n_hit; hi++) {
                 DRAIN_CQES_NB();
-                SUBMIT_COLD_UPTO_QD();
+                SUBMIT_COLD_UPTO_QD(0);
                 POLL_A55_MACRO(0);
                 int e = hit_eids[hi];
                 int te_cnt = exp_cnt[e];
@@ -1843,6 +1892,7 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
                 if (hmx_layer_ok && macro_hmx_drv_inflight(&hmx_drv) < 3u && te_cnt >= hmx_min_te) {
                     macro_hmx_drv_push(&hmx_drv, e, -1,
                                        sl->buf[0] + sl->lead[0], sl->buf[1] + sl->lead[1], sl->buf[2] + sl->lead[2]);
+                    if (pending_sqes > 0) { ds41_uring_submit(&E->ring_moe, 0u); pending_sqes = 0; }
                 } else if (E->use_a55_moe && E->a55_moe.active && !a55_busy && te_cnt <= 12 &&
                            (hi + 1 < n_hit || n_cold > 6)) {
                     a55_moe_job_t aj;
@@ -1861,40 +1911,44 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
                     aj.xq_mid = a55_xqm;
                     a55_moe_pool_launch(&E->a55_moe, &aj);
                     a55_busy = 1; a55_eid = e; a55_cnt = te_cnt; a55_pool_p = -1;
+                    if (pending_sqes > 0) { ds41_uring_submit(&E->ring_moe, 0u); pending_sqes = 0; }
                 } else {
+                    int do_fl = (pending_sqes > 0);
                     run_macro_expert_a78(E, qt_g, qt_u, qt_d,
                                          sl->buf[0] + sl->lead[0], sl->buf[1] + sl->lead[1], sl->buf[2] + sl->lead[2],
                                          te_cnt, inv_toks + exp_off[e], inv_ws + exp_off[e],
-                                         xq_h_m, delta_m, exp_g_m, exp_u_m, exp_d_m, exp_xqm);
+                                         xq_h_m, delta_m, exp_g_m, exp_u_m, exp_d_m, exp_xqm, do_fl);
+                    if (do_fl) pending_sqes = 0;
                 }
             }
             pf_moe_hit += (now_us() - thit0) / 1000.0;
 
             /* Stream & compute all cold experts concurrently across async Hexagon v75 HMX + 4xA78C + 4xA55! */
             int cold_done = 0;
-            while (cold_done < n_cold) {
+            while (cold_done < n_cold && !E->io_fatal_error) {
                 DRAIN_CQES_NB();
-                SUBMIT_COLD_UPTO_QD();
+                SUBMIT_COLD_UPTO_QD(0);
                 POLL_A55_MACRO(0);
 
                 if (rq_head == rq_tail) {
+                    if (pending_sqes > 0) SUBMIT_COLD_UPTO_QD(1);
+                    pf_rq_empty++;
                     double tw0 = now_us();
-                    while (rq_head == rq_tail) {
+                    while (rq_head == rq_tail && !E->io_fatal_error) {
                         DRAIN_CQES_NB();
-                        SUBMIT_COLD_UPTO_QD();
+                        SUBMIT_COLD_UPTO_QD(1);
                         POLL_A55_MACRO(0);
-                        if (rq_head == rq_tail) ds41_uring_submit(&E->ring_moe, 1u);
+                        if (rq_head == rq_tail && !E->io_fatal_error) ds41_uring_submit(&E->ring_moe, 1u);
                     }
                     pf_io_wait += (now_us() - tw0) / 1000.0;
-                    SUBMIT_COLD_UPTO_QD();
+                    if (E->io_fatal_error) break;
+                    SUBMIT_COLD_UPTO_QD(0);
                 }
 
                 /* Priority 1: Keep async Hexagon v75 HMX queue saturated (<=3 in-flight) with heaviest T_e experts! */
                 if (hmx_layer_ok) {
                     int pushed = 0;
                     while (rq_head < rq_tail && macro_hmx_drv_inflight(&hmx_drv) < 3u) {
-                        /* Only keep 1 ready expert for 4xA78C if HMX already has >=1 running/queued */
-                        if (macro_hmx_drv_inflight(&hmx_drv) >= 1u && (rq_tail - rq_head) < 2) break;
                         int best_pos = -1, best_te = hmx_min_te - 1;
                         for (int q = rq_head; q < rq_tail; q++) {
                             int pq = ready_q[q & 15];
@@ -1902,6 +1956,10 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
                             if (teq > best_te) { best_te = teq; best_pos = q; }
                         }
                         if (best_pos < 0) break;
+                        /* V12 Sec 2 Fix: keep >=2 in-flight on HMX for heavy experts even when rq==1 (warm NVMe!),
+                         * preserving double-buffered async weight copy and preventing heavy T_e dumps onto 4xA78C! */
+                        uint32_t max_q1 = E->prefill_hmx_qfix ? 2u : 1u;
+                        if (macro_hmx_drv_inflight(&hmx_drv) >= max_q1 && (rq_tail - rq_head) < 2) break;
                         int p = ready_q[best_pos & 15];
                         for (int q = best_pos; q > rq_head; q--) ready_q[q & 15] = ready_q[(q - 1) & 15];
                         rq_head++;
@@ -1916,7 +1974,7 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
                         pushed++;
                     }
                     if (pushed > 0) {
-                        SUBMIT_COLD_UPTO_QD();
+                        SUBMIT_COLD_UPTO_QD(rq_head == rq_tail || pending_sqes >= 9);
                         if (rq_head == rq_tail) continue;
                     }
                 }
@@ -1946,12 +2004,12 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
                         a55_moe_pool_launch(&E->a55_moe, &aj);
                         a55_busy = 1; a55_eid = e0; a55_cnt = exp_cnt[e0]; a55_pool_p = p0;
                         cold_done++;
-                        SUBMIT_COLD_UPTO_QD();
+                        SUBMIT_COLD_UPTO_QD(0);
                         continue;
                     }
                 }
 
-                /* Priority 3: 4xA78C grabs smallest-T_e ready expert (fast turnaround -> keeps HMX & NVMe fed!) */
+                /* Priority 3: 4xA78C grabs smallest-T_e ready expert (overlaps ring_moe submit behind gate!) */
                 int pick_pos = rq_head;
                 if (hmx_layer_ok && (rq_tail - rq_head) >= 2) {
                     int min_te = exp_cnt[cold[pool_ci[ready_q[rq_head & 15]]].eid];
@@ -1964,16 +2022,33 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
                 for (int q = pick_pos; q > rq_head; q--) ready_q[q & 15] = ready_q[(q - 1) & 15];
                 rq_head++;
                 int e = cold[pool_ci[p]].eid;
+                int do_fl = (pending_sqes > 0);
                 double tc0 = now_us();
                 run_macro_expert_a78(E, qt_g, qt_u, qt_d,
                                      pool_ptr[p][0] + pool_lead[p][0],
                                      pool_ptr[p][1] + pool_lead[p][1],
                                      pool_ptr[p][2] + pool_lead[p][2],
                                      exp_cnt[e], inv_toks + exp_off[e], inv_ws + exp_off[e],
-                                     xq_h_m, delta_m, exp_g_m, exp_u_m, exp_d_m, exp_xqm);
-                pf_moe_cold += (now_us() - tc0) / 1000.0;
+                                     xq_h_m, delta_m, exp_g_m, exp_u_m, exp_d_m, exp_xqm, do_fl);
+                if (do_fl) pending_sqes = 0;
+                double dtc = (now_us() - tc0) / 1000.0;
+                pf_moe_cold += dtc;
+                if (exp_cnt[e] <= 1) { pf_a78_b1++; pf_a78_b1_ms += dtc; }
+                else if (exp_cnt[e] <= 3) { pf_a78_b23++; pf_a78_b23_ms += dtc; }
+                else { pf_a78_b4p++; pf_a78_b4p_ms += dtc; }
                 pool_state[p] = 0;
                 cold_done++;
+            }
+            /* Safety: on fatal I/O error, ALWAYS drain all remaining in-flight ring_moe CQEs + workers BEFORE freeing cold_pool! */
+            if (E->io_fatal_error) {
+                if (pending_sqes > 0) { ds41_uring_submit(&E->ring_moe, 0u); pending_sqes = 0; }
+                while (inflight_cqe > 0) {
+                    DRAIN_CQES_NB();
+                    if (inflight_cqe > 0) ds41_uring_submit(&E->ring_moe, 1u);
+                }
+                if (hmx_layer_ok) macro_hmx_drv_drain(&hmx_drv);
+                POLL_A55_MACRO(1);
+                break;
             }
 
             /* Wait for async Hexagon v75 HMX driver + 4xA55 to finish, then parallel-reduce delta_npu_m! */
@@ -2005,7 +2080,7 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
         }
 
         /* 2. Final lm_head on the VERY LAST prompt token (exact pre_prev from L39 FFN!) */
-        if (is_last_chunk) {
+        if (is_last_chunk && !E->io_fatal_error) {
             double th0 = now_us();
             const float *H_last = H_m + (size_t)(M - 1) * DS41_HC_DIM;
             float x_last[DS41_H];
@@ -2015,7 +2090,7 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
             q4_npu_cmd_t cmd = {0};
             cmd.gemv.op         = Q4_OP_Q6_TILE32_DMA;
             cmd.gemv.in_dim     = DS41_H;
-            cmd.gemv.group_size = 64u | (48u << 8);
+            cmd.gemv.group_size = 64u | (48u << 8) | (E->want_full_logits ? 0x10000u : 0u);
             cmd.gemv.batch      = 1u;
             cmd.gemv.n_mats     = 3u;
             cmd.gemv.x_off      = Q4_NPU_IO_X_OFF;
@@ -2041,6 +2116,13 @@ static void ds41_prefill_macro(ds41_engine_t *E, const int32_t *hist, int n_prom
            (unsigned long long)pf_uniq_cold, (unsigned long long)hmx_drv.total_exps, (unsigned long long)pf_a55_exps,
            pf_dense, pf_attn, pf_mhc, pf_eng, pf_rtr, pf_shexp, pf_moe_hit, pf_moe_cold,
            pf_io_wait, pf_npu_wait, pf_a55_wait, hmx_drv.ms_copy, hmx_drv.ms_hmx, pf_head);
+    if (E->profile_prefill) {
+        printf("[PREFILL-DETAIL] qd=%d rq_empty=%llu io_sub=%.1fms | A78_cold: Te=1:%llu(%.1fms) Te=2..3:%llu(%.1fms) Te>=4:%llu(%.1fms)\n",
+               cold_qd, (unsigned long long)pf_rq_empty, pf_io_sub,
+               (unsigned long long)pf_a78_b1, pf_a78_b1_ms,
+               (unsigned long long)pf_a78_b23, pf_a78_b23_ms,
+               (unsigned long long)pf_a78_b4p, pf_a78_b4p_ms);
+    }
 
     for (int p = 0; p < COLD_SLOTS; p++) for (int s = 0; s < 3; s++) free(cold_pool[p][s]);
     free(tok_ews); free(tok_eids); free(inv_ws); free(inv_toks);

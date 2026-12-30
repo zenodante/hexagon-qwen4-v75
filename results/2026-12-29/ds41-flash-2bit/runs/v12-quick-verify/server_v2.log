@@ -1,0 +1,26 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM, HMX_FP16=ON
+[NPU] Allocated 20.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfc000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 12.08 s (top_k=6, dec_k=6, dyn_k=0.70, cache=lrfu, a55_min_k=3, a55_max=1, fast_iq=0, la_gate=0, engram=ON, hmx_dec_mqa=1)
+
+[DS41-SRV] Listening on http://127.0.0.1:8088 (mode=fast, dec_k=6, dyn_k=0.70, cache=lrfu, pipe_hmx=1, a55_min_k=3, engram=ON, ctx=4096)
+[DS41-SRV] Web UI: http://127.0.0.1:8088/  |  OpenAI API: http://127.0.0.1:8088/v1
+
+[PREFILL-MACRO] M_cap=18 HMX=1 | uniq_cold=2173 NPU_exp=110 A55_exp=226 | dense=467.4 attn=36.8 mhc=118.6 eng=38.8 rtr=55.9 shexp=123.0 hit=0.0 cold=3488.0 io_wait=259.4 npu_wait=73.9 a55_wait=8.1 npu_cp=285.1 npu_hmx=796.9 head=13.0 ms
+[DS41-SRV] req#1 mode=fast prompt=18(cached=0,empty_kv) gen=24 | TTFT=5690.8ms PF=5690.6ms | Dec=2.71 tok/s | hit=64.0% | SSD=0.45 GB/t | avg_k=3.68
+
+[PREFILL-MACRO] M_cap=54 HMX=1 | uniq_cold=3079 NPU_exp=403 A55_exp=380 | dense=895.9 attn=111.7 mhc=355.8 eng=74.2 rtr=158.0 shexp=218.1 hit=2540.4 cold=5063.4 io_wait=965.4 npu_wait=14.3 a55_wait=5.2 npu_cp=541.3 npu_hmx=3510.6 head=13.0 ms
+[DS41-SRV] req#2 mode=standard prompt=54(cached=0,mode_mismatch) gen=13 | TTFT=11459.3ms PF=11459.0ms | Dec=1.89 tok/s | hit=59.1% | SSD=0.84 GB/t | avg_k=6.00
+
+[PREFILL-MACRO] M_cap=77 HMX=1 | uniq_cold=3685 NPU_exp=615 A55_exp=299 | dense=1374.8 attn=164.2 mhc=504.0 eng=117.0 rtr=222.8 shexp=292.5 hit=3042.0 cold=6857.5 io_wait=3005.0 npu_wait=70.0 a55_wait=0.7 npu_cp=763.0 npu_hmx=5302.8 head=13.1 ms
+[DS41-SRV] req#3 mode=standard prompt=77(cached=0,prefix_diverged) gen=24 | TTFT=16605.5ms PF=16605.0ms | Dec=1.98 tok/s | hit=62.8% | SSD=0.77 GB/t | avg_k=6.00
+[DS41-SRV] Server stopped cleanly.

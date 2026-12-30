@@ -1,0 +1,36 @@
+===========================================================================
+ VENTUNO Q Bare-Metal DeepSeek-V4.1-Flash-1214 (2-bit GSQ-RCO IQ2_XXS)
+===========================================================================
+[INIT] GGUF shards: 5, tensors: 1042, Engram=OPEN
+[INIT] Meta loaded: vocab=129280, bos=0, eos=1, engram_hash=YES
+[NPU] Hexagon v75 ready: 4 HVX threads, 8.0 MiB VTCM, HMX_FP16=ON
+[NPU] Allocated 20.0 MiB uncached rpcmem staging for Q4_OP_DS41_IQ_GEMV (va=0xfc000000)
+[WEIGHTS] Parsed 883 dense entries from /home/arduino/ventuno-q-qwen4/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS/ds41_dense_t32.bin
+[WEIGHTS] FastRPC IOVA full at L37 -> placing L37..L39 dense on 4xA78C RAM
+[WEIGHTS] Loaded: 37/40 layers on Hexagon v75 (3.82 GiB IOVA in 22 chunks), 3L on CPU RAM (0.25 GiB), control=420.2 MiB
+[CACHE] Expert RAM Cache (exact per-layer stride): 26 slots/layer x 40L = 1040 slots (8.38 GiB, 1 Anchor + 25 LRU/layer)
+[INIT] io_uring: engram_sqpoll=0 moe_sqpoll=0 | a55_moe=1 npu_moe=0 lookahead=0 prefill_B=4 spec=0(max=3,n>=3)
+[INIT] Ready in 12.20 s (top_k=6, dec_k=6, dyn_k=0.00, cache=lrfu, a55_min_k=3, a55_max=1, fast_iq=0, la_gate=0, engram=ON, hmx_dec_mqa=1)
+
+[PROMPT] 144 tokens (specials: user=128803 asst=128804 <think>=128821 </think>=128822, mode=chat): "请系统分析在 16GB 内存的嵌入式边缘 SoC 上部署超大规模稀疏混合专家（MoE）语言模型时，如何协同优化 NVMe PCIe Gen4 异步直读（io_uring O_DIRECT）、大核/小核异构调度以及专家 RAM 缓存淘汰策略。请分四个小节展开：1）冷专家流式读取与计算重叠的关键瓶颈；2）大核与小核同时执行专家时的内存带宽竞争与负载均衡；3）为什么纯 LRU 缓存容易被长尾专家污染以及频次感知淘汰的优势；4）在保证数值精度前提下降低尾延迟（P95）的工程方法。"
+[PROMPT_IDS] 0 128803 2788 2971 3803 445 223 926 8948 223 26127 301 105375 23854 3016 37 223 63311 10100 125344 9048 89722 14769 10756 ...
+[OUTPUT] 
+[PREFILL-MACRO] M_cap=144 HMX=1 | uniq_cold=5265 NPU_exp=1004 A55_exp=327 | dense=2014.4 attn=364.3 mhc=935.3 eng=209.4 rtr=389.2 shexp=468.5 hit=0.0 cold=10946.5 io_wait=328.5 npu_wait=513.9 a55_wait=7.4 npu_cp=568.1 npu_hmx=10574.9 head=13.1 ms
+下面按你要求的四个小节展开，重点放在“16GB 内存边缘 SoC + NVMe PCIe Gen4 异步直读 + 异构大/小核 + 稀疏 MoE 专家缓存”这一组合下的系统级协同优化。先给出一个统一的分析框架：在边缘端部署超大稀疏 MoE 时，真正稀缺的不是 FLOPs，而是**内存容量、内存带宽、PCIe/NVMe 有效吞吐、以及尾延迟可预测性**。MoE 的稀疏激活使计算量可控，但专家权重按 token 路由随机访问，形成“冷专家流式读 + 热专家驻留 RAM”的两级存储问题；异构调度和缓存策略必须围绕“把 NVMe 顺序大块读与计算重叠、把 RAM 带宽留给热专家、把长尾冷专家对 P95 的污染降到最低”来协同设计。
+
+---
+
+## 1）冷专家流式读取与计算重叠的关键瓶颈
+
+### 1.1 冷专家路径的本质
+MoE 每层对每个 token 只激活 top-k 专家，但路由分布是动态的。热专家可常驻 RAM，冷专家需要从 NVMe 读取。
+
+=== [TELEMETRY] DeepSeek-V4.1-Flash-1214 2-bit on VENTUNO Q ===
+  Prefill (144 tok, B=4): 16685.7 ms (8.63 tok/s) | Cache hit=0.0% | SSD=45.26 GB
+  Decode  (256 tok, 255 steps): 337.2 ms/tok -> 2.97 tok/s | Cache hit=76.2% (26608/34936) | SSD=0.28 GB/tok
+  Breakdown (ms/tok): dense=72.8  attn=18.8  pref=0.0  mhc=10.6  engram=4.4  router=7.1  io_sub=1.1  q8x=0.1  moe_hit=139.7  miss_comp=43.4  io_wait=25.6  het_wait=0.1  head=13.1  misc=0.2
+  Het/Pref stats: lookahead=0/0 (0.0% prec) | A55_exp=3.6/tok | NPU_exp=0.0/tok | a55_wait=0.1 npu_wait=0.0 merge=0.0 | dense_npu=5.4 dense_cpu=6.3
+  DynK stats: thresh=0.00 layer_dyn=1 avg_k=3.425 | k2=0.0% k3=57.8% k4=42.0% k6=0.2% | cold4_drop=0 kept_hot=0
+  DynK layers: L0=3.00 L1=3.00 L2=3.00 L3=3.00 L4=3.00 L5=3.89 L6=3.86 L7=3.60 L8=3.63 L9=3.83 L10=3.89 L11=3.93 L12=4.00 L13=3.91 L14=3.90 L15=3.00 L16=3.00 L17=3.00 L18=3.00 L19=3.00 L20=3.84 L21=3.81 L22=3.76 L23=3.42 L24=3.75 L25=3.00 L26=3.00 L27=3.00 L28=3.00 L29=3.00 L30=3.00 L31=3.00 L32=3.00 L33=3.00 L34=3.00 L35=4.00 L36=4.00 L37=4.00 L38=4.00 L39=4.00
+  Extra stats: PeakRSS=9503.0 MiB | P50=333.0 P95=374.3 ms/tok | ssd_bytes=72060334080 | pref_iss_bytes=0 | short_reads=0 retried_ok=0 io_fatal=0
+  ColdPipe/V12: cold_pipe=0 det_merge=0 a55_smart=2 | blocked_overlap=0.00 ms/tok (events=2)

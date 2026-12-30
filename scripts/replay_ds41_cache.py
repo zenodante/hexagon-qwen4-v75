@@ -1072,6 +1072,8 @@ def main() -> int:
     ap.add_argument("--trace-dir", help="Directory containing cache_start.bin, routes.bin, io.bin, tokens.bin")
     ap.add_argument("--out-dir", help="Output directory for summary.csv and per_layer.csv (defaults to trace-dir)")
     ap.add_argument("--min-slots", type=int, default=6, help="Min slots/layer for variable-slot policies (default 6)")
+    ap.add_argument("--verify-policy", choices=["alru", "lrfu"], default="alru",
+                    help="Which engine cache policy produced this trace (for 0-error reconciliation)")
     ap.add_argument("--self-test", action="store_true", help="Run synthetic unit tests and exit")
     args = ap.parse_args()
 
@@ -1101,9 +1103,13 @@ def main() -> int:
     for rr in routes:
         by_layer[rr.layer].append(rr)
 
-    # 1. Exact Anchor+LRU baseline + 0-error reconciliation!
+    # 1. Exact baseline + 0-error reconciliation against whichever policy produced the trace!
     fixed26 = [cs.slots_per_layer] * cs.n_layers
-    res_base = simulate_anchor_lru_full(cs, routes, fixed26, "anchor_lru_fixed26", check_reconcile=True)
+    res_base = simulate_anchor_lru_full(
+        cs, routes, fixed26, "anchor_lru_fixed26", check_reconcile=(args.verify_policy == "alru")
+    )
+    res_lrfu_nb = simulate_lrfu_ghost_full(cs, by_layer, fixed26, 0.98, 2.0, 1.0, False, "causal_lrfu_fixed26_nobypass")
+    res_verify = res_lrfu_nb if args.verify_policy == "lrfu" else res_base
 
     # Reconcile against tokens.bin & io.bin
     io_demand = sum(r.req_bytes for r in ios if not r.is_prefetch)
@@ -1112,23 +1118,22 @@ def main() -> int:
     io_pref_waste = sum(r.req_bytes for r in ios if r.is_prefetch and not (r.status & 1))
     io_short = sum(1 for r in ios if r.status & 2)
 
-    d_lk = res_base.lookups - tmeta.decode_lookups
-    d_ht = res_base.hits - tmeta.decode_hits
-    d_sb = res_base.ssd_bytes - tmeta.decode_ssd_bytes
+    d_lk = res_verify.lookups - tmeta.decode_lookups
+    d_ht = res_verify.hits - tmeta.decode_hits
+    d_sb = res_verify.ssd_bytes - tmeta.decode_ssd_bytes
     d_io = (io_demand + io_pref_used) - tmeta.decode_ssd_bytes
-    print(f"[RECONCILE] lookups={res_base.lookups} (diff={d_lk}) | hits={res_base.hits} (diff={d_ht}) | "
-          f"ssd_bytes={res_base.ssd_bytes} (diff_eng={d_sb}, diff_io={d_io}) | "
+    print(f"[RECONCILE:{args.verify_policy}] lookups={res_verify.lookups} (diff={d_lk}) | hits={res_verify.hits} (diff={d_ht}) | "
+          f"ssd_bytes={res_verify.ssd_bytes} (diff_eng={d_sb}, diff_io={d_io}) | "
           f"pref_issued={io_pref_iss} pref_wasted={io_pref_waste} short_reads={io_short}")
     if d_lk != 0 or d_ht != 0 or d_sb != 0 or d_io != 0 or io_short != 0:
-        raise RuntimeError("0-error trace reconciliation FAILED! Stopping before evaluating new policies.")
+        raise RuntimeError(f"0-error trace reconciliation FAILED for policy={args.verify_policy}! Stopping before evaluating new policies.")
 
     # Precompute next-use tables once per layer
     next_use_by_layer = [precompute_next_use(by_layer[l]) for l in range(cs.n_layers)]
 
-    # 2. Fixed 26 slots/layer Belady (no-bypass and bypass) + Causal Ghost-LRFU (no extra RAM & bypass)
+    # 2. Fixed 26 slots/layer Belady (no-bypass and bypass) + Causal Ghost-LRFU bypass
     res_belady_nb = simulate_belady_full(cs, by_layer, fixed26, False, "belady_fixed26_nobypass", next_use_by_layer)
     res_belady_bp = simulate_belady_full(cs, by_layer, fixed26, True, "belady_fixed26_bypass", next_use_by_layer)
-    res_lrfu_nb = simulate_lrfu_ghost_full(cs, by_layer, fixed26, 0.98, 2.0, 1.0, False, "causal_lrfu_fixed26_nobypass")
     res_lrfu_bp = simulate_lrfu_ghost_full(cs, by_layer, fixed26, 0.98, 2.0, 1.5, True, "causal_lrfu_fixed26_bypass")
 
     # 3. Variable per-layer slot allocation under EXACT arena_bytes budget
@@ -1236,6 +1241,7 @@ def main() -> int:
         w.writerow([
             "layer", "qtype_g", "qtype_u", "qtype_d", "slot_bytes", "exp_stride_sum",
             "base_slots", "base_hit_pct", "base_mb_per_tok",
+            "lrfu26_hit_pct", "lrfu26_mb_per_tok",
             "belady26_hit_pct", "belady26_mb_per_tok",
             "ora_alru_slots", "ora_alru_mb_per_tok",
             "ora_bel0_slots", "ora_bel0_mb_per_tok",
@@ -1248,6 +1254,8 @@ def main() -> int:
                 l, qt[0], qt[1], qt[2], cs.slot_bytes[l], sum(cs.exp_stride[l]),
                 res_base.layer_slots[l], f"{100.0 * res_base.layer_hits[l] / lk:.2f}",
                 f"{res_base.layer_ssd_bytes[l] / 1e6 / n_tok:.3f}",
+                f"{100.0 * res_lrfu_nb.layer_hits[l] / lk:.2f}",
+                f"{res_lrfu_nb.layer_ssd_bytes[l] / 1e6 / n_tok:.3f}",
                 f"{100.0 * res_belady_bp.layer_hits[l] / lk:.2f}",
                 f"{res_belady_bp.layer_ssd_bytes[l] / 1e6 / n_tok:.3f}",
                 res_ora_alru.layer_slots[l], f"{res_ora_alru.layer_ssd_bytes[l] / 1e6 / n_tok:.3f}",
