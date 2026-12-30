@@ -2,8 +2,49 @@
 
 - **Hardware**: Arduino VENTUNO Q (`Qualcomm QCS8275`: 2× Cortex-A78C @ 2.11 GHz + 2× Cortex-A78C @ 2.36 GHz + 4× Cortex-A55 @ 1.96 GHz w/ `asimddp`, Hexagon v75 HVX/HMX NPU w/ 8 MiB VTCM, 16 GB LPDDR5 [~14 GiB usable], PCIe Gen4 NVMe SSD)
 - **Model**: `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF` (`IQ2_XXS` 5 shards + shared `Engram-IQ4_NL.gguf`, 7 files = **249.40 GB**, 100% SHA-256 verified)
-- **Runtime**: Bare-metal C99 engine [`ds41_ventuno.c`](../../../experiments/ds41-flash-2bit/src/ds41_ventuno.c) + Macro-Batch Prefill engine [`ds41_prefill_macro.h`](../../../experiments/ds41-flash-2bit/src/ds41_prefill_macro.h) + NEON `DOTPROD` quant kernels [`ds41_quants.h`](../../../experiments/ds41-flash-2bit/src/ds41_quants.h) + `io_uring` wrapper [`ds41_iouring.h`](../../../experiments/ds41-flash-2bit/src/ds41_iouring.h) + Hexagon v75 skeleton [`qwen4_skel.c`](../../../experiments/ds41-flash-2bit/src/qwen4_skel.c) / [`qwen4_hmx_fp16.h`](../../../experiments/ds41-flash-2bit/src/qwen4_hmx_fp16.h) / [`qwen4_hmx_dn_fa.h`](../../../experiments/ds41-flash-2bit/src/qwen4_hmx_dn_fa.h) + dense packer [`ds41_pack_dense.c`](../../../experiments/ds41-flash-2bit/src/ds41_pack_dense.c) (zero `llama.cpp`, zero `liburing`, zero Python runtime deps; 100% unmodified GGUF shards on NVMe)
+- **Runtime**: Bare-metal C99 engine [`ds41_ventuno.c`](../../../src/ds41_ventuno.c) + Macro-Batch Prefill [`ds41_prefill_macro.h`](../../../src/ds41_prefill_macro.h) + Embedded OpenAI/SSE Server & English Web UI [`ds41_serve.h`](../../../src/ds41_serve.h) + English TUI Launcher [`ds41_launcher.py`](../../../scripts/ds41_launcher.py) (`./ds41-serve`) + NEON `DOTPROD` quant kernels [`ds41_quants.h`](../../../src/ds41_quants.h) + `io_uring` wrapper [`ds41_iouring.h`](../../../src/ds41_iouring.h) + Hexagon v75 skeleton [`qwen4_skel.c`](../../../src/qwen4_skel.c) / [`qwen4_hmx_fp16.h`](../../../src/qwen4_hmx_fp16.h) / [`qwen4_hmx_dn_fa.h`](../../../src/qwen4_hmx_dn_fa.h) + dense packer [`ds41_pack_dense.c`](../../../src/ds41_pack_dense.c) (zero `llama.cpp`, zero `liburing`, zero Python runtime deps for inference; 100% unmodified GGUF shards on NVMe)
 - **Branch**: `exp/v75-ds41-flash-2bit`
+- **Reports**: [**V12 复盘实施与板端实测报告 (`V12_EXECUTION_REPORT_ZH.md`)**](V12_EXECUTION_REPORT_ZH.md) · [V11 复盘建议 (`V11_REVIEW_V12_ZH.md`)](V11_REVIEW_V12_ZH.md) · [V11 阶段报告 (`DECODE_5TPS_EXECUTION_REPORT_ZH.md`)](DECODE_5TPS_EXECUTION_REPORT_ZH.md)
+
+---
+
+## 0. V12 Latest Results & Quick Start (`./ds41-serve`)
+
+### Quick Start on VENTUNO Q
+```bash
+# Interactive English TUI mode menu (Standard k=6 lossless / Fast V12 Deterministic)
+./ds41-serve --menu
+
+# Direct CLI presets (with full rollback options)
+./ds41-serve --preset standard      # Exact k=6 lossless (~2.05-2.08 tok/s)
+./ds41-serve --preset fast          # V12 Strictly Deterministic Fast (~2.89-2.96 tok/s, recommended)
+./ds41-serve --preset fast-cold4    # V12 Cache-Aware Fast (~2.91-3.07 tok/s, non-deterministic)
+./ds41-serve --preset fast-v11      # V11 global dyn 0.70 rollback reference
+./ds41-serve --preset v8d-baseline  # V8d frozen Anchor+LRU rollback reference
+```
+- **Embedded HTTP/SSE Server (`http://127.0.0.1:8765`)**: English-only Web Chat UI (`GET /`, 0 CJK chars), OpenAI-compatible `/v1/chat/completions`, live zero-reload `/v1/mode`, mode-aware KV prefix reuse (`Fast → Standard` invalidates with `mode_mismatch`; `Standard → Standard` and `Standard → Fast` hit `exact_prefix`), and auto-tuned `incr_prefill_max = 48` (physical `B≤4` vs macro crossover measured at `~55 tokens`).
+
+### V12 Order-Balanced Core 4-Task Acceptance (CLI, 40 Runs = 2,040 Steps/Mode, Unified Accounting)
+Reproducible via `python3 scripts/audit_v12_decode.py --runs results/2026-12-29/ds41-flash-2bit/runs/v12-accept` ([v12_core_audit.csv](runs/v12-accept/v12_core_audit.csv)). Every mode has exact mean order position `3.0` across `en_qa`, `zh_qa`, `num_summary`, `code_gen` (cyclic shift + reverse):
+
+| Category | Mode | Prefill s (Δ vs V8d) | Decode tok/s | Total ms/tok | P95 med ms | Experts ms | I/O Wait ms | Het Wait ms | Rest ms | SSD GB/tok | Avg k | Request s (Δ vs V8d) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Exact `k=6` Frozen Baseline | `base_k6` (V8d) | 24.07 (ref) | 1.888 | 529.60 | — | 294.23 | 106.40 | 0.39 | 128.59 | 0.778 | 6.00 | 159.11 (ref) |
+| Exact `k=6` Standard Lossless | `v10_k6` (V12 Std) | 23.54 (**-0.53 s**) | **2.045** | 489.08 | 580.5 | 291.44 | 69.15 | 0.69 | 127.80 | 0.692 | 6.00 | 148.25 (**-10.86 s**, 7/8) |
+| V11 Global Dynamic | `v11_dyn070` | 21.62 (**-2.45 s**) | 2.689 | 371.88 | 414.4 | 185.69 | 46.94 | 12.59 | 126.66 | 0.381 | 3.84 | 116.44 (-42.67 s, 8/8) |
+| **V12 Strictly Deterministic** | **`v12_det`** | **19.67 (-4.39 s)** | **2.889** | **346.09** | **383.1** | **184.89** | **32.55** | **0.04** | **128.61** | **0.327** | **3.42** | **107.93 (-51.19 s, 8/8)** |
+| **V12 Cache-Aware (Non-Det)** | **`v12_cold4`** | 22.29 (-1.77 s) | **2.914** | **343.15** | **383.8** | **182.39** | **31.53** | **0.03** | **129.21** | **0.305** | **3.37** | 109.80 (-49.32 s, 8/8) |
+
+- **Independent 4-Domain Holdout (600 decode tokens, zero tuning overlap, [runs/v12-holdout/](runs/v12-holdout/))**:
+  - `v12_det` (strictly deterministic): **`2.958 tok/s`**, `0.290 GB/tok`, **ΔNLL `+0.90% [-2.59%, +4.18%]`**, Top-1 **`56.5%`** (beats V11 `dyn070`: `2.775 tok/s`, ΔNLL `+2.06%`, Top-1 `55.7%`, and beats `k=6` Top-1 `56.0%`).
+  - `v12_cold4` (cache-aware, non-deterministic): **`3.073 tok/s`**, `0.270 GB/tok`, **ΔNLL `+1.28% [-2.25%, +4.54%]`**, Top-1 **`56.3%`**.
+  - `v12_det30` (aggressive deterministic): **`3.067 tok/s`**, `0.278 GB/tok`, ΔNLL `+2.78% [-0.13%, +5.59%]`.
+- **Persistent Server Steady-State Benchmark (54-tok prompt, 128-tok output, balanced 2-rep, [runs/v12-server/](runs/v12-server/))**:
+  - `standard`: **`2.077 tok/s`** (`0.693 GB/tok`) · `fast-v11`: `2.687 tok/s` (`0.395 GB/tok`) · **`fast` (V12-det)**: **`2.853 tok/s`** (`0.359 GB/tok`) · **`fast-cold4`**: **`2.918 tok/s`** (`0.333 GB/tok`).
+- **Real Short-Output Crossover (`en_qa`, `n = 32 / 48 / 64`, [v12_short_audit.csv](runs/v12-accept/v12_short_audit.csv))**: `v12_det` already beats V8d at `n = 32` (`27.71 s` vs `34.16 s`, **`-6.45 s`**), `n = 48` (`-12.87 s`), and `n = 64` (`-14.96 s`); 2K synthetic prefill has zero regression (`84.34 s → 84.07 s`).
+- **5 tok/s Physical Bottleneck Probe ([microbench_bw_clean.log](runs/v12-quick-verify/microbench_bw_clean.log))**: Pure 4×A78C LPDDR5 streaming read = **`25.73 GB/s`** (`0.335 ms` floor per 8.62 MB expert), whereas cold 16-expert ring `IQ2_XXS` / `IQ1_M` runs at `6.62 / 5.25 GB/s` (**20–26% DRAM utilization**, `3.71–3.74×` 4-core scaling) — decisively **IQ bit-unpack / LUT compute-bound**, not LPDDR5 bandwidth-bound.
+
+---
 
 ## 1. V8d Physical Board Benchmark — Qwen4-Inspired Layer-by-Layer Macro-Batch Prefill + Direct FP16 HMX (`Q4_TILE32` Dense + `IQ1_M/IQ2_XXS/IQ2_XS` Macro-MoE + `Q4_OP_DS41_HMX_MQA` 64-Head FlashAttention)
 
