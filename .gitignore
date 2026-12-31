@@ -9,6 +9,7 @@ packed/
 # Build artifacts & compiled binaries
 build/
 build-ventuno-v75/
+build-ds41-v75/
 android/build/
 *.o
 *.so

@@ -78,6 +78,12 @@ class Preset:
     a55_smart: int = 0
     a55_part_gu: int = 0
     a55_part_gu_mode: int = 1
+    v14_ob_mhc: bool = False
+    v14_early_io: bool = False
+    v14_ffn_mhc: bool = False
+    v14_eng_overlap: bool = False
+    v14_interleave: int = 0
+    suffix_lrfu_mode: int = 0
     dyn_k_min: int = 2
     layer_dyn_k: str = ""
     cold4_relax: float = 0.0
@@ -90,10 +96,10 @@ class Preset:
 FAST_PRESET = Preset(
     key="fast",
     mode_flag="fast",
-    title="Fast (Recommended)",
-    menu_name="Deterministic 3.0+ tok/s, best speed/quality",
-    summary="Layer-wise deterministic routing + A55 partial gate/up work-stealing + GGUF BPE + suffix macro-prefill + head busy-spin.",
-    detail_line="avg_k~3.40   ·   3.0+ tok/s   ·   0.33 GB/tok SSD   ·   Routing Deterministic",
+    title="Fast V14 (Recommended)",
+    menu_name="V14 deterministic 3.1+ tok/s, best speed/quality",
+    summary="V14 zero-regression overlap (ob_mhc + early_io + ffn_mhc + engram + interleave=2) + A55 PartGU + GGUF BPE + suffix macro-prefill.",
+    detail_line="avg_k~3.40   ·   3.11 tok/s (FAST 3.16)   ·   0.32 GB/tok SSD   ·   Bit-Exact V14",
     decode_top_k=6,
     decode_dyn_k=0.0,
     cache_policy="lrfu",
@@ -102,6 +108,12 @@ FAST_PRESET = Preset(
     a55_smart=2,
     a55_part_gu=9,
     a55_part_gu_mode=2,
+    v14_ob_mhc=True,
+    v14_early_io=True,
+    v14_ffn_mhc=True,
+    v14_eng_overlap=True,
+    v14_interleave=2,
+    suffix_lrfu_mode=0,
     dyn_k_min=3,
     layer_dyn_k="default=0.68,0-4=k3,5-9=0.66,15-19=k3,25-34=k3,35-39=k4",
 )
@@ -112,21 +124,22 @@ STANDARD_PRESET = Preset(
     title="Standard (k=6 lossless)",
     menu_name="Full 6-expert lossless routing, max accuracy",
     summary="Full 6-expert lossless routing + Ghost-LRFU + Pipelined HMX MQA + GGUF BPE + suffix macro-prefill. Best for maximum accuracy.",
-    detail_line="k=6 lossless   ·   ~2.05-2.12 tok/s   ·   0.61-0.69 GB/tok SSD   ·   Engram ON",
+    detail_line="k=6 lossless   ·   ~2.00-2.12 tok/s   ·   0.63-0.71 GB/tok SSD   ·   Engram ON",
     decode_top_k=6,
     decode_dyn_k=0.0,
     cache_policy="lrfu",
     pipe_hmx_mqa=True,
     a55_min_k=5,
+    suffix_lrfu_mode=0,
 )
 
 TURBO_PRESET = Preset(
     key="turbo-k3",
     mode_flag="turbo-k3",
-    title="Turbo (Fixed k=3)",
-    menu_name="Fixed 3-expert routing, peak decode speed",
-    summary="Fixed k=3 decode + A55 partial gate/up work-stealing + GGUF BPE + suffix macro-prefill for maximum speed.",
-    detail_line="fixed k=3   ·   ~3.2+ tok/s   ·   0.24 GB/tok SSD   ·   Speed priority",
+    title="Turbo V14 (Fixed k=3)",
+    menu_name="V14 fixed 3-expert routing, peak decode speed",
+    summary="V14 zero-regression overlap + fixed k=3 decode + A55 PartGU + GGUF BPE + suffix macro-prefill for maximum speed.",
+    detail_line="fixed k=3   ·   ~3.3+ tok/s   ·   0.24 GB/tok SSD   ·   Speed priority",
     decode_top_k=3,
     decode_dyn_k=0.0,
     cache_policy="lrfu",
@@ -135,6 +148,12 @@ TURBO_PRESET = Preset(
     a55_smart=2,
     a55_part_gu=9,
     a55_part_gu_mode=2,
+    v14_ob_mhc=True,
+    v14_early_io=True,
+    v14_ffn_mhc=True,
+    v14_eng_overlap=True,
+    v14_interleave=2,
+    suffix_lrfu_mode=0,
 )
 
 MENU_PRESETS: Tuple[Preset, ...] = (
@@ -211,7 +230,10 @@ def detect_bin_dir(explicit: Optional[str]) -> str:
     candidates = [
         Path.cwd(),
         script_dir,
+        repo_root / "v14-exp",
+        repo_root / "build-ds41-v75",
         repo_root,
+        Path.home() / "ventuno-q-qwen4" / "experiments" / "ds41-flash-2bit" / "v14-exp",
         repo_root / "v10-exp",
         repo_root / "build-ds41-srv",
         repo_root / "build-ds41-v10",
@@ -229,7 +251,7 @@ def detect_bin_dir(explicit: Optional[str]) -> str:
     for p in candidates:
         if (p / "ds41_ventuno").is_file():
             return str(p.resolve())
-    return str((Path.home() / "ventuno-q-qwen4" / "experiments" / "ds41-flash-2bit" / "v10-exp").resolve())
+    return str((Path.home() / "ventuno-q-qwen4" / "experiments" / "ds41-flash-2bit" / "v14-exp").resolve())
 
 
 def model_dir_ready(path: Path) -> bool:
@@ -321,6 +343,12 @@ def build_command(cfg: LaunchConfig) -> Tuple[List[str], Dict[str, str]]:
         "--a55-smart", str(p.a55_smart),
         "--a55-part-gu", str(p.a55_part_gu),
         "--a55-part-gu-mode", str(p.a55_part_gu_mode),
+        "--v14-ob-mhc" if p.v14_ob_mhc else "--no-v14-ob-mhc",
+        "--v14-early-io" if p.v14_early_io else "--no-v14-early-io",
+        "--v14-ffn-mhc" if p.v14_ffn_mhc else "--no-v14-ffn-mhc",
+        "--v14-eng-overlap" if p.v14_eng_overlap else "--no-v14-eng-overlap",
+        "--v14-interleave", str(p.v14_interleave),
+        "--suffix-lrfu-mode", str(p.suffix_lrfu_mode),
         "--npu-head-spin",
         "--dyn-k-min", str(p.dyn_k_min),
         "--lookahead", str(p.lookahead),
@@ -525,7 +553,8 @@ def wait_and_print_ready(cfg: LaunchConfig, stop_ev: threading.Event) -> None:
                         print(f"    LAN API   : http://{lan_ip}:{cfg.port}/v1")
                     print(
                         f"    Status    : mode={data.get('mode')} dec_k={data.get('decode_top_k')} "
-                        f"dyn_k={data.get('decode_dyn_k')} cache={data.get('cache_policy')} "
+                        f"v14_il={data.get('v14_interleave')} tier={data.get('startup_tier')} "
+                        f"skel={data.get('skel_build_id')} cache={data.get('cache_policy')} "
                         f"npu={data.get('npu_layers')}/40L engram={data.get('engram')} "
                         f"ctx={data.get('max_ctx')} rss={data.get('peak_rss_mb')} MiB"
                     )

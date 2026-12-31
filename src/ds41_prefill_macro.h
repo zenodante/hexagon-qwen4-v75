@@ -1182,6 +1182,11 @@ static void ds41_prefill_macro_ex(ds41_engine_t *E, const int32_t *hist, int n_p
     uint64_t pf_uniq_cold = 0, pf_a55_exps = 0, pf_rq_empty = 0;
     uint64_t pf_a78_b1 = 0, pf_a78_b23 = 0, pf_a78_b4p = 0;
     double pf_a78_b1_ms = 0, pf_a78_b23_ms = 0, pf_a78_b4p_ms = 0;
+    /* V14-D per-layer prefill/suffix profiling */
+    uint64_t pf_l_hit[DS41_N_LAYERS] = {0}, pf_l_cold[DS41_N_LAYERS] = {0};
+    uint64_t pf_l_rq_empty[DS41_N_LAYERS] = {0}, pf_l_ssd_bytes[DS41_N_LAYERS] = {0};
+    double   pf_l_io_wait[DS41_N_LAYERS] = {0}, pf_l_io_sub[DS41_N_LAYERS] = {0};
+    double   pf_l_cold_ms[DS41_N_LAYERS] = {0}, pf_l_npu_wait[DS41_N_LAYERS] = {0}, pf_l_a55_wait[DS41_N_LAYERS] = {0};
 
     const int use_hmx_moe = (E->npu.hmx_fp16 && E->use_hmx_prefill && E->npu.exp_buf != NULL && E->npu.exp_va != 0u);
     macro_hmx_drv_t hmx_drv;
@@ -1655,6 +1660,14 @@ static void ds41_prefill_macro_ex(ds41_engine_t *E, const int32_t *hist, int n_p
             }
             pf_rtr += (now_us() - tr0) / 1000.0;
 
+            /* V14-D Suffix LRFU Mode 2 (causal token-by-token replay): preserve existing LRFU history
+             * and decay/increment strictly using each suffix prompt token's routed experts (0 future info!). */
+            if (start_pos > 0 && E->cache.policy == 1 && E->cache.lrfu_ready && E->suffix_lrfu_mode == 2) {
+                for (int m = 0; m < M_act; m++) {
+                    exp_cache_lrfu_begin_layer(&E->cache, l, tok_eids + (size_t)m * (size_t)k_act, k_act);
+                }
+            }
+
             /* 1h. Batched Shared Expert (Direct FP16 HMX B=128!) -> initializes delta_m */
             double tsh0 = now_us();
             for (int s0 = 0; s0 < M_act; s0 += 128) {
@@ -1731,6 +1744,12 @@ static void ds41_prefill_macro_ex(ds41_engine_t *E, const int32_t *hist, int n_p
 
             if (n_cold > 1) qsort(cold, (size_t)n_cold, sizeof(macro_cold_ent_t), cmp_macro_cold_off);
             pf_uniq_cold += (uint64_t)n_cold;
+            pf_l_hit[l]  += (uint64_t)n_hit;
+            pf_l_cold[l] += (uint64_t)n_cold;
+            const double l_io_w0 = pf_io_wait, l_io_s0 = pf_io_sub, l_cm0 = pf_moe_cold;
+            const double l_nw0 = pf_npu_wait, l_aw0 = pf_a55_wait;
+            const uint64_t l_rq0 = pf_rq_empty;
+            const uint64_t l_ssd0 = E->cache.total_ssd_bytes;
 
             const int qt_g = (int)E->gguf.exp_banks[l][0].qtype;
             const int qt_u = (int)E->gguf.exp_banks[l][1].qtype;
@@ -2075,6 +2094,14 @@ static void ds41_prefill_macro_ex(ds41_engine_t *E, const int32_t *hist, int n_p
             #undef DRAIN_CQES_NB
             #undef POLL_A55_MACRO
 
+            pf_l_io_wait[l]   += (pf_io_wait - l_io_w0);
+            pf_l_io_sub[l]    += (pf_io_sub - l_io_s0);
+            pf_l_cold_ms[l]   += (pf_moe_cold - l_cm0);
+            pf_l_npu_wait[l]  += (pf_npu_wait - l_nw0);
+            pf_l_a55_wait[l]  += (pf_a55_wait - l_aw0);
+            pf_l_rq_empty[l]  += (pf_rq_empty - l_rq0);
+            pf_l_ssd_bytes[l] += (E->cache.total_ssd_bytes - l_ssd0);
+
             /* 1j. mHC Post-FFN -> updates H_act in-place */
             double tm2 = now_us();
             {
@@ -2122,12 +2149,22 @@ static void ds41_prefill_macro_ex(ds41_engine_t *E, const int32_t *hist, int n_p
            (unsigned long long)pf_uniq_cold, (unsigned long long)hmx_drv.total_exps, (unsigned long long)pf_a55_exps,
            pf_dense, pf_attn, pf_mhc, pf_eng, pf_rtr, pf_shexp, pf_moe_hit, pf_moe_cold,
            pf_io_wait, pf_npu_wait, pf_a55_wait, hmx_drv.ms_copy, hmx_drv.ms_hmx, pf_head);
-    if (E->profile_prefill) {
-        printf("[PREFILL-DETAIL] qd=%d rq_empty=%llu io_sub=%.1fms | A78_cold: Te=1:%llu(%.1fms) Te=2..3:%llu(%.1fms) Te>=4:%llu(%.1fms)\n",
-               cold_qd, (unsigned long long)pf_rq_empty, pf_io_sub,
+    if (E->profile_prefill || E->profile_prefill_layers) {
+        printf("[PREFILL-DETAIL] start=%d qd=%d lrfu_mode=%d rq_empty=%llu io_sub=%.1fms | A78_cold: Te=1:%llu(%.1fms) Te=2..3:%llu(%.1fms) Te>=4:%llu(%.1fms)\n",
+               start_pos, cold_qd, E->suffix_lrfu_mode, (unsigned long long)pf_rq_empty, pf_io_sub,
                (unsigned long long)pf_a78_b1, pf_a78_b1_ms,
                (unsigned long long)pf_a78_b23, pf_a78_b23_ms,
                (unsigned long long)pf_a78_b4p, pf_a78_b4p_ms);
+    }
+    if (E->profile_prefill_layers) {
+        printf("[PREFILL-LAYERS] start=%d M=%d qd=%d:\n", start_pos, n_prompt - start_pos, cold_qd);
+        for (int l = 0; l < DS41_N_LAYERS; l++) {
+            printf("  L%02d hit=%3llu cold=%3llu rq_empty=%3llu io_wait=%6.1f io_sub=%4.1f cold_ms=%6.1f npu_w=%5.1f a55_w=%4.1f ssd=%.2fMB\n",
+                   l, (unsigned long long)pf_l_hit[l], (unsigned long long)pf_l_cold[l],
+                   (unsigned long long)pf_l_rq_empty[l], pf_l_io_wait[l], pf_l_io_sub[l],
+                   pf_l_cold_ms[l], pf_l_npu_wait[l], pf_l_a55_wait[l],
+                   (double)pf_l_ssd_bytes[l] / 1e6);
+        }
     }
 
     for (int p = 0; p < COLD_SLOTS; p++) for (int s = 0; s < 3; s++) free(cold_pool[p][s]);

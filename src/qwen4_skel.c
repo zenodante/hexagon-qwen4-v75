@@ -7578,7 +7578,12 @@ static void dsp_queue_loop(void *arg) {
             n_tx_bufs = 1;
         } else if (cmd.hdr.op == Q4_OP_POWER_PROBE && g_io_base) {
             uint32_t *dst_out = (uint32_t *)(g_io_base + cmd.gemv.x_off);
-            for (int i = 0; i < 16; i++) dst_out[i] = 0u;
+            for (int i = 0; i < 32; i++) dst_out[i] = 0u;
+#ifndef Q4_SKEL_BUILD_ID
+#define Q4_SKEL_BUILD_ID 0x56313400u
+#endif
+            dst_out[6] = (uint32_t)Q4_SKEL_BUILD_ID;
+            dst_out[7] = 0x56313401u; /* V14 skel probe ABI: DCVS_v3-only + 32-word zeroed output */
 #ifdef Q4_EXPERIMENTAL_HMX
             uint32_t pmode  = cmd.gemv.in_dim;      /* 0=query, 1=dcvs_v3, 2=hmx_v2, 3=mips_bw */
             uint32_t corner = cmd.gemv.group_size;  /* corner value */

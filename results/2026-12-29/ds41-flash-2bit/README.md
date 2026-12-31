@@ -4,22 +4,38 @@
 - **Model**: `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF` (`IQ2_XXS` 5 shards + shared `Engram-IQ4_NL.gguf`, 7 files = **249.40 GB**, 100% SHA-256 verified)
 - **Runtime**: Bare-metal C99 engine [`ds41_ventuno.c`](../../../src/ds41_ventuno.c) + Macro-Batch Prefill [`ds41_prefill_macro.h`](../../../src/ds41_prefill_macro.h) + Embedded OpenAI/SSE Server & English Web UI [`ds41_serve.h`](../../../src/ds41_serve.h) + English TUI Launcher [`ds41_launcher.py`](../../../scripts/ds41_launcher.py) (`./ds41-serve`) + NEON `DOTPROD` quant kernels [`ds41_quants.h`](../../../src/ds41_quants.h) + `io_uring` wrapper [`ds41_iouring.h`](../../../src/ds41_iouring.h) + Hexagon v75 skeleton [`qwen4_skel.c`](../../../src/qwen4_skel.c) / [`qwen4_hmx_fp16.h`](../../../src/qwen4_hmx_fp16.h) / [`qwen4_hmx_dn_fa.h`](../../../src/qwen4_hmx_dn_fa.h) + dense packer [`ds41_pack_dense.c`](../../../src/ds41_pack_dense.c) (zero `llama.cpp`, zero `liburing`, zero Python runtime deps for inference; 100% unmodified GGUF shards on NVMe)
 - **Branch**: `exp/v75-ds41-flash-2bit`
-- **Reports**: [**V13 复盘优化与板端验收执行报告 (`V13_EXECUTION_REPORT_ZH.md`)**](V13_EXECUTION_REPORT_ZH.md) · [V12 复盘建议 (`V12_REVIEW_V13_ZH.md`)](V12_REVIEW_V13_ZH.md) · [V12 阶段报告 (`V12_EXECUTION_REPORT_ZH.md`)](V12_EXECUTION_REPORT_ZH.md) · [V11 阶段报告 (`DECODE_5TPS_EXECUTION_REPORT_ZH.md`)](DECODE_5TPS_EXECUTION_REPORT_ZH.md)
+- **Reports**: [**V14 实测验收报告 (`V14_EXECUTION_REPORT_ZH.md`)**](V14_EXECUTION_REPORT_ZH.md) · [V14 优化方案 (`V14_OPTIMIZATION_PLAN_ZH.md`)](V14_OPTIMIZATION_PLAN_ZH.md) · [V13 复盘建议 (`V13_REVIEW_V14_ZH.md`)](V13_REVIEW_V14_ZH.md) · [V13 阶段报告 (`V13_EXECUTION_REPORT_ZH.md`)](V13_EXECUTION_REPORT_ZH.md) · [V12 阶段报告 (`V12_EXECUTION_REPORT_ZH.md`)](V12_EXECUTION_REPORT_ZH.md)
 
 ---
 
-## 0. V13 Latest Results & Quick Start (`./ds41-serve`)
+## 0. V14 Latest Results & Quick Start (`./ds41-serve`)
 
 ### Quick Start on VENTUNO Q
 ```bash
-# Interactive English TUI mode menu (0 CJK: Fast / Standard / Turbo)
+# Interactive English TUI mode menu (0 CJK: Fast V14 / Standard / Turbo V14)
 ./ds41-serve --menu
 
 # Direct CLI presets
-./ds41-serve --preset fast          # Fast (Recommended): deterministic routing + A55 PartGU 9/9 m2 + GGUF BPE + Suffix Macro (~3.05-3.08 tok/s)
-./ds41-serve --preset standard      # Standard (k=6 lossless): full 6-expert routing (~2.05-2.12 tok/s)
-./ds41-serve --preset turbo-k3      # Turbo (Fixed k=3): peak decode speed (~3.2+ tok/s)
+./ds41-serve --preset fast          # Fast V14 (Recommended): V14 bit-exact overlap stack (1|1|1|1|2) + A55 PartGU + GGUF BPE + Suffix Macro (3.11 tok/s, FAST 3.16)
+./ds41-serve --preset standard      # Standard (k=6 lossless): full 6-expert routing (~2.00-2.12 tok/s)
+./ds41-serve --preset turbo-k3      # Turbo V14 (Fixed k=3): V14 overlap stack + fixed k=3 (~3.3+ tok/s)
 ```
+- **V14 Exact 4×4 Latin-Square Thermal Steady-State Core Acceptance (64 Core + 4 Std Runs, 255 Steps/Run, NVMe `77.5–77.8 °C`, `PosAvg=2.500`)**:
+  Reproducible via `python3 scripts/audit_v14_decode.py` ([v14_board_data/env_telemetry.csv](v14_board_data/env_telemetry.csv), [V14_EXECUTION_REPORT_ZH.md](V14_EXECUTION_REPORT_ZH.md)):
+  - **Baseline `A` (`0|0|0|0|0`, V13 same-binary)**: `330.16 ms/tok (3.029 tok/s)`, `FAST 3.044 / SLOW 2.985`, `P95=379.2 ms`, `9/16 >= 3.0`
+  - **Mode `B` (`1|1|0|0|0`, `ob_mhc + early_io`)**: `327.76 ms/tok (3.051 tok/s)`, `FAST 3.096 / SLOW 3.007`, `P95=373.3 ms`, `14/16 >= 3.0`
+  - **Mode `C` (`1|1|1|1|0`, `+ffn_mhc +eng_ov`)**: `326.59 ms/tok (3.062 tok/s)` (clean ex-preemption `322.27 ms = 3.103 tok/s`), `engram=0.41 ms (-3.69 ms)`
+  - **Mode `D` (`1|1|1|1|2`, V14 Full Stack)**: **`321.68 ms/tok (3.109 tok/s)`** (**`15/16` paired win vs A, `-8.48 ms` raw; `-11.94 ms` FAST `3.157 tok/s` / `-8.34 ms` SLOW `3.062 tok/s`**), **4/4 tasks ≥ 3.0 tok/s** (`zh_qa 3.225`, `code_gen 3.130`, `en_qa 3.075`, `num_summary 3.013`), `P95=366.3 ms (-12.9 ms)`, `io_wait=31.29 ms (-6.75 ms)`.
+- **V14 Verification & Gate Summary**:
+  - **100% Bit-Exact Parity**: All 9 feature combinations + `--inject-short-read 3` + `--force-zero-hit` + `--lookahead 1` match `A_base` 64-bit FNV-1a (`H`, 129,280 logits, routes, `ssd_bytes`); permanent short-read cleanly aborts `rc=2`; B=2 rollback Cases A–D PASS.
+  - **Startup Tier Predictor (`[NPU-DIAG:TIER]`)**: **`64/64 (100.0%)`** accuracy vs measured `head_dsp >= 11.8 ms`; `skel_id=0xd4d51a33`, `abi=0x56313401`.
+  - **24-Doc Expanded Holdout NLL ([v14_board_data/nll_summary_v14.txt](v14_board_data/nll_summary_v14.txt))**: V14 `D` vs `k=6` = **`+0.95%` (DocBoot 95% CI `[-1.02%, +2.97%]`, Top-1 `60.5% → 60.8%`)**, V13 12-doc subset `+0.83%`, within `fast` repeat noise (`-1.00%`).
+  - **31.4-Min Persistent Server Endurance ([v14_board_data/endurance.csv](v14_board_data/endurance.csv))**: 25 continuous multi-turn requests (`SLOW` tier, NVMe `76–80 °C`), **`3.041 tok/s` mean**, 0 errors, PeakRSS flat `9475 → 9514 MiB`.
+  - **Hardware Gate Verdicts**: `split_3x1mat` head rejected (`+0.42–0.48 ms` slower); Suffix LRFU `slm=0 (keep)` + `qd=4` optimal; Fast dynamic-`k` `B=2` ideal verifier `644–651 ms/round` (`14.2%` overlap) fails `400/340 ms` gate → external drafter NO-GO.
+
+---
+
+## 0a. V13 Historical Results (Reference)
 - **Embedded HTTP/SSE Server (`http://127.0.0.1:8765`, V13 verified in [runs/v13-server/server_test.log](runs/v13-server/server_test.log))**:
   - 100% English Web Chat UI (`GET /`, `CJK_chars=0`) & English TUI (`ds41_launcher.py`, `CJK_chars=0`).
   - Honest `/v1/status` separation: `routing_deterministic: true` vs `full_output_reproducible: false`, `tokenizer: "gguf_bpe"`, `a55_part_gu: 9`, `a55_part_gu_mode: 2`, `suffix_macro_prefill: true`, `incr_prefill_max: 16`.
